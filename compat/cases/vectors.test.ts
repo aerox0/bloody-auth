@@ -24,6 +24,7 @@ const FAMILIES: VectorFamily[] = [
   "signed-cookie",
   "versioned-encryption",
   "oauth-purpose",
+  "saml",
 ];
 
 const EXPECTED_REFERENCE_VERSIONS = {
@@ -177,6 +178,25 @@ function mutateExpected(vector: Vector): Vector {
     case "oauth-purpose":
       mutated.expected.keyHex = flipLast(String(mutated.expected.keyHex));
       break;
+    case "saml": {
+      const operation = String(mutated.parameters.operation ?? "");
+      if (operation === "xml_c14n") {
+        mutated.expected.canonicalXml = `${String(mutated.expected.canonicalXml)}-mismatch`;
+      } else if (operation === "xml_signature") {
+        mutated.expected.signatureValue = flipLast(
+          String(mutated.expected.signatureValue),
+        );
+      } else if (operation === "redirect_binding") {
+        mutated.expected.xml = `${String(mutated.expected.xml)}<!--mismatch-->`;
+      } else if (operation === "xml_encryption") {
+        mutated.expected.assertionXml = `${String(mutated.expected.assertionXml)}<!--mismatch-->`;
+      } else if (operation === "certificate") {
+        mutated.expected.fingerprintSha256 = flipLast(
+          String(mutated.expected.fingerprintSha256),
+        );
+      }
+      break;
+    }
   }
   return mutated;
 }
@@ -503,6 +523,9 @@ it("runs the native probe and records every missing capability", async () => {
         );
         expect(result.computedPayload).toBe(expectedString(vector, "payloadJson"));
         expect(result.computedValue).toBe(expectedString(vector, "kid"));
+      } else if (vector.family === "saml") {
+        expect(result.verified).toBe(true);
+        expect(result.structureMatched).toBe(true);
       } else {
         expect(result.computedSignature).toBe(expectedString(vector, "signature"));
       }
@@ -535,6 +558,20 @@ it("runs the native probe and records every missing capability", async () => {
     "versioned-encryption.rotated-v1",
     "oauth-purpose.state-cookie",
     "oauth-purpose.link-session-token",
+    "saml.xml-exc-c14n",
+    "saml.xml-signature",
+    "saml.redirect-binding",
+    "saml.xml-encryption",
+    "saml.certificate",
+    "saml.xml-normalization",
+    "saml.xml-signature-normalized",
+    "saml.xml-encryption.rsa15-aes128cbc",
+    "saml.xml-encryption.oaep-default-aes192cbc",
+    "saml.xml-encryption.oaep-sha256digest-aes256cbc",
+    "saml.xml-encryption.oaep11-sha256digest-mgfdefault-aes256cbc",
+    "saml.xml-encryption.oaep11-sha256digest-mgfsha256-aes256cbc",
+    "saml.xml-encryption.oaep-aes128gcm",
+    "saml.xml-encryption.oaep11-aes256gcm",
   ]) {
     const vector = byName(all, name);
     const result = runProbe(probePath, mutateExpected(vector));
@@ -562,4 +599,14 @@ it("runs the native probe and records every missing capability", async () => {
   const tamperedJweResult = runProbe(probePath, tamperedJwe);
   expect(tamperedJweResult.status).toBe("compared");
   expect(tamperedJweResult.matched).toBe(false);
+
+  const tamperedSaml = structuredClone(byName(all, "saml.xml-signature"));
+  tamperedSaml.bytes = tamperedSaml.bytes.replace(
+    "ada@example.test",
+    "eve@example.test",
+  );
+  const tamperedSamlResult = runProbe(probePath, tamperedSaml);
+  expect(tamperedSamlResult.status).toBe("compared");
+  expect(tamperedSamlResult.matched).toBe(false);
+  expect(tamperedSamlResult.verified).toBe(false);
 });

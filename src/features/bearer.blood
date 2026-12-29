@@ -1,0 +1,691 @@
+namespace bloody_auth
+
+// Bearer feature implementing the pinned Better Auth v1.7.31 `bearer` plugin:
+// global before hook converting a case-insensitive `Authorization: Bearer`
+// token into the request session cookie (accepting signed or unsigned session
+// tokens, escaped/URL-encoded signed tokens, and `requireSignature`), and a
+// global after hook exposing a freshly set session token via `set-auth-token`
+// and `Access-Control-Expose-Headers`.
+
+pub const BEARER_SCHEME: str = "bearer "
+
+@derive(Eq)
+priv struct BearerCookiePair {
+    pub name: str,
+    pub value: str,
+}
+
+priv fn bearer_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+pub fn bearer_ascii_starts_with_ignore_case(text: str, prefix: str) -> bool {
+    if text.len < prefix.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if bearer_ascii_lower_byte(text.byte(i))
+            != bearer_ascii_lower_byte(prefix.byte(i))
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn bearer_try_decode(text: str) -> str {
+    if !text.contains("%".clone()) {
+        return text.clone()
+    }
+    oauth_decode_cookie_value(text)
+}
+
+priv fn bearer_header_value(headers: Vec<Header>, name: str) -> Option<str> {
+    for header in headers {
+        if header.name.eq_ignore_ascii_case(name.clone()) {
+            return Option.Some(header.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn bearer_trim_ows(text: str) -> str {
+    let start: u64 = 0u64
+    let mut_end: u64 = text.len
+    while start < mut_end {
+        let b: u8 = text.byte(start)
+        if b == 32u8 || b == 9u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while mut_end > start {
+        let b: u8 = text.byte(mut_end - 1u64)
+        if b == 32u8 || b == 9u8 {
+            mut_end -= 1u64
+        } else {
+            break
+        }
+    }
+    text[start..mut_end].clone()
+}
+
+priv fn bearer_is_cookie_name_char(b: u8) -> bool {
+    b == 0x21u8
+        || (b >= 0x23u8 && b <= 0x27u8)
+        || b == 0x2Au8
+        || b == 0x2Bu8
+        || b == 0x2Du8
+        || b == 0x2Eu8
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || b == 0x5Eu8
+        || b == 0x5Fu8
+        || b == 0x60u8
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || b == 0x7Cu8
+        || b == 0x7Eu8
+}
+
+priv fn bearer_valid_cookie_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len {
+        if !bearer_is_cookie_name_char(name.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bearer_is_cookie_value_char(b: u8) -> bool {
+    b == 0x20u8
+        || b == 0x21u8
+        || (b >= 0x23u8 && b <= 0x3Au8)
+        || (b >= 0x3Cu8 && b <= 0x5Bu8)
+        || (b >= 0x5Du8 && b <= 0x7Eu8)
+}
+
+priv fn bearer_valid_cookie_value(value: str) -> bool {
+    let i: u64 = 0u64
+    while i < value.len {
+        if !bearer_is_cookie_value_char(value.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// better-auth `parseCookies` equivalent used by `setRequestCookie`: validate
+/// wire octets, strip surrounding quotes, decode once, first duplicate wins.
+priv fn bearer_parse_request_cookies(header: str) -> Vec<BearerCookiePair> {
+    let out: Vec<BearerCookiePair> = Vec.new<BearerCookiePair>()
+    if header.len < 2u64 {
+        return out
+    }
+    for chunk in header.split(";") {
+        let eq_opt: Option<u64> = try {
+            Option.Some(chunk.find("=")?)
+        } catch {
+            _ => Option.None,
+        };
+        let eq: u64 = match eq_opt {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let key: str = bearer_trim_ows(chunk[0u64..eq].clone())
+        let mut_val: str = bearer_trim_ows(chunk[eq + 1u64..chunk.len].clone())
+        if mut_val.len >= 2u64
+            && mut_val.byte(0u64) == 0x22u8
+            && mut_val.byte(mut_val.len - 1u64) == 0x22u8
+        {
+            mut_val = mut_val[1u64..mut_val.len - 1u64].clone()
+        }
+        if !bearer_valid_cookie_name(key.clone())
+            || !bearer_valid_cookie_value(mut_val.clone())
+        {
+            continue
+        }
+        let decoded: str = bearer_try_decode(mut_val)
+        let mut_index: Option<u64> = Option.None
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].name == key {
+                mut_index = Option.Some(i)
+                break
+            }
+            i += 1u64
+        }
+        match mut_index {
+            .Some(index) => out[index].value = decoded,
+            .None => out.push(BearerCookiePair {
+                name: key,
+                value: decoded,
+            }),
+        }
+    }
+    out
+}
+
+/// Replicates upstream `setRequestCookie(headers, name, value)` on the Blood
+/// `Call`: parse existing cookies, set/replace one value, re-encode every pair
+/// with `encodeURIComponent` and update the Cookie header while preserving all
+/// other request headers.
+pub fn bearer_set_request_cookie(
+    call: Call,
+    name: str,
+    value: str,
+) -> Call {
+    let existing_header: str = match call.cookie.clone() {
+        .Some(wire) => wire,
+        .None => bearer_header_value(call.headers.clone(), "cookie".clone())
+            ?? "".clone(),
+    };
+    let pairs: Vec<BearerCookiePair> =
+        bearer_parse_request_cookies(existing_header)
+    let mut_replaced: bool = false
+    if bearer_valid_cookie_name(name.clone()) {
+        let i: u64 = 0u64
+        while i < pairs.len() {
+            if pairs[i].name == name {
+                pairs[i].value = value.clone()
+                mut_replaced = true
+                break
+            }
+            i += 1u64
+        }
+        if !mut_replaced {
+            pairs.push(BearerCookiePair {
+                name: name.clone(),
+                value: value.clone(),
+            })
+        }
+    }
+    let header_value: str = ""
+    let first: bool = true
+    for pair in pairs {
+        if !first {
+            header_value.push("; ")
+        }
+        header_value.push(pair.name.clone())
+        header_value.push("=")
+        header_value.push(encode_cookie_value(pair.value.clone()))
+        first = false
+    }
+    let _ = first
+    let out: Call = call.clone()
+    out.cookie = Option.Some(header_value.clone())
+    let out_headers: Vec<Header> = Vec.new<Header>()
+    for header in call.headers {
+        if !header.name.eq_ignore_ascii_case("cookie".clone()) {
+            out_headers.push(header.clone())
+        }
+    }
+    out_headers.push(Header {
+        name: "Cookie".clone(),
+        value: header_value,
+    })
+    out.headers = out_headers
+    out
+}
+
+priv fn bearer_b64_value(b: u8, url_safe: bool) -> Option<u64> {
+    if b >= 65u8 && b <= 90u8 {
+        return Option.Some((b - 65u8).to_u64())
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return Option.Some((b - 97u8).to_u64() + 26u64)
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return Option.Some((b - 48u8).to_u64() + 52u64)
+    }
+    if url_safe {
+        if b == 45u8 {
+            return Option.Some(62u64)
+        }
+        if b == 95u8 {
+            return Option.Some(63u64)
+        }
+    } else {
+        if b == 43u8 {
+            return Option.Some(62u64)
+        }
+        if b == 47u8 {
+            return Option.Some(63u64)
+        }
+    }
+    Option.None
+}
+
+/// Replicates `@better-auth/utils` `base64.decode` used by
+/// `createHMAC("SHA-256", "base64urlnopad").verify`: alphabet is URL-safe only
+/// when the input contains `-` or `_`, padding terminates decoding, invalid
+/// characters fail closed, and leftover partial bytes are discarded.
+pub fn bearer_decode_signature(signature: str) -> Option<Vec<u8>> {
+    let url_safe: bool =
+        signature.contains("-".clone()) || signature.contains("_".clone())
+    let out: Vec<u8> = Vec.new<u8>()
+    let mut_buffer: u64 = 0u64
+    let mut_bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < signature.len {
+        let b: u8 = signature.byte(i)
+        if b == 61u8 {
+            break
+        }
+        let value: Option<u64> = bearer_b64_value(b, url_safe)
+        let digit: u64 = match value {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        mut_buffer = (mut_buffer << 6u64) | digit
+        mut_bits += 6u64
+        if mut_bits >= 8u64 {
+            mut_bits -= 8u64
+            out.push(((mut_buffer >> mut_bits) & 255u64).to_u8())
+        }
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+pub fn bearer_verify_hmac(
+    secret: str,
+    data: str,
+    signature: str,
+) -> bool {
+    let decoded: Option<Vec<u8>> = bearer_decode_signature(signature)
+    let provided: Vec<u8> = match decoded {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if provided.len() != 32u64 {
+        return false
+    }
+    let key: Vec<u8> = std.bytes.of_str(secret)
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let message: Vec<u8> = std.bytes.of_str(data)
+    defer std.crypto.Wipe.wipe_in_place(mut message)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), message.view_of())
+    let expected: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        expected.push(mac[i])
+        i += 1u64
+    }
+    std.crypto.ct_eq(expected.view_of(), provided.view_of())
+}
+
+/// Split a token on `.` matching JavaScript `split(".")[0]` / `[1]`.
+priv fn bearer_split_first_two(text: str) -> Option<(str, str)> {
+    let first_dot: Option<u64> = try {
+        Option.Some(text.find(".")?)
+    } catch {
+        _ => Option.None,
+    };
+    let at: u64 = match first_dot {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let head: str = text[0u64..at].clone()
+    let rest: str = text[at + 1u64..text.len].clone()
+    let second_at: Option<u64> = try {
+        Option.Some(rest.find(".")?)
+    } catch {
+        _ => Option.None,
+    };
+    let second: str = match second_at {
+        .Some(pos) => rest[0u64..pos].clone(),
+        .None => rest,
+    };
+    Option.Some((head, second))
+}
+
+pub fn bearer_decoded_token(
+    config: Config,
+    token: str,
+) -> Option<str> {
+    if token.is_empty() {
+        return Option.None
+    }
+    let decoded: str = if token.contains(".".clone()) {
+        if token.contains("%".clone()) {
+            bearer_try_decode(token)
+        } else {
+            token.clone()
+        }
+    } else {
+        if config.bearer.require_signature {
+            return Option.None
+        }
+        let signed: str = sign_cookie(token.clone(), config.keys.current.secret.clone())
+        let stripped: str = if signed.starts_with("=".clone()) {
+            signed[1u64..signed.len].clone()
+        } else {
+            signed
+        };
+        bearer_try_decode(stripped)
+    };
+    let parts: Option<(str, str)> = bearer_split_first_two(decoded.clone())
+    let (data, signature): (str, str) = match parts {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !bearer_verify_hmac(
+        config.keys.current.secret.clone(),
+        data,
+        signature,
+    ) {
+        return Option.None
+    }
+    Option.Some(decoded)
+}
+
+/// Global bearer before hook. No-op unless the bearer feature is enabled and a
+/// valid `Authorization: Bearer <token>` header is present.
+pub fn bearer_before_call(config: Config, call: Call) -> Call {
+    if !bearer_plugin_active(config.clone()) {
+        return call.clone()
+    }
+    let auth_header: str = match bearer_header_value(
+        call.headers.clone(),
+        "authorization".clone(),
+    ) {
+        .Some(value) => value,
+        .None => return call.clone(),
+    };
+    if auth_header.is_empty()
+        || !bearer_ascii_starts_with_ignore_case(
+            auth_header.clone(),
+            BEARER_SCHEME.clone(),
+        )
+    {
+        return call.clone()
+    }
+    let token: str = auth_header[BEARER_SCHEME.len..auth_header.len]
+        .trim()
+        .clone()
+    if token.is_empty() {
+        return call.clone()
+    }
+    let decoded: Option<str> = bearer_decoded_token(config.clone(), token)
+    let decoded_token: str = match decoded {
+        .Some(value) => value,
+        .None => return call.clone(),
+    };
+    let settings: CookieSettings = config.cookies.clone()
+    let cookie_name: str = "${settings.secure_prefix}${settings.name}"
+    bearer_set_request_cookie(call, cookie_name, decoded_token)
+}
+
+pub fn bearer_set_reply_header(
+    move reply: Reply,
+    name: str,
+    value: str,
+) -> Reply {
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in reply.headers {
+        if !header.name.eq_ignore_ascii_case(name.clone()) {
+            out.push(header.clone())
+        }
+    }
+    out.push(Header {
+        name: name.clone(),
+        value: value.clone(),
+    })
+    reply.headers = out
+    reply
+}
+
+/// Set a response header and add its lowercase name to
+/// `Access-Control-Expose-Headers`, preserving existing comma-separated entries
+/// in order with exact case-sensitive dedup matching upstream.
+pub fn bearer_attach_exposed_header(
+    move reply: Reply,
+    header_name: str,
+    value: str,
+) -> Reply {
+    let existing: str = ""
+    let first_existing: bool = true
+    for header in reply.headers.clone() {
+        if header.name.eq_ignore_ascii_case(
+            "access-control-expose-headers".clone(),
+        ) {
+            if !first_existing {
+                existing.push(", ")
+            }
+            existing.push(header.value.clone())
+            first_existing = false
+        }
+    }
+    let items: Vec<str> = Vec.new<str>()
+    for part in existing.split(",") {
+        let trimmed: str = part.trim().clone()
+        if !trimmed.is_empty() && !items.contains(trimmed.clone()) {
+            items.push(trimmed)
+        }
+    }
+    if !items.contains(header_name.clone()) {
+        items.push(header_name.clone())
+    }
+    let joined: str = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            joined.push(", ")
+        }
+        joined.push(items[i].clone())
+        i += 1u64
+    }
+    let reply: Reply = bearer_set_reply_header(reply, header_name, value)
+    bearer_set_reply_header(
+        reply,
+        "Access-Control-Expose-Headers".clone(),
+        joined,
+    )
+}
+
+priv fn bearer_parse_set_cookie(
+    raw_header: str,
+) -> Option<(str, str, Option<i64>)> {
+    let parts: Vec<str> = raw_header.split(";")
+    if parts.len() == 0u64 {
+        return Option.None
+    }
+    let first: str = parts[0u64].trim().clone()
+    let eq_opt: Option<u64> = try {
+        Option.Some(first.find("=")?)
+    } catch {
+        _ => Option.None,
+    };
+    let eq: u64 = match eq_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let name: str = first[0u64..eq].clone()
+    if name.is_empty() {
+        return Option.None
+    }
+    let raw_value: str = first[eq + 1u64..first.len].clone()
+    let unquoted: str = if raw_value.len >= 2u64
+        && raw_value.byte(0u64) == 34u8
+        && raw_value.byte(raw_value.len - 1u64) == 34u8
+    {
+        raw_value[1u64..raw_value.len - 1u64].clone()
+    } else {
+        raw_value
+    };
+    let value: str = bearer_try_decode(unquoted)
+    let max_age: Option<i64> = Option.None
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let attr: str = parts[i].trim().clone()
+        let eq_attr: Option<u64> = try {
+            Option.Some(attr.find("=")?)
+        } catch {
+            _ => Option.None,
+        };
+        match eq_attr {
+            .Some(at) => {
+                let attr_name: str = credential_ascii_lower(
+                    attr[0u64..at].trim().clone(),
+                )
+                if attr_name == "max-age" {
+                    let attr_value: str = attr[at + 1u64..attr.len]
+                        .trim()
+                        .clone()
+                    let parsed: Option<i64> = bearer_parse_int_prefix(attr_value)
+                    max_age = parsed
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    Option.Some((name, value, max_age))
+}
+
+priv fn bearer_parse_int_prefix(text: str) -> Option<i64> {
+    let mut_i: u64 = 0u64
+    while mut_i < text.len {
+        let b: u8 = text.byte(mut_i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            mut_i += 1u64
+        } else {
+            break
+        }
+    }
+    let mut_negative: bool = false
+    if mut_i < text.len {
+        let b: u8 = text.byte(mut_i)
+        if b == 45u8 {
+            mut_negative = true
+            mut_i += 1u64
+        } else if b == 43u8 {
+            mut_i += 1u64
+        }
+    }
+    let start: u64 = mut_i
+    let mut_value: i64 = 0i64
+    while mut_i < text.len {
+        let b: u8 = text.byte(mut_i)
+        if b >= 48u8 && b <= 57u8 {
+            let digit: i64 = (b - 48u8).to_i64()
+            mut_value = std.i64.saturating_mul(mut_value, 10i64)
+            mut_value = std.i64.saturating_add(mut_value, digit)
+            mut_i += 1u64
+        } else {
+            break
+        }
+    }
+    if mut_i == start {
+        return Option.None
+    }
+    if mut_negative {
+        Option.Some(-mut_value)
+    } else {
+        Option.Some(mut_value)
+    }
+}
+
+/// Parse all response `Set-Cookie` headers for the session cookie, returning
+/// the decoded cookie value and parsed Max-Age (last matching cookie wins).
+pub fn bearer_session_cookie_from_reply(
+    config: Config,
+    reply: Reply,
+) -> Option<str> {
+    let settings: CookieSettings = config.cookies.clone()
+    let wanted: str = "${settings.secure_prefix}${settings.name}"
+    let mut_token: Option<str> = Option.None
+    let mut_max_age: Option<Option<i64>> = Option.None
+    for header in reply.headers {
+        if !header.name.eq_ignore_ascii_case("set-cookie".clone()) {
+            continue
+        }
+        match bearer_parse_set_cookie(header.value.clone()) {
+            .Some((name, value, max_age)) => if name == wanted {
+                mut_token = Option.Some(value)
+                mut_max_age = Option.Some(max_age)
+            },
+            .None => (),
+        }
+    }
+    let token: str = match mut_token {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if token.is_empty() {
+        return Option.None
+    }
+    match mut_max_age {
+        .Some(.Some(0i64)) => Option.None,
+        _ => Option.Some(token),
+    }
+}
+
+/// Global bearer after hook: expose newly set session tokens.
+pub fn bearer_after_reply(config: Config, move reply: Reply) -> Reply {
+    if !bearer_plugin_active(config.clone()) {
+        return reply
+    }
+    let token: Option<str> = bearer_session_cookie_from_reply(
+        config.clone(),
+        reply.clone(),
+    )
+    let value: str = match token {
+        .Some(found) => found,
+        .None => return reply,
+    };
+    bearer_attach_exposed_header(
+        reply,
+        "set-auth-token".clone(),
+        value,
+    )
+}
+
+/// `bearer` plugin feature: hook-only, no HTTP routes or schema extensions.
+pub fn bearer_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.bearer || !config.bearer.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            400u16,
+            "invalid_feature".clone(),
+            "bearer feature is not enabled".clone(),
+        )
+    }
+    let declaration: PublicType = PublicType {
+        name: "BearerDeclaration".clone(),
+        fields: [
+            PublicField { name: "requireSignature".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    }
+    Feature {
+        name: "bearer".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: [declaration],
+        ..Feature.new("bearer")
+    }
+}
+
+/// Hook-only handler contract. Bearer contributes no routes; any direct call
+/// resolves to 404.
+pub fn bearer_handle(call: Call) -> Reply fails { AuthError } {
+    let _ = call
+    error_reply(AuthError.new(
+        .Unsupported,
+        404u16,
+        "NOT_FOUND".clone(),
+        "not found".clone(),
+    ))
+}

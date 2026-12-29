@@ -1,0 +1,409 @@
+namespace bloody_auth
+
+/// Bounded pure Blood CBOR decoder for WebAuthn attestation objects,
+/// authenticator data public keys/extensions and COSE keys. Supports definite
+/// length maps/arrays/bytes/text and the integer/simple scalar types used by
+/// WebAuthn; rejects indefinite lengths, floats, excessive depth, oversized
+/// containers and trailing truncation.
+pub const PASSKEY_CBOR_MAX_BYTES: u64 = 65_536u64
+pub const PASSKEY_CBOR_MAX_DEPTH: u64 = 16u64
+pub const PASSKEY_CBOR_MAX_ITEMS: u64 = 1_024u64
+pub const PASSKEY_CBOR_MAX_CONTAINER: u64 = 1_024u64
+
+pub enum CborValue {
+    Uint { value: u64 },
+    Neg { magnitude: u64 },
+    Bytes { value: Vec<u8> },
+    Text { value: str },
+    Array { items: Vec<CborValue> },
+    Map { keys: Vec<CborValue>, values: Vec<CborValue> },
+    Tag { tag: u64, value: Vec<CborValue> },
+    Bool { value: bool },
+    Null,
+    Undefined,
+    Simple { value: u8 },
+}
+
+priv fn cbor_read_u64_be(data: [u8], pos: u64, count: u64) -> Option<u64> {
+    if pos + count > data.len() {
+        return Option.None
+    }
+    let mut_value: u64 = 0u64
+    let mut_i: u64 = 0u64
+    while mut_i < count {
+        mut_value = (mut_value << 8u64) | data[pos + mut_i].to_u64()
+        mut_i += 1u64
+    }
+    Option.Some(mut_value)
+}
+
+priv fn cbor_read_head(data: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    if pos >= data.len() {
+        return Option.None
+    }
+    let initial: u8 = data[pos]
+    let major: u64 = (initial >> 5u8).to_u64()
+    let additional: u8 = initial & 0x1fu8
+    if additional < 24u8 {
+        return Option.Some((major, additional.to_u64(), pos + 1u64))
+    }
+    if additional == 24u8 {
+        if pos + 2u64 > data.len() {
+            return Option.None
+        }
+        return Option.Some((major, data[pos + 1u64].to_u64(), pos + 2u64))
+    }
+    if additional == 25u8 {
+        let value: Option<u64> = cbor_read_u64_be(data, pos + 1u64, 2u64)
+        return match value {
+            .Some(v) => Option.Some((major, v, pos + 3u64)),
+            .None => Option.None,
+        }
+    }
+    if additional == 26u8 {
+        let value: Option<u64> = cbor_read_u64_be(data, pos + 1u64, 4u64)
+        return match value {
+            .Some(v) => Option.Some((major, v, pos + 5u64)),
+            .None => Option.None,
+        }
+    }
+    if additional == 27u8 {
+        let value: Option<u64> = cbor_read_u64_be(data, pos + 1u64, 8u64)
+        return match value {
+            .Some(v) => Option.Some((major, v, pos + 9u64)),
+            .None => Option.None,
+        }
+    }
+    Option.None
+}
+
+priv fn cbor_key_same(a: CborValue, b: CborValue) -> bool {
+    match a {
+        .Uint { value: av } => match b {
+            .Uint { value: bv } => av == bv,
+            _ => false,
+        },
+        .Neg { magnitude: av } => match b {
+            .Neg { magnitude: bv } => av == bv,
+            _ => false,
+        },
+        .Text { value: av } => match b {
+            .Text { value: bv } => av == bv,
+            _ => false,
+        },
+        .Bool { value: av } => match b {
+            .Bool { value: bv } => av == bv,
+            _ => false,
+        },
+        .Null => b is .Null,
+        .Undefined => b is .Undefined,
+        _ => false,
+    }
+}
+
+priv fn cbor_decode_at(
+    data: [u8],
+    pos: u64,
+    depth: u64,
+    items: u64,
+) -> Option<(CborValue, u64, u64)> {
+    if depth > PASSKEY_CBOR_MAX_DEPTH || items >= PASSKEY_CBOR_MAX_ITEMS {
+        return Option.None
+    }
+    let mut_items: u64 = items + 1u64
+    let head: (u64, u64, u64) = match cbor_read_head(data, pos) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let major: u64 = head.0
+    let argument: u64 = head.1
+    let next_pos: u64 = head.2
+    if major == 0u64 {
+        return Option.Some((CborValue.Uint { value: argument }, next_pos, mut_items))
+    }
+    if major == 1u64 {
+        return Option.Some((CborValue.Neg { magnitude: argument }, next_pos, mut_items))
+    }
+    if major == 2u64 {
+        if argument > PASSKEY_CBOR_MAX_BYTES || next_pos + argument > data.len() {
+            return Option.None
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(argument)
+        let mut_i: u64 = 0u64
+        while mut_i < argument {
+            out.push(data[next_pos + mut_i])
+            mut_i += 1u64
+        }
+        return Option.Some((CborValue.Bytes { value: out }, next_pos + argument, mut_items))
+    }
+    if major == 3u64 {
+        if argument > PASSKEY_CBOR_MAX_BYTES || next_pos + argument > data.len() {
+            return Option.None
+        }
+        let slice: [u8] = data[next_pos..next_pos + argument]
+        let text: str = try {
+            std.bytes.to_str(slice)?
+        } catch {
+            _ => return Option.None,
+        };
+        return Option.Some((CborValue.Text { value: text }, next_pos + argument, mut_items))
+    }
+    if major == 4u64 {
+        if argument > PASSKEY_CBOR_MAX_CONTAINER {
+            return Option.None
+        }
+        let items: Vec<CborValue> = Vec.with_capacity<CborValue>(argument)
+        let mut_cursor: u64 = next_pos
+        let mut_i: u64 = 0u64
+        while mut_i < argument {
+            let decoded: (CborValue, u64, u64) =
+                match cbor_decode_at(data, mut_cursor, depth + 1u64, mut_items) {
+                    .Some(value) => value,
+                    .None => return Option.None,
+                };
+            items.push(decoded.0)
+            mut_cursor = decoded.1
+            mut_items = decoded.2
+            mut_i += 1u64
+        }
+        return Option.Some((
+            CborValue.Array { items: items },
+            mut_cursor,
+            mut_items,
+        ))
+    }
+    if major == 5u64 {
+        if argument > PASSKEY_CBOR_MAX_CONTAINER {
+            return Option.None
+        }
+        let keys: Vec<CborValue> = Vec.with_capacity<CborValue>(argument)
+        let values: Vec<CborValue> = Vec.with_capacity<CborValue>(argument)
+        let mut_cursor: u64 = next_pos
+        let mut_i: u64 = 0u64
+        while mut_i < argument {
+            let key_decoded: (CborValue, u64, u64) =
+                match cbor_decode_at(data, mut_cursor, depth + 1u64, mut_items) {
+                    .Some(value) => value,
+                    .None => return Option.None,
+                };
+            let key_value: CborValue = key_decoded.0
+            mut_cursor = key_decoded.1
+            mut_items = key_decoded.2
+            let value_decoded: (CborValue, u64, u64) =
+                match cbor_decode_at(data, mut_cursor, depth + 1u64, mut_items) {
+                    .Some(value) => value,
+                    .None => return Option.None,
+                };
+            let entry_value: CborValue = value_decoded.0
+            mut_cursor = value_decoded.1
+            mut_items = value_decoded.2
+            let mut_j: u64 = 0u64
+            while mut_j < keys.len() {
+                if cbor_key_same(keys[mut_j].clone(), key_value.clone()) {
+                    return Option.None
+                }
+                mut_j += 1u64
+            }
+            keys.push(key_value)
+            values.push(entry_value)
+            mut_i += 1u64
+        }
+        return Option.Some((
+            CborValue.Map { keys: keys, values: values },
+            mut_cursor,
+            mut_items,
+        ))
+    }
+    if major == 6u64 {
+        let decoded: (CborValue, u64, u64) =
+            match cbor_decode_at(data, next_pos, depth + 1u64, mut_items) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+        let inner: Vec<CborValue> = Vec.with_capacity<CborValue>(1u64)
+        inner.push(decoded.0)
+        return Option.Some((
+            CborValue.Tag { tag: argument, value: inner },
+            decoded.1,
+            decoded.2,
+        ))
+    }
+    if major == 7u64 {
+        if argument == 20u64 {
+            return Option.Some((CborValue.Bool { value: false }, next_pos, mut_items))
+        }
+        if argument == 21u64 {
+            return Option.Some((CborValue.Bool { value: true }, next_pos, mut_items))
+        }
+        if argument == 22u64 {
+            return Option.Some((CborValue.Null, next_pos, mut_items))
+        }
+        if argument == 23u64 {
+            return Option.Some((CborValue.Undefined, next_pos, mut_items))
+        }
+        if argument <= 19u64 {
+            return Option.Some((
+                CborValue.Simple { value: argument.to_u8() },
+                next_pos,
+                mut_items,
+            ))
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+/// Decode the first CBOR item in `input`, returning its consumed byte length.
+pub fn cbor_decode_with_len(input: [u8]) -> Option<(CborValue, u64)> {
+    if input.len() == 0u64 || input.len() > PASSKEY_CBOR_MAX_BYTES {
+        return Option.None
+    }
+    let decoded: (CborValue, u64, u64) = match cbor_decode_at(input, 0u64, 0u64, 0u64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    Option.Some((decoded.0, decoded.1))
+}
+
+pub fn cbor_decode(input: [u8]) -> Option<CborValue> {
+    match cbor_decode_with_len(input) {
+        .Some(value) => Option.Some(value.0),
+        .None => Option.None,
+    }
+}
+
+pub fn cbor_as_i64(value: CborValue) -> Option<i64> {
+    match value {
+        .Uint { value: unsigned } => if unsigned <= 9_223_372_036_854_775_807u64 {
+            Option.Some(unsigned.to_i64())
+        } else {
+            Option.None
+        },
+        .Neg { magnitude } => if magnitude < 9_223_372_036_854_775_807u64 {
+            Option.Some(-1i64 - magnitude.to_i64())
+        } else {
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn cbor_as_bytes(value: CborValue) -> Option<Vec<u8>> {
+    match value {
+        .Bytes { value: bytes } => Option.Some(bytes.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn cbor_as_text(value: CborValue) -> Option<str> {
+    match value {
+        .Text { value: text } => Option.Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn cbor_map_get_int(map: CborValue, key: i64) -> Option<CborValue> {
+    match map {
+        .Map { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                match cbor_as_i64(keys[i].clone()) {
+                    .Some(found) => if found == key {
+                        return Option.Some(values[i].clone())
+                    },
+                    .None => (),
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn cbor_map_get_text(map: CborValue, key: str) -> Option<CborValue> {
+    match map {
+        .Map { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                match keys[i].clone() {
+                    .Text { value } => if value == key {
+                        return Option.Some(values[i].clone())
+                    },
+                    _ => (),
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn cbor_map_len(value: CborValue) -> Option<u64> {
+    match value {
+        .Map { keys, .. } => Option.Some(keys.len()),
+        _ => Option.None,
+    }
+}
+
+pub fn cbor_array_len(value: CborValue) -> Option<u64> {
+    match value {
+        .Array { items } => Option.Some(items.len()),
+        _ => Option.None,
+    }
+}
+
+pub fn cbor_array_items(value: CborValue) -> Option<Vec<CborValue>> {
+    match value {
+        .Array { items } => Option.Some(items.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn passkey_cbor_test_hex(hex: str) -> Vec<u8> {
+    let parsed: Option<Vec<u8>> = try {
+        Option.Some(std.enc.hex_decode_vec(hex)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => value,
+        .None => Vec.new<u8>(),
+    }
+}
+
+test "passkey_cbor_decodes_maps_arrays_bytes_and_integers" {
+    // Indefinite-length arrays are rejected (0x9f).
+    let indefinite: Vec<u8> =
+        passkey_cbor_test_hex("a3616101616282010261639f0102ff".clone())
+    assert cbor_decode(indefinite.view_of()) is .None
+    let sample: Vec<u8> =
+        passkey_cbor_test_hex("a361610161628201026163820102".clone())
+    let decoded: CborValue = match cbor_decode(sample.view_of()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            CborValue.Null
+        },
+    };
+    assert cbor_map_len(decoded.clone()) == Option.Some(3u64)
+    assert cbor_as_i64(cbor_map_get_text(decoded.clone(), "a".clone()) ?? CborValue.Null) == Option.Some(1i64)
+    assert cbor_array_len(cbor_map_get_text(decoded.clone(), "b".clone()) ?? CborValue.Null) == Option.Some(2u64)
+    let neg_sample: Vec<u8> = passkey_cbor_test_hex("a12020".clone())
+    let neg: CborValue = match cbor_decode(neg_sample.view_of()) {
+        .Some(value) => value,
+        .None => CborValue.Null,
+    };
+    assert cbor_as_i64(cbor_map_get_int(neg, -1i64) ?? CborValue.Null) == Option.Some(-1i64)
+}
+
+test "passkey_cbor_bounds_depth_items_and_input" {
+    let deep: Vec<u8> =
+        passkey_cbor_test_hex("81818181818181818181818181818181818181".clone())
+    assert cbor_decode(deep.view_of()) is .None
+    let huge: Vec<u8> = Vec.filled<u8>(PASSKEY_CBOR_MAX_BYTES + 1u64, 0u8)
+    assert cbor_decode(huge.view_of()) is .None
+    let invalid: Vec<u8> = passkey_cbor_test_hex("9f".clone())
+    assert cbor_decode(invalid.view_of()) is .None
+}

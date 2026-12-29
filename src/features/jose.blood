@@ -540,7 +540,10 @@ pub fn rs256_verify_signature(token: str, keys: str) -> str fails { AuthError } 
         }
         fail rs256_signature_failed()
     }
-    let payload_bytes: Vec<u8> = match rs256_b64url_decode(payload_b64) {
+    let payload_bytes: Vec<u8> = match jws_b64url_decode_with_limit(
+        payload_b64,
+        jose_payload_b64_max_len(),
+    ) {
         .Some(value) => value,
         .None => fail rs256_invalid_token(),
     }
@@ -548,6 +551,9 @@ pub fn rs256_verify_signature(token: str, keys: str) -> str fails { AuthError } 
         std.bytes.to_str(payload_bytes.view_of())?
     } catch {
         _ => fail rs256_invalid_token(),
+    };
+    if payload_text.len() > MAX_JWT_CLAIMS_BYTES {
+        fail rs256_invalid_token()
     }
     let payload: std.json.Value = match rs256_parse_json_value(payload_text.clone()) {
         .Some(value) => value,
@@ -625,13 +631,15 @@ pub fn jose_verify_full(
     max_age_seconds: i64,
     tolerance_seconds: i64,
 ) -> str needs { std.sys.Clock } fails { AuthError } {
-    if alg != JOSE_RS256 {
+    if alg != JOSE_RS256 && alg != JOSE_EDDSA && alg != JOSE_ES256
+        && alg != JOSE_ES512 && alg != JOSE_PS256
+    {
         fail rs256_unsupported_alg()
     }
     if issuer.is_empty() || audience.is_empty() {
         fail rs256_invalid_token()
     }
-    let claims_text: str = rs256_verify_signature(token, keys)?
+    let claims_text: str = jose_verify_jwks_signature(token, keys, alg)?
     let payload: std.json.Value = match rs256_parse_json_value(claims_text.clone()) {
         .Some(value) => value,
         .None => fail rs256_invalid_token(),
@@ -829,4 +837,2916 @@ pub fn jose_rs256_sign_jwk(
         std.enc.Base64.UrlNoPad,
     )
     "${signing_input}.${signature_b64}"
+}
+
+// ---------------------------------------------------------------------------
+// Pure Blood JOSE signing/verification and JWK key generation (Plan 05.3)
+// ---------------------------------------------------------------------------
+
+pub const JOSE_EDDSA: str = "EdDSA"
+pub const JOSE_ES256: str = "ES256"
+pub const JOSE_ES384: str = "ES384"
+pub const JOSE_ES512: str = "ES512"
+pub const JOSE_PS256: str = "PS256"
+
+priv fn jws_random_unavailable() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "jws_random_unavailable",
+        "secure randomness unavailable",
+    )
+}
+
+priv fn jose_invalid_private_key() -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        500u16,
+        "invalid_jwt_private_key",
+        "Invalid JWT private key",
+    )
+}
+
+priv fn jws_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    let out: Vec<u8> = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        _ => fail jws_random_unavailable(),
+    };
+    if out.len() != n {
+        fail jws_random_unavailable()
+    }
+    out
+}
+
+priv fn jose_bigint_from_hex(text: str) -> Option<std.bigint.BigInt> {
+    let parsed: Option<std.bigint.BigInt> = try {
+        Option.Some(std.bigint.BigInt.parse_radix(text.clone(), 16u32)?)
+    } catch {
+        _ => Option.None,
+    };
+    parsed
+}
+
+priv fn jose_bigint_mod(x: std.bigint.BigInt, m: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    if m.is_zero() || m.is_neg() {
+        return Option.None
+    }
+    let r: Option<std.bigint.BigInt> = try {
+        Option.Some(std.bigint.BigInt.rem(x, m.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match r {
+        .Some(value) => if value.is_neg() {
+            Option.Some(std.bigint.BigInt.add(value, m))
+        } else {
+            Option.Some(value)
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn jose_bigint_mod_add(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> {
+    jose_bigint_mod(std.bigint.BigInt.add(a, b), m)
+}
+
+priv fn jose_bigint_mod_sub(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> {
+    jose_bigint_mod(std.bigint.BigInt.sub(a, b), m)
+}
+
+priv fn jose_bigint_mod_mul(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> {
+    jose_bigint_mod(std.bigint.BigInt.mul(a, b), m)
+}
+
+priv fn jose_bigint_modinv(
+    a: std.bigint.BigInt,
+    m: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> {
+    let start: Option<std.bigint.BigInt> = jose_bigint_mod(a, m.clone())
+    let mut_newr: std.bigint.BigInt = match start {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if mut_newr.is_zero() {
+        return Option.None
+    }
+    let mut_r: std.bigint.BigInt = m.clone()
+    let mut_t: std.bigint.BigInt = std.bigint.BigInt.zero()
+    let mut_newt: std.bigint.BigInt = std.bigint.BigInt.one()
+    let mut_guard: u64 = 0u64
+    while !mut_newr.is_zero() {
+        mut_guard += 1u64
+        if mut_guard > 4096u64 {
+            return Option.None
+        }
+        let division: Result<(std.bigint.BigInt, std.bigint.BigInt), std.DivByZero> = try {
+            Result.Ok(std.bigint.BigInt.div_rem(mut_r.clone(), mut_newr.clone())?)
+        } catch {
+            _ => Result.Err(std.DivByZero {}),
+        };
+        let pair: (std.bigint.BigInt, std.bigint.BigInt) = match division {
+            .Ok(value) => value,
+            .Err(_) => return Option.None,
+        };
+        let quotient: std.bigint.BigInt = pair.0
+        let remainder: std.bigint.BigInt = pair.1
+        let next_t: std.bigint.BigInt = std.bigint.BigInt.sub(
+            mut_t.clone(),
+            std.bigint.BigInt.mul(quotient, mut_newt.clone()),
+        )
+        mut_t = mut_newt.clone()
+        mut_newt = next_t
+        mut_r = mut_newr.clone()
+        mut_newr = remainder
+    }
+    if mut_r != std.bigint.BigInt.one() {
+        return Option.None
+    }
+    jose_bigint_mod(mut_t, m)
+}
+
+priv fn jose_bigint_odd(value: std.bigint.BigInt) -> bool {
+    !std.bigint.BigInt.bit_and(value, std.bigint.BigInt.one()).is_zero()
+}
+
+priv fn jose_bigint_random_bits(bits: u64) -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    if bits == 0u64 {
+        return Vec.new<u8>()
+    }
+    let byte_len: u64 = (bits + 7u64) / 8u64
+    let raw: Vec<u8> = jws_random_bytes(byte_len)?
+    let rem: u64 = bits % 8u64
+    if rem != 0u64 {
+        let mask: u8 = (1u8 << rem.to_u8()) - 1u8
+        raw[0u64] = raw[0u64] & mask
+    }
+    raw
+}
+
+priv fn jose_random_bigint_below(
+    limit: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> needs { std.sys.Random } fails { AuthError } {
+    if limit.is_zero() || limit.is_neg() {
+        return Option.None
+    }
+    let bits: u64 = std.bigint.BigInt.bit_len(limit.clone())
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 256u64 {
+        mut_attempt += 1u64
+        let raw: Vec<u8> = jose_bigint_random_bits(bits)?
+        let candidate: Option<std.bigint.BigInt> = rs256_bigint_from_bytes(raw.view_of())
+        match candidate {
+            .Some(value) => if !value.is_neg() && value < limit {
+                return Option.Some(value)
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn jose_random_scalar(
+    order: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> needs { std.sys.Random } fails { AuthError } {
+    if order.is_zero() || order.is_neg() || order == std.bigint.BigInt.one() {
+        return Option.None
+    }
+    let bound: std.bigint.BigInt = std.bigint.BigInt.sub(order.clone(), std.bigint.BigInt.one())
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 256u64 {
+        mut_attempt += 1u64
+        let raw_opt: Option<std.bigint.BigInt> = jose_random_bigint_below(bound.clone())?
+        match raw_opt {
+            .Some(raw) => {
+                let candidate: std.bigint.BigInt = std.bigint.BigInt.add(raw, std.bigint.BigInt.one())
+                if candidate.is_pos() && candidate < order {
+                    return Option.Some(candidate)
+                }
+            },
+            .None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+priv fn jose_sha256_vec(data: [u8]) -> Vec<u8> {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(digest[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn jose_sha512_vec(data: [u8]) -> Vec<u8> {
+    let digest: [u8; 64] = std.crypto.sha512(data)
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        out.push(digest[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn jose_fixed32(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 32u64 {
+        return Option.None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// NIST P-256 and P-521 ECDSA
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct EcCurve {
+    pub p: std.bigint.BigInt,
+    pub a: std.bigint.BigInt,
+    pub b: std.bigint.BigInt,
+    pub n: std.bigint.BigInt,
+    pub gx: std.bigint.BigInt,
+    pub gy: std.bigint.BigInt,
+    pub coord_len: u64,
+}
+
+@derive(Eq)
+priv struct EcPoint {
+    pub x: std.bigint.BigInt,
+    pub y: std.bigint.BigInt,
+    pub infinity: bool,
+}
+
+priv fn ec_curve(alg: str) -> Option<EcCurve> {
+    if alg == JOSE_ES256 {
+        let p: std.bigint.BigInt = match jose_bigint_from_hex(
+            "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let b: std.bigint.BigInt = match jose_bigint_from_hex(
+            "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let n: std.bigint.BigInt = match jose_bigint_from_hex(
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let gx: std.bigint.BigInt = match jose_bigint_from_hex(
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let gy: std.bigint.BigInt = match jose_bigint_from_hex(
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let a: std.bigint.BigInt = match jose_bigint_mod_sub(
+            p.clone(),
+            std.bigint.BigInt.from_u64(3u64),
+            p.clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        Option.Some(EcCurve {
+            p: p,
+            a: a,
+            b: b,
+            n: n,
+            gx: gx,
+            gy: gy,
+            coord_len: 32u64,
+        })
+    } else if alg == JOSE_ES384 {
+        let p: std.bigint.BigInt = match jose_bigint_from_hex(
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let b: std.bigint.BigInt = match jose_bigint_from_hex(
+            "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let n: std.bigint.BigInt = match jose_bigint_from_hex(
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let gx: std.bigint.BigInt = match jose_bigint_from_hex(
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let gy: std.bigint.BigInt = match jose_bigint_from_hex(
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let a: std.bigint.BigInt = match jose_bigint_mod_sub(
+            p.clone(),
+            std.bigint.BigInt.from_u64(3u64),
+            p.clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        Option.Some(EcCurve {
+            p: p,
+            a: a,
+            b: b,
+            n: n,
+            gx: gx,
+            gy: gy,
+            coord_len: 48u64,
+        })
+    } else if alg == JOSE_ES512 {
+        let p: std.bigint.BigInt = match jose_bigint_from_hex(
+            "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let b: std.bigint.BigInt = match jose_bigint_from_hex(
+            "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let n: std.bigint.BigInt = match jose_bigint_from_hex(
+            "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let gx: std.bigint.BigInt = match jose_bigint_from_hex(
+            "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let gy: std.bigint.BigInt = match jose_bigint_from_hex(
+            "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        let a: std.bigint.BigInt = match jose_bigint_mod_sub(
+            p.clone(),
+            std.bigint.BigInt.from_u64(3u64),
+            p.clone(),
+        ) {
+            .Some(v) => v,
+            .None => return Option.None,
+        };
+        Option.Some(EcCurve {
+            p: p,
+            a: a,
+            b: b,
+            n: n,
+            gx: gx,
+            gy: gy,
+            coord_len: 66u64,
+        })
+    } else {
+        Option.None
+    }
+}
+
+priv fn ec_point_infinity() -> EcPoint {
+    EcPoint {
+        x: std.bigint.BigInt.zero(),
+        y: std.bigint.BigInt.zero(),
+        infinity: true,
+    }
+}
+
+priv fn ec_point_from_xy(
+    x: std.bigint.BigInt,
+    y: std.bigint.BigInt,
+    curve: EcCurve,
+) -> Option<EcPoint> {
+    if x.is_neg() || y.is_neg() || x >= curve.p.clone() || y >= curve.p.clone() {
+        return Option.None
+    }
+    let y2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        y.clone(),
+        y.clone(),
+        curve.p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x2: std.bigint.BigInt = match jose_bigint_mod_mul(
+        x.clone(),
+        x.clone(),
+        curve.p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x3: std.bigint.BigInt = match jose_bigint_mod_mul(
+        x2,
+        x.clone(),
+        curve.p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let ax: std.bigint.BigInt = match jose_bigint_mod_mul(
+        curve.a.clone(),
+        x.clone(),
+        curve.p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let rhs: std.bigint.BigInt = match jose_bigint_mod_add(
+        jose_bigint_mod_add(x3, ax, curve.p.clone()) ?? std.bigint.BigInt.zero(),
+        curve.b.clone(),
+        curve.p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    if y2 != rhs {
+        return Option.None
+    }
+    Option.Some(EcPoint {
+        x: x.clone(),
+        y: y.clone(),
+        infinity: false,
+    })
+}
+
+priv fn ec_point_double(point: EcPoint, curve: EcCurve) -> Option<EcPoint> {
+    if point.infinity || point.y.is_zero() {
+        return Option.Some(ec_point_infinity())
+    }
+    let p: std.bigint.BigInt = curve.p.clone()
+    let x2: std.bigint.BigInt = match jose_bigint_mod_mul(point.x.clone(), point.x.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let three_x2: std.bigint.BigInt = std.bigint.BigInt.mul(
+        std.bigint.BigInt.from_u64(3u64),
+        x2,
+    );
+    let numerator: std.bigint.BigInt = match jose_bigint_mod_add(three_x2, curve.a.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let two_y: std.bigint.BigInt = match jose_bigint_mod(
+        std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(2u64), point.y.clone()),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let inv: std.bigint.BigInt = match jose_bigint_modinv(two_y, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let lambda: std.bigint.BigInt = match jose_bigint_mod_mul(numerator, inv, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let lambda2: std.bigint.BigInt = match jose_bigint_mod_mul(lambda.clone(), lambda.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let two_x: std.bigint.BigInt = match jose_bigint_mod(
+        std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(2u64), point.x.clone()),
+        p.clone(),
+    ) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x3: std.bigint.BigInt = match jose_bigint_mod_sub(lambda2, two_x, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x_diff: std.bigint.BigInt = match jose_bigint_mod_sub(point.x.clone(), x3.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let lambda_x: std.bigint.BigInt = match jose_bigint_mod_mul(lambda, x_diff, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let y3: std.bigint.BigInt = match jose_bigint_mod_sub(lambda_x, point.y.clone(), p) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    Option.Some(EcPoint {
+        x: x3,
+        y: y3,
+        infinity: false,
+    })
+}
+
+priv fn ec_point_add(a: EcPoint, b: EcPoint, curve: EcCurve) -> Option<EcPoint> {
+    if a.infinity {
+        return Option.Some(b.clone())
+    }
+    if b.infinity {
+        return Option.Some(a.clone())
+    }
+    if a.x == b.x {
+        let sum_y: Option<std.bigint.BigInt> = jose_bigint_mod_add(
+            a.y.clone(),
+            b.y.clone(),
+            curve.p.clone(),
+        )
+        return match sum_y {
+            .Some(v) => if v.is_zero() {
+                Option.Some(ec_point_infinity())
+            } else {
+                ec_point_double(a, curve)
+            },
+            .None => Option.None,
+        }
+    }
+    let p: std.bigint.BigInt = curve.p.clone()
+    let numerator: std.bigint.BigInt = match jose_bigint_mod_sub(b.y.clone(), a.y.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let denominator: std.bigint.BigInt = match jose_bigint_mod_sub(b.x.clone(), a.x.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let inv: std.bigint.BigInt = match jose_bigint_modinv(denominator, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let lambda: std.bigint.BigInt = match jose_bigint_mod_mul(numerator, inv, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let lambda2: std.bigint.BigInt = match jose_bigint_mod_mul(lambda.clone(), lambda.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x_sum: std.bigint.BigInt = match jose_bigint_mod_add(a.x.clone(), b.x.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x3: std.bigint.BigInt = match jose_bigint_mod_sub(lambda2, x_sum, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let x_diff: std.bigint.BigInt = match jose_bigint_mod_sub(a.x.clone(), x3.clone(), p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let lambda_x: std.bigint.BigInt = match jose_bigint_mod_mul(lambda, x_diff, p.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let y3: std.bigint.BigInt = match jose_bigint_mod_sub(lambda_x, a.y.clone(), p) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    Option.Some(EcPoint {
+        x: x3,
+        y: y3,
+        infinity: false,
+    })
+}
+
+priv fn ec_scalar_mul(
+    scalar: std.bigint.BigInt,
+    point: EcPoint,
+    curve: EcCurve,
+) -> Option<EcPoint> {
+    if scalar.is_neg() {
+        return Option.None
+    }
+    let bits: u64 = std.bigint.BigInt.bit_len(scalar.clone())
+    let mut_result: EcPoint = ec_point_infinity()
+    let mut_i: u64 = bits
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let doubled: Option<EcPoint> = ec_point_double(mut_result, curve.clone())
+        mut_result = match doubled {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let bit: std.bigint.BigInt = std.bigint.BigInt.bit_and(
+            std.bigint.BigInt.shr(scalar.clone(), mut_i),
+            std.bigint.BigInt.one(),
+        )
+        if !bit.is_zero() {
+            let added: Option<EcPoint> = ec_point_add(mut_result, point.clone(), curve.clone())
+            mut_result = match added {
+                .Some(value) => value,
+                .None => return Option.None,
+            }
+        }
+    }
+    Option.Some(mut_result)
+}
+
+priv fn ec_hash_to_int(hash: Vec<u8>, curve: EcCurve) -> Option<std.bigint.BigInt> {
+    let z: std.bigint.BigInt = match rs256_bigint_from_bytes(hash.view_of()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let hash_bits: u64 = hash.len() * 8u64
+    let n_bits: u64 = std.bigint.BigInt.bit_len(curve.n.clone())
+    if hash_bits > n_bits {
+        let shift: u64 = hash_bits - n_bits
+        return Option.Some(std.bigint.BigInt.shr(z, shift))
+    }
+    Option.Some(z)
+}
+
+priv fn ec_sign_hash(
+    hash: Vec<u8>,
+    private_d: std.bigint.BigInt,
+    curve: EcCurve,
+) -> Option<Vec<u8>> needs { std.sys.Random } fails { AuthError } {
+    let z: std.bigint.BigInt = match ec_hash_to_int(hash, curve.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let g: EcPoint = match ec_point_from_xy(curve.gx.clone(), curve.gy.clone(), curve.clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    };
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 64u64 {
+        mut_attempt += 1u64
+        let k_opt: Option<std.bigint.BigInt> = try {
+            jose_random_scalar(curve.n.clone())?
+        } catch {
+            _ => Option.None,
+        };
+        let k: std.bigint.BigInt = match k_opt {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let kg: EcPoint = match ec_scalar_mul(k.clone(), g.clone(), curve.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        };
+        if kg.infinity {
+            continue
+        }
+        let r: std.bigint.BigInt = match jose_bigint_mod(kg.x, curve.n.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        };
+        if r.is_zero() {
+            continue
+        }
+        let rd: std.bigint.BigInt = match jose_bigint_mod_mul(
+            r.clone(),
+            private_d.clone(),
+            curve.n.clone(),
+        ) {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let sum: std.bigint.BigInt = match jose_bigint_mod_add(z.clone(), rd, curve.n.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let k_inv: std.bigint.BigInt = match jose_bigint_modinv(k, curve.n.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let s: std.bigint.BigInt = match jose_bigint_mod_mul(k_inv, sum, curve.n.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        };
+        if s.is_zero() {
+            continue
+        }
+        let r_bytes: Option<Vec<u8>> = rs256_bigint_to_bytes_padded(r, curve.coord_len)
+        let s_bytes: Option<Vec<u8>> = rs256_bigint_to_bytes_padded(s, curve.coord_len)
+        let rb: Vec<u8> = match r_bytes {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let sb: Vec<u8> = match s_bytes {
+            .Some(v) => v,
+            .None => continue,
+        };
+        let sig: Vec<u8> = Vec.with_capacity<u8>(curve.coord_len * 2u64)
+        for b in rb {
+            sig.push(b)
+        }
+        for b in sb {
+            sig.push(b)
+        }
+        return Option.Some(sig)
+    }
+    Option.None
+}
+
+priv fn ec_verify_hash(
+    hash: Vec<u8>,
+    signature: [u8],
+    public_x: std.bigint.BigInt,
+    public_y: std.bigint.BigInt,
+    curve: EcCurve,
+) -> bool {
+    let coord_len: u64 = curve.coord_len
+    if signature.len() != coord_len * 2u64 {
+        return false
+    }
+    let r_bytes: Vec<u8> = Vec.with_capacity<u8>(coord_len)
+    let s_bytes: Vec<u8> = Vec.with_capacity<u8>(coord_len)
+    let mut_i: u64 = 0u64
+    while mut_i < coord_len {
+        r_bytes.push(signature[mut_i])
+        s_bytes.push(signature[coord_len + mut_i])
+        mut_i += 1u64
+    }
+    let r: std.bigint.BigInt = match rs256_bigint_from_bytes(r_bytes.view_of()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let s: std.bigint.BigInt = match rs256_bigint_from_bytes(s_bytes.view_of()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    if r.is_neg() || s.is_neg() || r.is_zero() || s.is_zero()
+        || r >= curve.n.clone() || s >= curve.n.clone()
+    {
+        return false
+    }
+    let public_point: EcPoint = match ec_point_from_xy(public_x, public_y, curve.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let z: std.bigint.BigInt = match ec_hash_to_int(hash, curve.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let w: std.bigint.BigInt = match jose_bigint_modinv(s, curve.n.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let u1: std.bigint.BigInt = match jose_bigint_mod_mul(z, w.clone(), curve.n.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let u2: std.bigint.BigInt = match jose_bigint_mod_mul(r.clone(), w, curve.n.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let g: EcPoint = match ec_point_from_xy(curve.gx.clone(), curve.gy.clone(), curve.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let p1: EcPoint = match ec_scalar_mul(u1, g, curve.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let p2: EcPoint = match ec_scalar_mul(u2, public_point, curve.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    let sum: EcPoint = match ec_point_add(p1, p2, curve.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    };
+    if sum.infinity {
+        return false
+    }
+    match jose_bigint_mod(sum.x, curve.n) {
+        .Some(value) => value == r,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JWK parsing, RSA-PSS/RS256 signing and pure Blood key generation
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct JwkEdKey {
+    pub kid: Option<str>,
+    pub x: Vec<u8>,
+    pub d: Option<Vec<u8>>,
+}
+
+@derive(Eq)
+priv struct JwkEcKey {
+    pub kid: Option<str>,
+    pub alg: str,
+    pub x: std.bigint.BigInt,
+    pub y: std.bigint.BigInt,
+    pub d: Option<std.bigint.BigInt>,
+}
+
+@derive(Eq)
+priv struct JwkRsaKey {
+    pub kid: Option<str>,
+    pub n: std.bigint.BigInt,
+    pub e: std.bigint.BigInt,
+    pub d: Option<std.bigint.BigInt>,
+    pub p: Option<std.bigint.BigInt>,
+    pub q: Option<std.bigint.BigInt>,
+    pub dp: Option<std.bigint.BigInt>,
+    pub dq: Option<std.bigint.BigInt>,
+    pub qi: Option<std.bigint.BigInt>,
+    pub modulus_bits: u64,
+    pub modulus_bytes: u64,
+}
+
+priv fn jws_b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn jws_b64url_decode_with_limit(text: str, max_len: u64) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() > max_len {
+        return Option.None
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text.clone())
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+priv fn jws_b64url_decode(text: str) -> Option<Vec<u8>> {
+    jws_b64url_decode_with_limit(text, 4096u64)
+}
+
+priv fn jose_payload_b64_max_len() -> u64 {
+    ((MAX_JWT_CLAIMS_BYTES + 2u64) / 3u64) * 4u64
+}
+
+priv fn jws_json_optional_text(
+    root: std.json.Value,
+    key: str,
+) -> Option<Option<str>> {
+    match root.get_view(key) {
+        .None => Option.Some(Option.None),
+        .Some(view) => match view.as_str_view() {
+            .Some(text) => Option.Some(Option.Some(text.to_owned())),
+            .None => Option.None,
+        },
+    }
+}
+
+priv fn jws_jwk_common_ok(
+    root: std.json.Value,
+    expected_alg: str,
+    allow_alg_absent: bool,
+) -> Option<Option<str>> {
+    let alg_opt: Option<Option<str>> = jws_json_optional_text(root.clone(), "alg".clone())
+    let alg: Option<str> = match alg_opt {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    match alg.clone() {
+        .Some(found) => if found != expected_alg {
+            return Option.None
+        },
+        .None => if !allow_alg_absent {
+            return Option.None
+        },
+    }
+    let use_opt: Option<Option<str>> = jws_json_optional_text(root.clone(), "use".clone())
+    match use_opt {
+        .Some(value) => match value {
+            .Some(found) => if found != "sig" {
+                return Option.None
+            },
+            .None => (),
+        },
+        .None => return Option.None,
+    }
+    match root.get_view("key_ops".clone()) {
+        .None => (),
+        .Some(view) => match view.to_owned() {
+            .List { items } => {
+                let mut_allowed: bool = false
+                let i: u64 = 0u64
+                while i < items.len() {
+                    match items[i].clone() {
+                        .Str { value } => {
+                            if value == "sign" || value == "verify" {
+                                mut_allowed = true
+                            }
+                        },
+                        _ => return Option.None,
+                    }
+                    i += 1u64
+                }
+                if !mut_allowed {
+                    return Option.None
+                }
+            },
+            _ => return Option.None,
+        },
+    }
+    let kid_opt: Option<Option<str>> = jws_json_optional_text(root, "kid".clone())
+    match kid_opt {
+        .Some(value) => match value {
+            .Some(kid) => if kid.len() > 128u64 || rs256_has_control(kid) {
+                return Option.None
+            },
+            .None => (),
+        },
+        .None => return Option.None,
+    }
+    Option.Some(alg)
+}
+
+priv fn jws_parse_ed_jwk(
+    jwk_json: str,
+    require_private: bool,
+) -> Option<JwkEdKey> {
+    if jwk_json.is_empty() || jwk_json.len() > JOSE_MAX_PRIVATE_JWK_BYTES {
+        return Option.None
+    }
+    let root: std.json.Value = match rs256_parse_json_value(jwk_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    if rs256_json_str(root.clone(), "kty".clone()) != Option.Some("OKP".clone()) {
+        return Option.None
+    }
+    if rs256_json_str(root.clone(), "crv".clone()) != Option.Some("Ed25519".clone()) {
+        return Option.None
+    }
+    match jws_jwk_common_ok(root.clone(), JOSE_EDDSA.clone(), true) {
+        .Some(_) => (),
+        .None => return Option.None,
+    }
+    let kid: Option<str> = match jws_json_optional_text(root.clone(), "kid".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let x_b64: str = match rs256_json_str(root.clone(), "x".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let x: Vec<u8> = match jws_b64url_decode(x_b64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if x.len() != 32u64 {
+        return Option.None
+    }
+    let d_b64: Option<str> = match jws_json_optional_text(root.clone(), "d".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let d: Option<Vec<u8>> = match d_b64 {
+        .Some(text) => match jws_b64url_decode(text) {
+            .Some(value) => if value.len() != 32u64 {
+                return Option.None
+            } else {
+                Option.Some(value)
+            },
+            .None => return Option.None,
+        },
+        .None => Option.None,
+    };
+    if require_private {
+        let seed: Vec<u8> = match d.clone() {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let derived: [u8; 32] = std.crypto.ed25519_public_slice(seed.view_of())
+        let mut_i: u64 = 0u64
+        while mut_i < 32u64 {
+            if derived[mut_i] != x[mut_i] {
+                return Option.None
+            }
+            mut_i += 1u64
+        }
+    }
+    Option.Some(JwkEdKey {
+        kid: kid,
+        x: x,
+        d: d,
+    })
+}
+
+priv fn jws_parse_ec_jwk(
+    jwk_json: str,
+    alg: str,
+    require_private: bool,
+) -> Option<JwkEcKey> {
+    if jwk_json.is_empty() || jwk_json.len() > JOSE_MAX_PRIVATE_JWK_BYTES {
+        return Option.None
+    }
+    let curve: EcCurve = match ec_curve(alg.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let expected_crv: str = if alg == JOSE_ES256 {
+        "P-256".clone()
+    } else {
+        "P-521".clone()
+    };
+    let root: std.json.Value = match rs256_parse_json_value(jwk_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    if rs256_json_str(root.clone(), "kty".clone()) != Option.Some("EC".clone()) {
+        return Option.None
+    }
+    if rs256_json_str(root.clone(), "crv".clone()) != Option.Some(expected_crv) {
+        return Option.None
+    }
+    match jws_jwk_common_ok(root.clone(), alg.clone(), true) {
+        .Some(_) => (),
+        .None => return Option.None,
+    }
+    let kid: Option<str> = match jws_json_optional_text(root.clone(), "kid".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let x_b64: str = match rs256_json_str(root.clone(), "x".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let y_b64: str = match rs256_json_str(root.clone(), "y".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let x_bytes: Vec<u8> = match jws_b64url_decode(x_b64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let y_bytes: Vec<u8> = match jws_b64url_decode(y_b64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if x_bytes.len() != curve.coord_len || y_bytes.len() != curve.coord_len {
+        return Option.None
+    }
+    let x: std.bigint.BigInt = match rs256_bigint_from_bytes(x_bytes.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let y: std.bigint.BigInt = match rs256_bigint_from_bytes(y_bytes.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    match ec_point_from_xy(x.clone(), y.clone(), curve.clone()) {
+        .Some(_) => (),
+        .None => return Option.None,
+    }
+    let d_b64: Option<str> = match jws_json_optional_text(root.clone(), "d".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let d: Option<std.bigint.BigInt> = match d_b64 {
+        .Some(text) => {
+            let d_bytes: Vec<u8> = match jws_b64url_decode(text) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            if d_bytes.len() != curve.coord_len {
+                return Option.None
+            }
+            let value: std.bigint.BigInt = match rs256_bigint_from_bytes(d_bytes.view_of()) {
+                .Some(v) => v,
+                .None => return Option.None,
+            };
+            if value.is_zero() || value.is_neg() || value >= curve.n.clone() {
+                return Option.None
+            }
+            Option.Some(value)
+        },
+        .None => Option.None,
+    };
+    if require_private {
+        let scalar: std.bigint.BigInt = match d.clone() {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let g: EcPoint = match ec_point_from_xy(curve.gx.clone(), curve.gy.clone(), curve.clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let derived: EcPoint = match ec_scalar_mul(scalar, g, curve.clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if derived.infinity || derived.x != x || derived.y != y {
+            return Option.None
+        }
+    }
+    Option.Some(JwkEcKey {
+        kid: kid,
+        alg: alg.clone(),
+        x: x,
+        y: y,
+        d: d,
+    })
+}
+
+priv fn jws_rsa_optional_field(
+    root: std.json.Value,
+    key: str,
+    modulus_bytes: u64,
+) -> Option<std.bigint.BigInt> {
+    match jws_json_optional_text(root, key) {
+        .Some(.Some(text)) => {
+            if !rs256_b64url_text_valid(text.clone()) {
+                return Option.None
+            }
+            let bytes: Vec<u8> = match jws_b64url_decode(text) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            if bytes.len() == 0u64 || bytes.len() > modulus_bytes {
+                return Option.None
+            }
+            rs256_bigint_from_bytes(bytes.view_of())
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn jws_parse_rsa_jwk(
+    jwk_json: str,
+    alg: str,
+    require_private: bool,
+) -> Option<JwkRsaKey> {
+    if jwk_json.is_empty() || jwk_json.len() > JOSE_MAX_PRIVATE_JWK_BYTES {
+        return Option.None
+    }
+    let root: std.json.Value = match rs256_parse_json_value(jwk_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    if rs256_json_str(root.clone(), "kty".clone()) != Option.Some("RSA".clone()) {
+        return Option.None
+    }
+    match jws_jwk_common_ok(root.clone(), alg.clone(), true) {
+        .Some(_) => (),
+        .None => return Option.None,
+    }
+    let kid: Option<str> = match jws_json_optional_text(root.clone(), "kid".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let n_b64: str = match rs256_json_str(root.clone(), "n".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let e_b64: str = match rs256_json_str(root.clone(), "e".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !rs256_b64url_text_valid(n_b64.clone()) || !rs256_b64url_text_valid(e_b64.clone()) {
+        return Option.None
+    }
+    let n_bytes: Vec<u8> = match jws_b64url_decode(n_b64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let e_bytes: Vec<u8> = match jws_b64url_decode(e_b64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if n_bytes.len() < 128u64 || n_bytes.len() > 1024u64 || e_bytes.len() == 0u64 || e_bytes.len() > 16u64 {
+        return Option.None
+    }
+    let n: std.bigint.BigInt = match rs256_bigint_from_bytes(n_bytes.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let e: std.bigint.BigInt = match rs256_bigint_from_bytes(e_bytes.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if n.is_zero() || n.is_neg() || e.is_zero() || e.is_neg() || e <= std.bigint.BigInt.one() || e >= n.clone() {
+        return Option.None
+    }
+    if !jose_bigint_odd(e.clone()) {
+        return Option.None
+    }
+    let modulus_bits: u64 = std.bigint.BigInt.bit_len(n.clone())
+    if modulus_bits < 1024u64 || modulus_bits > 8192u64 {
+        return Option.None
+    }
+    let modulus_bytes: u64 = (modulus_bits + 7u64) / 8u64
+    let d_b64: Option<str> = match jws_json_optional_text(root.clone(), "d".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let d: Option<std.bigint.BigInt> = match d_b64 {
+        .Some(text) => {
+            if !rs256_b64url_text_valid(text.clone()) {
+                return Option.None
+            }
+            let bytes: Vec<u8> = match jws_b64url_decode(text) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            if bytes.len() == 0u64 || bytes.len() > modulus_bytes {
+                return Option.None
+            }
+            let value: std.bigint.BigInt = match rs256_bigint_from_bytes(bytes.view_of()) {
+                .Some(v) => v,
+                .None => return Option.None,
+            };
+            if value.is_zero() || value.is_neg() || value >= n.clone() {
+                return Option.None
+            }
+            Option.Some(value)
+        },
+        .None => Option.None,
+    };
+    if require_private && d is Option.None {
+        return Option.None
+    }
+    let p_opt: Option<std.bigint.BigInt> = jws_rsa_optional_field(root.clone(), "p".clone(), modulus_bytes)
+    let q_opt: Option<std.bigint.BigInt> = jws_rsa_optional_field(root.clone(), "q".clone(), modulus_bytes)
+    let dp_opt: Option<std.bigint.BigInt> = jws_rsa_optional_field(root.clone(), "dp".clone(), modulus_bytes)
+    let dq_opt: Option<std.bigint.BigInt> = jws_rsa_optional_field(root.clone(), "dq".clone(), modulus_bytes)
+    let qi_opt: Option<std.bigint.BigInt> = jws_rsa_optional_field(root.clone(), "qi".clone(), modulus_bytes)
+    Option.Some(JwkRsaKey {
+        kid: kid,
+        n: n,
+        e: e,
+        d: d,
+        p: p_opt,
+        q: q_opt,
+        dp: dp_opt,
+        dq: dq_opt,
+        qi: qi_opt,
+        modulus_bits: modulus_bits,
+        modulus_bytes: modulus_bytes,
+    })
+}
+
+priv fn jws_rsa_private_op(
+    cipher: std.bigint.BigInt,
+    key: JwkRsaKey,
+) -> Option<std.bigint.BigInt> {
+    let n: std.bigint.BigInt = key.n.clone()
+    let d: std.bigint.BigInt = match key.d.clone() {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let reduced: std.bigint.BigInt = match jose_bigint_mod(cipher.clone(), n.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let crt_available: bool = key.p is Option.Some { .. }
+        && key.q is Option.Some { .. }
+        && key.dp is Option.Some { .. }
+        && key.dq is Option.Some { .. }
+        && key.qi is Option.Some { .. }
+    if crt_available {
+        let p: std.bigint.BigInt = key.p.clone() ?? std.bigint.BigInt.zero()
+        let q: std.bigint.BigInt = key.q.clone() ?? std.bigint.BigInt.zero()
+        let dp: std.bigint.BigInt = key.dp.clone() ?? std.bigint.BigInt.zero()
+        let dq: std.bigint.BigInt = key.dq.clone() ?? std.bigint.BigInt.zero()
+        let qi: std.bigint.BigInt = key.qi.clone() ?? std.bigint.BigInt.zero()
+        if !p.is_zero() && !q.is_zero() && p != q
+            && std.bigint.BigInt.mul(p.clone(), q.clone()) == n
+        {
+            let m1: Option<std.bigint.BigInt> = rs256_modpow(reduced.clone(), dp, p.clone())
+            let m2: Option<std.bigint.BigInt> = rs256_modpow(reduced.clone(), dq, q.clone())
+            match (m1, m2) {
+                (.Some(v1), .Some(v2)) => {
+                    let diff: std.bigint.BigInt = match jose_bigint_mod_sub(v1, v2.clone(), p.clone()) {
+                        .Some(value) => value,
+                        .None => return Option.None,
+                    };
+                    let h: std.bigint.BigInt = match jose_bigint_mod_mul(qi, diff, p.clone()) {
+                        .Some(value) => value,
+                        .None => return Option.None,
+                    };
+                    let result: std.bigint.BigInt = std.bigint.BigInt.add(
+                        v2,
+                        std.bigint.BigInt.mul(h, q),
+                    )
+                    if result < n.clone() {
+                        let check: Option<std.bigint.BigInt> = rs256_modpow(
+                            result.clone(),
+                            key.e.clone(),
+                            n.clone(),
+                        )
+                        match check {
+                            .Some(value) => if value == reduced {
+                                return Option.Some(result)
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    rs256_modpow(reduced, d, n)
+}
+
+priv fn jws_mgf1_sha256(seed: [u8], mask_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(mask_len)
+    let counter: u32 = 0u32
+    while out.len() < mask_len {
+        let counter_bytes: [u8; 4] = [
+            ((counter >> 24u32) & 255u32).to_u8(),
+            ((counter >> 16u32) & 255u32).to_u8(),
+            ((counter >> 8u32) & 255u32).to_u8(),
+            (counter & 255u32).to_u8(),
+        ]
+        let input: Vec<u8> = Vec.with_capacity<u8>(seed.len() + 4u64)
+        let i: u64 = 0u64
+        while i < seed.len() {
+            input.push(seed[i])
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < 4u64 {
+            input.push(counter_bytes[j])
+            j += 1u64
+        }
+        let digest: Vec<u8> = jose_sha256_vec(input.view_of())
+        let k: u64 = 0u64
+        while k < digest.len() && out.len() < mask_len {
+            out.push(digest[k])
+            k += 1u64
+        }
+        counter += 1u32
+    }
+    out
+}
+
+priv fn jws_pss_encode(
+    message: [u8],
+    em_bits: u64,
+    salt: [u8],
+) -> Option<Vec<u8>> {
+    let h_len: u64 = 32u64
+    let s_len: u64 = salt.len()
+    let em_len: u64 = (em_bits + 7u64) / 8u64
+    if em_len < h_len + s_len + 2u64 || em_bits < 1u64 {
+        return Option.None
+    }
+    let m_hash: Vec<u8> = jose_sha256_vec(message)
+    let m_prime: Vec<u8> = Vec.with_capacity<u8>(8u64 + h_len + s_len)
+    let z: u64 = 0u64
+    while z < 8u64 {
+        m_prime.push(0u8)
+        z += 1u64
+    }
+    let i: u64 = 0u64
+    while i < m_hash.len() {
+        m_prime.push(m_hash[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < s_len {
+        m_prime.push(salt[j])
+        j += 1u64
+    }
+    let h: Vec<u8> = jose_sha256_vec(m_prime.view_of())
+    let db_len: u64 = em_len - h_len - 1u64
+    let ps_len: u64 = db_len - s_len - 1u64
+    let db: Vec<u8> = Vec.with_capacity<u8>(db_len)
+    let p: u64 = 0u64
+    while p < ps_len {
+        db.push(0u8)
+        p += 1u64
+    }
+    db.push(0x01u8)
+    let q: u64 = 0u64
+    while q < s_len {
+        db.push(salt[q])
+        q += 1u64
+    }
+    let db_mask: Vec<u8> = jws_mgf1_sha256(h.view_of(), db_len)
+    let masked_db: Vec<u8> = Vec.with_capacity<u8>(db_len)
+    let r: u64 = 0u64
+    while r < db_len {
+        masked_db.push(db[r] ^ db_mask[r])
+        r += 1u64
+    }
+    let unused: u64 = 8u64 * em_len - em_bits
+    if unused > 0u64 && unused < 8u64 {
+        let mask: u8 = (0xffu8 >> unused.to_u8())
+        masked_db[0u64] = masked_db[0u64] & mask
+    }
+    let em: Vec<u8> = Vec.with_capacity<u8>(em_len)
+    let a: u64 = 0u64
+    while a < masked_db.len() {
+        em.push(masked_db[a])
+        a += 1u64
+    }
+    let b: u64 = 0u64
+    while b < h.len() {
+        em.push(h[b])
+        b += 1u64
+    }
+    em.push(0xbcu8)
+    Option.Some(em)
+}
+
+priv fn jws_pss_verify(
+    message: [u8],
+    em: [u8],
+    em_bits: u64,
+) -> bool {
+    let h_len: u64 = 32u64
+    let em_len: u64 = em.len()
+    if em_len < h_len + 2u64 || em_bits < 1u64 {
+        return false
+    }
+    if em[em_len - 1u64] != 0xbcu8 {
+        return false
+    }
+    let db_len: u64 = em_len - h_len - 1u64
+    let masked_db: Vec<u8> = Vec.with_capacity<u8>(db_len)
+    let mut_i: u64 = 0u64
+    while mut_i < db_len {
+        masked_db.push(em[mut_i])
+        mut_i += 1u64
+    }
+    let h: Vec<u8> = Vec.with_capacity<u8>(h_len)
+    let mut_j: u64 = 0u64
+    while mut_j < h_len {
+        h.push(em[db_len + mut_j])
+        mut_j += 1u64
+    }
+    let unused: u64 = 8u64 * em_len - em_bits
+    if unused > 0u64 {
+        if unused >= 8u64 {
+            return false
+        }
+        let mask: u8 = (0xffu8 << (8u8 - unused.to_u8())) & 0xffu8
+        if (masked_db[0u64] & mask) != 0u8 {
+            return false
+        }
+    }
+    let db_mask: Vec<u8> = jws_mgf1_sha256(h.view_of(), db_len)
+    let db: Vec<u8> = Vec.with_capacity<u8>(db_len)
+    let mut_k: u64 = 0u64
+    while mut_k < db_len {
+        db.push(masked_db[mut_k] ^ db_mask[mut_k])
+        mut_k += 1u64
+    }
+    if unused > 0u64 {
+        let mask: u8 = (0xffu8 >> unused.to_u8())
+        db[0u64] = db[0u64] & mask
+    }
+    let mut_sep: Option<u64> = Option.None
+    let mut_s: u64 = 0u64
+    while mut_s < db_len && mut_sep is Option.None {
+        let byte: u8 = db[mut_s]
+        if byte == 0u8 {
+            ()
+        } else if byte == 0x01u8 {
+            mut_sep = Option.Some(mut_s)
+        } else {
+            return false
+        }
+        mut_s += 1u64
+    }
+    let sep: u64 = match mut_sep {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let salt_len: u64 = db_len - sep - 1u64
+    if salt_len != 32u64 {
+        return false
+    }
+    let m_hash: Vec<u8> = jose_sha256_vec(message)
+    let m_prime: Vec<u8> = Vec.with_capacity<u8>(8u64 + h_len + salt_len)
+    let z: u64 = 0u64
+    while z < 8u64 {
+        m_prime.push(0u8)
+        z += 1u64
+    }
+    let a: u64 = 0u64
+    while a < m_hash.len() {
+        m_prime.push(m_hash[a])
+        a += 1u64
+    }
+    let b: u64 = sep + 1u64
+    while b < db_len {
+        m_prime.push(db[b])
+        b += 1u64
+    }
+    let expected: Vec<u8> = jose_sha256_vec(m_prime.view_of())
+    if expected.len() != h.len() {
+        return false
+    }
+    std.crypto.ct_eq(expected.view_of(), h.view_of())
+}
+
+priv fn jws_rsa_verify_ps256(
+    message: [u8],
+    signature: [u8],
+    key: JwkRsaKey,
+) -> bool {
+    let k: u64 = key.modulus_bytes
+    if signature.len() != k || k < 62u64 {
+        return false
+    }
+    let s: std.bigint.BigInt = match rs256_bigint_from_bytes(signature) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if s.is_neg() || s >= key.n.clone() {
+        return false
+    }
+    let m: std.bigint.BigInt = match rs256_modpow(s, key.e.clone(), key.n.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let em_bits: u64 = key.modulus_bits - 1u64
+    let em_len: u64 = (em_bits + 7u64) / 8u64
+    let em_bytes: Vec<u8> = match rs256_bigint_to_bytes_padded(m, em_len) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    jws_pss_verify(message, em_bytes.view_of(), em_bits)
+}
+
+priv fn jws_rsa_sign_pkcs1(
+    message: [u8],
+    key: JwkRsaKey,
+) -> Option<Vec<u8>> {
+    let k: u64 = key.modulus_bytes
+    if k < 62u64 {
+        return Option.None
+    }
+    let digest: Vec<u8> = jose_sha256_vec(message)
+    let encoded: Vec<u8> = Vec.with_capacity<u8>(k)
+    encoded.push(0x00u8)
+    encoded.push(0x01u8)
+    let ps_len: u64 = k - 3u64 - 19u64 - 32u64
+    let i: u64 = 0u64
+    while i < ps_len {
+        encoded.push(0xffu8)
+        i += 1u64
+    }
+    encoded.push(0x00u8)
+    let p: u64 = 0u64
+    while p < 19u64 {
+        encoded.push(SHA256_DIGEST_INFO_PREFIX[p])
+        p += 1u64
+    }
+    let h: u64 = 0u64
+    while h < digest.len() {
+        encoded.push(digest[h])
+        h += 1u64
+    }
+    let m: std.bigint.BigInt = match rs256_bigint_from_bytes(encoded.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let s: std.bigint.BigInt = jws_rsa_private_op(m, key.clone())?
+    rs256_bigint_to_bytes_padded(s, k)
+}
+
+priv fn jws_rsa_sign_ps256(
+    message: [u8],
+    key: JwkRsaKey,
+) -> Option<Vec<u8>> needs { std.sys.Random } fails { AuthError } {
+    let salt: Vec<u8> = jws_random_bytes(32u64)?
+    let em_bits: u64 = key.modulus_bits - 1u64
+    let em: Vec<u8> = match jws_pss_encode(message, em_bits, salt.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let m: std.bigint.BigInt = match rs256_bigint_from_bytes(em.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let s: std.bigint.BigInt = jws_rsa_private_op(m, key.clone())?
+    rs256_bigint_to_bytes_padded(s, key.modulus_bytes)
+}
+
+priv fn jws_parse_token_parts(
+    token: str,
+) -> Result<(str, str, Vec<u8>, std.json.Value), AuthError> {
+    if token.is_empty() || token.len() > JOSE_MAX_TOKEN_BYTES {
+        return Result.Err(rs256_invalid_token())
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return Result.Err(rs256_invalid_token())
+    }
+    let header_b64: str = parts[0u64].clone()
+    let payload_b64: str = parts[1u64].clone()
+    let signature_b64: str = parts[2u64].clone()
+    if header_b64.is_empty() || payload_b64.is_empty() || signature_b64.is_empty() {
+        return Result.Err(rs256_invalid_token())
+    }
+    let header_bytes: Vec<u8> = match jws_b64url_decode(header_b64.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(rs256_invalid_token()),
+    };
+    let header_text: str = try {
+        std.bytes.to_str(header_bytes.view_of())?
+    } catch {
+        _ => return Result.Err(rs256_invalid_token()),
+    };
+    let header: std.json.Value = match rs256_parse_json_value(header_text) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Result.Err(rs256_invalid_token()),
+    };
+    let signature: Vec<u8> = match jws_b64url_decode(signature_b64) {
+        .Some(value) => value,
+        .None => return Result.Err(rs256_invalid_token()),
+    };
+    Result.Ok((header_b64, payload_b64, signature, header))
+}
+
+priv fn jws_header_alg_checked(
+    header: std.json.Value,
+    expected_alg: str,
+) -> Result<Option<str>, AuthError> {
+    if rs256_json_has(header.clone(), "crit".clone())
+        || rs256_json_has(header.clone(), "b64".clone())
+    {
+        return Result.Err(rs256_unsupported_alg())
+    }
+    match rs256_json_str(header.clone(), "alg".clone()) {
+        .Some(alg) => if alg != expected_alg {
+            return Result.Err(rs256_unsupported_alg())
+        },
+        .None => return Result.Err(rs256_invalid_token()),
+    }
+    match jws_json_optional_text(header, "kid".clone()) {
+        .Some(value) => Result.Ok(value),
+        .None => Result.Err(rs256_invalid_token()),
+    }
+}
+
+priv fn jws_verify_core(
+    token: str,
+    alg: str,
+    jwk_json: str,
+) -> Result<str, AuthError> {
+    let parsed: (str, str, Vec<u8>, std.json.Value) = match jws_parse_token_parts(token.clone()) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let header_b64: str = parsed.0
+    let payload_b64: str = parsed.1
+    let signature: Vec<u8> = parsed.2
+    let header: std.json.Value = parsed.3
+    match jws_header_alg_checked(header, alg.clone()) {
+        .Ok(_) => (),
+        .Err(err) => return Result.Err(err),
+    }
+    let signing_input: str = "${header_b64}.${payload_b64}"
+    let input_bytes: Vec<u8> = std.bytes.of_str(signing_input.clone())
+    let verified: bool = if alg == JOSE_EDDSA {
+        let key: JwkEdKey = match jws_parse_ed_jwk(jwk_json.clone(), false) {
+            .Some(value) => value,
+            .None => return Result.Err(rs256_invalid_keys()),
+        };
+        if signature.len() != 64u64 {
+            return Result.Err(rs256_signature_failed())
+        }
+        let x_fixed: [u8; 32] = match jose_fixed32(key.x.view_of()) {
+            .Some(value) => value,
+            .None => return Result.Err(rs256_invalid_keys()),
+        };
+        let result: std.crypto.SignatureCheck = std.crypto.ed25519_verify_bytes(
+            x_fixed,
+            input_bytes.view_of(),
+            signature.view_of(),
+        )
+        result == .Valid
+    } else if alg == JOSE_ES256 || alg == JOSE_ES512 {
+        let curve: EcCurve = match ec_curve(alg.clone()) {
+            .Some(value) => value,
+            .None => return Result.Err(rs256_unsupported_alg()),
+        };
+        let key: JwkEcKey = match jws_parse_ec_jwk(jwk_json.clone(), alg.clone(), false) {
+            .Some(value) => value,
+            .None => return Result.Err(rs256_invalid_keys()),
+        };
+        let hash: Vec<u8> = if alg == JOSE_ES256 {
+            jose_sha256_vec(input_bytes.view_of())
+        } else {
+            jose_sha512_vec(input_bytes.view_of())
+        };
+        ec_verify_hash(hash, signature.view_of(), key.x, key.y, curve)
+    } else if alg == JOSE_PS256 {
+        let key: JwkRsaKey = match jws_parse_rsa_jwk(jwk_json.clone(), alg.clone(), false) {
+            .Some(value) => value,
+            .None => return Result.Err(rs256_invalid_keys()),
+        };
+        jws_rsa_verify_ps256(input_bytes.view_of(), signature.view_of(), key)
+    } else if alg == JOSE_RS256 {
+        let key: JwkRsaKey = match jws_parse_rsa_jwk(jwk_json.clone(), alg.clone(), false) {
+            .Some(value) => value,
+            .None => return Result.Err(rs256_invalid_keys()),
+        };
+        let rsa_key: RsaJwk = RsaJwk {
+            kid: key.kid,
+            n: key.n,
+            e: key.e,
+            modulus_bytes: key.modulus_bytes,
+        };
+        rs256_verify_with_key(signing_input.clone(), signature.view_of(), rsa_key)
+    } else {
+        return Result.Err(rs256_unsupported_alg())
+    };
+    if !verified {
+        return Result.Err(rs256_signature_failed())
+    }
+    Result.Ok(payload_b64)
+}
+
+pub fn jose_verify_with_public_jwk(
+    token: str,
+    alg: str,
+    jwk_json: str,
+) -> Result<str, AuthError> {
+    let payload_b64: str = match jws_verify_core(token, alg, jwk_json) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let payload_bytes: Vec<u8> = match jws_b64url_decode_with_limit(
+        payload_b64,
+        jose_payload_b64_max_len(),
+    ) {
+        .Some(value) => value,
+        .None => return Result.Err(rs256_invalid_token()),
+    };
+    let payload_text: str = try {
+        std.bytes.to_str(payload_bytes.view_of())?
+    } catch {
+        _ => return Result.Err(rs256_invalid_token()),
+    };
+    if payload_text.len() > MAX_JWT_CLAIMS_BYTES {
+        return Result.Err(rs256_invalid_token())
+    }
+    let payload: std.json.Value = match rs256_parse_json_value(payload_text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Result.Err(rs256_invalid_token()),
+    };
+    Result.Ok(payload_text)
+}
+
+/// Verify the compact JWS signature only (without requiring a JSON-object
+/// payload), used to check RFC 7515/8037 published vectors.
+pub fn jose_verify_signature_only(token: str, alg: str, jwk_json: str) -> bool {
+    match jws_verify_core(token, alg, jwk_json) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn jws_jwks_candidate_eligible(
+    item: std.json.Value,
+    alg: str,
+) -> bool {
+    let kty: Option<str> = rs256_json_str(item.clone(), "kty".clone())
+    if alg == JOSE_EDDSA {
+        if kty != Option.Some("OKP".clone()) {
+            return false
+        }
+        if rs256_json_str(item.clone(), "crv".clone()) != Option.Some("Ed25519".clone()) {
+            return false
+        }
+    } else if alg == JOSE_ES256 {
+        if kty != Option.Some("EC".clone()) {
+            return false
+        }
+        if rs256_json_str(item.clone(), "crv".clone()) != Option.Some("P-256".clone()) {
+            return false
+        }
+    } else if alg == JOSE_ES512 {
+        if kty != Option.Some("EC".clone()) {
+            return false
+        }
+        if rs256_json_str(item.clone(), "crv".clone()) != Option.Some("P-521".clone()) {
+            return false
+        }
+    } else if alg == JOSE_PS256 || alg == JOSE_RS256 {
+        if kty != Option.Some("RSA".clone()) {
+            return false
+        }
+    } else {
+        return false
+    }
+    match rs256_json_str(item.clone(), "alg".clone()) {
+        .Some(found) => if found != alg {
+            return false
+        },
+        .None => (),
+    }
+    match rs256_json_str(item, "use".clone()) {
+        .Some(found) => if found != "sig" {
+            return false
+        },
+        .None => (),
+    }
+    true
+}
+
+priv fn jose_verify_jwks_signature(
+    token: str,
+    keys_json: str,
+    alg: str,
+) -> str fails { AuthError } {
+    if alg == JOSE_RS256 {
+        return rs256_verify_signature(token, keys_json)?
+    }
+    if alg != JOSE_EDDSA && alg != JOSE_ES256 && alg != JOSE_ES512 && alg != JOSE_PS256 {
+        fail rs256_unsupported_alg()
+    }
+    let parsed: (str, str, Vec<u8>, std.json.Value) = match jws_parse_token_parts(token.clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    let header: std.json.Value = parsed.3
+    let header_kid: Option<str> = match jws_header_alg_checked(header, alg.clone()) {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    };
+    if keys_json.is_empty() || keys_json.len() > JOSE_MAX_JWKS_BYTES {
+        fail rs256_invalid_keys()
+    }
+    let root: std.json.Value = match rs256_parse_json_value(keys_json.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        .Some(_) => fail rs256_invalid_keys(),
+        .None => fail rs256_invalid_keys(),
+    };
+    let items: buf<std.json.Value> = match root.get_view("keys") {
+        .Some(view) => match view.to_owned() {
+            .List { items } => items,
+            _ => fail rs256_invalid_keys(),
+        },
+        .None => fail rs256_invalid_keys(),
+    };
+    if items.len() == 0u64 {
+        fail rs256_invalid_keys()
+    }
+    let mut_saw_object: bool = false
+    let mut_saw_eligible: bool = false
+    let mut_saw_kid_match: bool = false
+    let mut_i: u64 = 0u64
+    while mut_i < items.len() {
+        let item: std.json.Value = items[mut_i].clone()
+        mut_i += 1u64
+        if !(item is .Object { .. }) {
+            continue
+        }
+        mut_saw_object = true
+        if !jws_jwks_candidate_eligible(item.clone(), alg.clone()) {
+            continue
+        }
+        mut_saw_eligible = true
+        let item_kid: Option<str> = rs256_json_str(item.clone(), "kid".clone())
+        let candidate: bool = match header_kid.clone() {
+            .Some(wanted) => match item_kid {
+                .Some(found) => if found == wanted {
+                    mut_saw_kid_match = true
+                    true
+                } else {
+                    false
+                },
+                .None => false,
+            },
+            .None => true,
+        }
+        if !candidate {
+            continue
+        }
+        let item_json: str = item.encode()
+        match jose_verify_with_public_jwk(token.clone(), alg.clone(), item_json) {
+            .Ok(claims) => return claims,
+            .Err(err) => {
+                if err.code == "invalid_jwks" {
+                    fail err
+                }
+                if err.code == "unsupported_jose_algorithm" || err.code == "invalid_jwt" {
+                    fail err
+                }
+            },
+        }
+    }
+    if !mut_saw_object || !mut_saw_eligible {
+        fail rs256_invalid_keys()
+    }
+    if header_kid is Option.Some { .. } && !mut_saw_kid_match {
+        fail rs256_signature_failed()
+    }
+    fail rs256_signature_failed()
+}
+
+priv fn jws_parse_rsa_private_for_sign(
+    jwk_json: str,
+    alg: str,
+) -> Option<JwkRsaKey> {
+    jws_parse_rsa_jwk(jwk_json, alg, true)
+}
+
+pub fn jose_sign_compact(
+    alg: str,
+    header_json: str,
+    payload_json: str,
+    private_jwk_json: str,
+) -> str needs { std.sys.Random } fails { AuthError } {
+    if header_json.is_empty() || payload_json.is_empty() {
+        fail rs256_invalid_token()
+    }
+    let header_bytes: Vec<u8> = std.bytes.of_str(header_json.clone())
+    let payload_bytes: Vec<u8> = std.bytes.of_str(payload_json.clone())
+    let header_b64: str = jws_b64url(header_bytes.view_of())
+    let payload_b64: str = jws_b64url(payload_bytes.view_of())
+    let signing_input: str = "${header_b64}.${payload_b64}"
+    let input_bytes: Vec<u8> = std.bytes.of_str(signing_input.clone())
+    let signature: Vec<u8> = if alg == JOSE_EDDSA {
+        let key: JwkEdKey = match jws_parse_ed_jwk(private_jwk_json.clone(), true) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let seed_vec: Vec<u8> = match key.d {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let seed: [u8; 32] = match jose_fixed32(seed_vec.view_of()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let sig_arr: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, input_bytes.view_of())
+        let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        let i: u64 = 0u64
+        while i < 64u64 {
+            out.push(sig_arr[i])
+            i += 1u64
+        }
+        out
+    } else if alg == JOSE_ES256 || alg == JOSE_ES512 {
+        let curve: EcCurve = match ec_curve(alg.clone()) {
+            .Some(value) => value,
+            .None => fail rs256_unsupported_alg(),
+        };
+        let key: JwkEcKey = match jws_parse_ec_jwk(private_jwk_json.clone(), alg.clone(), true) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let d: std.bigint.BigInt = match key.d {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let hash: Vec<u8> = if alg == JOSE_ES256 {
+            jose_sha256_vec(input_bytes.view_of())
+        } else {
+            jose_sha512_vec(input_bytes.view_of())
+        };
+        let signed: Option<Vec<u8>> = try {
+            ec_sign_hash(hash, d, curve)?
+        } catch {
+            _ => Option.None,
+        };
+        match signed {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        }
+    } else if alg == JOSE_PS256 {
+        let key: JwkRsaKey = match jws_parse_rsa_private_for_sign(private_jwk_json.clone(), alg.clone()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let signed: Option<Vec<u8>> = try {
+            jws_rsa_sign_ps256(input_bytes.view_of(), key)?
+        } catch {
+            _ => Option.None,
+        };
+        match signed {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        }
+    } else if alg == JOSE_RS256 {
+        let key: JwkRsaKey = match jws_parse_rsa_private_for_sign(private_jwk_json.clone(), alg.clone()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let signed: Option<Vec<u8>> = jws_rsa_sign_pkcs1(input_bytes.view_of(), key)
+        match signed {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        }
+    } else {
+        fail rs256_unsupported_alg()
+    };
+    let sig_b64: str = jws_b64url(signature.view_of())
+    "${signing_input}.${sig_b64}"
+}
+
+@derive(Eq)
+pub struct JoseKeyPair {
+    pub public_key: str,
+    pub private_key: str,
+    pub alg: str,
+    pub crv: Option<str>,
+}
+
+priv fn jws_bigint_to_bytes_minimal(value: std.bigint.BigInt) -> Option<Vec<u8>> {
+    if value.is_neg() {
+        return Option.None
+    }
+    let hex: str = std.bigint.BigInt.to_str_radix(value, 16u32)
+    let padded: str = if (hex.len() % 2u64) != 0u64 {
+        "0${hex}"
+    } else {
+        hex
+    };
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.hex_decode_vec(padded)?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+priv fn jws_bytes_mod_u64(bytes: [u8], modulus: u64) -> u64 {
+    let rem: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        rem = ((rem * 256u64) + bytes[i].to_u64()) % modulus
+        i += 1u64
+    }
+    rem
+}
+
+priv fn jws_is_probable_prime(
+    candidate_bytes: Vec<u8>,
+    n: std.bigint.BigInt,
+) -> bool {
+    if n <= std.bigint.BigInt.one() || !jose_bigint_odd(n.clone()) {
+        return false
+    }
+    let small: u64 = 3u64
+    while small <= 499u64 {
+        if jws_bytes_mod_u64(candidate_bytes.view_of(), small) == 0u64 {
+            return n == std.bigint.BigInt.from_u64(small)
+        }
+        small += 2u64
+    }
+    let n_minus_1: std.bigint.BigInt = std.bigint.BigInt.sub(n.clone(), std.bigint.BigInt.one())
+    let mut_d: std.bigint.BigInt = n_minus_1.clone()
+    let mut_s: u64 = 0u64
+    while !jose_bigint_odd(mut_d.clone()) {
+        mut_d = std.bigint.BigInt.shr(mut_d.clone(), 1u64)
+        mut_s += 1u64
+    }
+    let bases: [u64; 12] = [2u64, 3u64, 5u64, 7u64, 11u64, 13u64, 17u64, 19u64, 23u64, 29u64, 31u64, 37u64]
+    let mut_bi: u64 = 0u64
+    while mut_bi < 12u64 {
+        let base: std.bigint.BigInt = std.bigint.BigInt.from_u64(bases[mut_bi])
+        mut_bi += 1u64
+        if base >= n.clone() {
+            continue
+        }
+        let x_opt: Option<std.bigint.BigInt> = rs256_modpow(
+            base,
+            mut_d.clone(),
+            n.clone(),
+        )
+        let mut_x: std.bigint.BigInt = match x_opt {
+            .Some(value) => value,
+            .None => return false,
+        };
+        if mut_x == std.bigint.BigInt.one() || mut_x == n_minus_1 {
+            continue
+        }
+        let mut_witness: bool = true
+        let mut_r: u64 = 1u64
+        while mut_r < mut_s {
+            let squared: Option<std.bigint.BigInt> = jose_bigint_mod_mul(
+                mut_x.clone(),
+                mut_x.clone(),
+                n.clone(),
+            )
+            mut_x = match squared {
+                .Some(value) => value,
+                .None => return false,
+            };
+            if mut_x == n_minus_1 {
+                mut_witness = false
+                break
+            }
+            if mut_x == std.bigint.BigInt.one() {
+                return false
+            }
+            mut_r += 1u64
+        }
+        if mut_witness {
+            return false
+        }
+    }
+    true
+}
+
+priv fn jws_generate_prime(
+    bits: u64,
+    e: std.bigint.BigInt,
+) -> Option<std.bigint.BigInt> needs { std.sys.Random } fails { AuthError } {
+    if bits < 16u64 {
+        return Option.None
+    }
+    let byte_len: u64 = (bits + 7u64) / 8u64
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 8192u64 {
+        mut_attempt += 1u64
+        let raw: Vec<u8> = jws_random_bytes(byte_len)?
+        let rem_bits: u64 = bits % 8u64
+        if rem_bits != 0u64 {
+            let mask: u8 = (1u8 << rem_bits.to_u8()) - 1u8
+            raw[0u64] = raw[0u64] & mask
+        }
+        let top_byte_index: u64 = 0u64
+        let top_bit_pos: u8 = if rem_bits == 0u64 { 7u8 } else { (rem_bits - 1u64).to_u8() }
+        raw[top_byte_index] = raw[top_byte_index] | (1u8 << top_bit_pos)
+        if bits >= 2u64 {
+            if top_bit_pos > 0u8 {
+                raw[top_byte_index] = raw[top_byte_index] | (1u8 << (top_bit_pos - 1u8))
+            } else if byte_len > 1u64 {
+                raw[1u64] = raw[1u64] | 0x80u8
+            }
+        }
+        raw[byte_len - 1u64] = raw[byte_len - 1u64] | 1u8
+        let candidate: std.bigint.BigInt = match rs256_bigint_from_bytes(raw.view_of()) {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let mod_e: Option<std.bigint.BigInt> = jose_bigint_mod(candidate.clone(), e.clone())
+        match mod_e {
+            .Some(rem) => if rem == std.bigint.BigInt.one() {
+                continue
+            },
+            .None => continue,
+        }
+        if jws_is_probable_prime(raw, candidate.clone()) {
+            return Option.Some(candidate)
+        }
+    }
+    Option.None
+}
+
+priv fn jws_generate_rsa_key(
+    modulus_bits: u64,
+    e: std.bigint.BigInt,
+) -> Option<JwkRsaKey> needs { std.sys.Random } fails { AuthError } {
+    if modulus_bits < 2048u64 || modulus_bits > 8192u64 || (modulus_bits % 8u64) != 0u64 {
+        return Option.None
+    }
+    let p_bits: u64 = modulus_bits / 2u64
+    let q_bits: u64 = modulus_bits - p_bits
+    let mut_attempt: u64 = 0u64
+    while mut_attempt < 32u64 {
+        mut_attempt += 1u64
+        let p: std.bigint.BigInt = match jws_generate_prime(p_bits, e.clone())? {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let q: std.bigint.BigInt = match jws_generate_prime(q_bits, e.clone())? {
+            .Some(value) => value,
+            .None => continue,
+        };
+        if p == q {
+            continue
+        }
+        let n: std.bigint.BigInt = std.bigint.BigInt.mul(p.clone(), q.clone())
+        if std.bigint.BigInt.bit_len(n.clone()) != modulus_bits {
+            continue
+        }
+        let p_minus_1: std.bigint.BigInt = std.bigint.BigInt.sub(p.clone(), std.bigint.BigInt.one())
+        let q_minus_1: std.bigint.BigInt = std.bigint.BigInt.sub(q.clone(), std.bigint.BigInt.one())
+        let phi: std.bigint.BigInt = std.bigint.BigInt.mul(p_minus_1.clone(), q_minus_1.clone())
+        let d_opt: Option<std.bigint.BigInt> = jose_bigint_modinv(e.clone(), phi)
+        let d: std.bigint.BigInt = match d_opt {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let dp: std.bigint.BigInt = match jose_bigint_mod(d.clone(), p_minus_1.clone()) {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let dq: std.bigint.BigInt = match jose_bigint_mod(d.clone(), q_minus_1.clone()) {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let qi: std.bigint.BigInt = match jose_bigint_modinv(q.clone(), p.clone()) {
+            .Some(value) => value,
+            .None => continue,
+        };
+        let modulus_bytes: u64 = (modulus_bits + 7u64) / 8u64
+        return Option.Some(JwkRsaKey {
+            kid: Option.None,
+            n: n,
+            e: e.clone(),
+            d: Option.Some(d),
+            p: Option.Some(p),
+            q: Option.Some(q),
+            dp: Option.Some(dp),
+            dq: Option.Some(dq),
+            qi: Option.Some(qi),
+            modulus_bits: modulus_bits,
+            modulus_bytes: modulus_bytes,
+        })
+    }
+    Option.None
+}
+
+pub fn jose_generate_key_pair(
+    alg: str,
+    crv: Option<str>,
+    modulus_length: Option<u64>,
+) -> JoseKeyPair needs { std.sys.Random } fails { AuthError } {
+    if alg == JOSE_EDDSA {
+        match crv.clone() {
+            .Some(value) => if value != "Ed25519" {
+                fail rs256_unsupported_alg()
+            },
+            .None => (),
+        }
+        let seed: [u8; 32] = try {
+            std.crypto.ed25519_keygen()?
+        } catch {
+            _ => fail jws_random_unavailable(),
+        };
+        let public: [u8; 32] = std.crypto.ed25519_public(seed)
+        let seed_vec: Vec<u8> = Vec.with_capacity<u8>(32u64)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            seed_vec.push(seed[i])
+            i += 1u64
+        }
+        let x_b64: str = jws_b64url(public)
+        let d_b64: str = jws_b64url(seed_vec.view_of())
+        let public_json: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":${json_quote(x_b64.clone())}}"
+        let private_json: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":${json_quote(x_b64)}, \"d\":${json_quote(d_b64)}}"
+        return JoseKeyPair {
+            public_key: public_json,
+            private_key: private_json,
+            alg: alg.clone(),
+            crv: Option.Some("Ed25519".clone()),
+        }
+    }
+    if alg == JOSE_ES256 || alg == JOSE_ES512 {
+        if crv is Option.Some { .. } || modulus_length is Option.Some { .. } {
+            fail rs256_unsupported_alg()
+        }
+        let curve: EcCurve = match ec_curve(alg.clone()) {
+            .Some(value) => value,
+            .None => fail rs256_unsupported_alg(),
+        };
+        let d: std.bigint.BigInt = match jose_random_scalar(curve.n.clone())? {
+            .Some(value) => value,
+            .None => fail jws_random_unavailable(),
+        };
+        let g: EcPoint = match ec_point_from_xy(curve.gx.clone(), curve.gy.clone(), curve.clone()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let public_point: EcPoint = match ec_scalar_mul(d.clone(), g, curve.clone()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        if public_point.infinity {
+            fail jose_invalid_private_key()
+        }
+        let x_bytes: Vec<u8> = match rs256_bigint_to_bytes_padded(public_point.x, curve.coord_len) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let y_bytes: Vec<u8> = match rs256_bigint_to_bytes_padded(public_point.y, curve.coord_len) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let d_bytes: Vec<u8> = match rs256_bigint_to_bytes_padded(d, curve.coord_len) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let curve_name: str = if alg == JOSE_ES256 {
+            "P-256".clone()
+        } else {
+            "P-521".clone()
+        };
+        let x_b64: str = jws_b64url(x_bytes.view_of())
+        let y_b64: str = jws_b64url(y_bytes.view_of())
+        let d_b64: str = jws_b64url(d_bytes.view_of())
+        let public_json: str = "{\"kty\":\"EC\",\"crv\":${json_quote(curve_name.clone())},\"x\":${json_quote(x_b64.clone())},\"y\":${json_quote(y_b64.clone())}}"
+        let private_json: str = "{\"kty\":\"EC\",\"crv\":${json_quote(curve_name.clone())},\"x\":${json_quote(x_b64)},\"y\":${json_quote(y_b64)},\"d\":${json_quote(d_b64)}}"
+        return JoseKeyPair {
+            public_key: public_json,
+            private_key: private_json,
+            alg: alg.clone(),
+            crv: Option.Some(curve_name),
+        }
+    }
+    if alg == JOSE_PS256 || alg == JOSE_RS256 {
+        if crv is Option.Some { .. } {
+            fail rs256_unsupported_alg()
+        }
+        let bits: u64 = match modulus_length {
+            .Some(value) => value,
+            .None => DEFAULT_JWT_MODULUS_LENGTH,
+        };
+        if bits < MIN_JWT_MODULUS_LENGTH || bits > MAX_JWT_MODULUS_LENGTH || (bits % 8u64) != 0u64 {
+            fail rs256_unsupported_alg()
+        }
+        let e: std.bigint.BigInt = std.bigint.BigInt.from_u64(65537u64)
+        let key_opt: Option<JwkRsaKey> = jws_generate_rsa_key(bits, e)?
+        let key: JwkRsaKey = match key_opt {
+            .Some(value) => value,
+            .None => fail jws_random_unavailable(),
+        };
+        let n_bytes: Vec<u8> = match jws_bigint_to_bytes_minimal(key.n.clone()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let e_bytes: Vec<u8> = match jws_bigint_to_bytes_minimal(key.e.clone()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let d_bytes: Vec<u8> = match jws_bigint_to_bytes_minimal(key.d.clone() ?? std.bigint.BigInt.zero()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let p_bytes: Vec<u8> = match jws_bigint_to_bytes_minimal(key.p.clone() ?? std.bigint.BigInt.zero()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let q_bytes: Vec<u8> = match jws_bigint_to_bytes_minimal(key.q.clone() ?? std.bigint.BigInt.zero()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let dp_bytes: Vec<u8> = match jws_bigint_to_bytes_minimal(key.dp.clone() ?? std.bigint.BigInt.zero()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let dq_bytes: Vec<u8> = match jws_bigint_to_bytes_minimal(key.dq.clone() ?? std.bigint.BigInt.zero()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let qi_bytes: Vec<u8> = match jws_bigint_to_bytes_minimal(key.qi.clone() ?? std.bigint.BigInt.zero()) {
+            .Some(value) => value,
+            .None => fail jose_invalid_private_key(),
+        };
+        let n_b64: str = jws_b64url(n_bytes.view_of())
+        let e_b64: str = jws_b64url(e_bytes.view_of())
+        let d_b64: str = jws_b64url(d_bytes.view_of())
+        let p_b64: str = jws_b64url(p_bytes.view_of())
+        let q_b64: str = jws_b64url(q_bytes.view_of())
+        let dp_b64: str = jws_b64url(dp_bytes.view_of())
+        let dq_b64: str = jws_b64url(dq_bytes.view_of())
+        let qi_b64: str = jws_b64url(qi_bytes.view_of())
+        let public_json: str = "{\"kty\":\"RSA\",\"n\":${json_quote(n_b64.clone())},\"e\":${json_quote(e_b64.clone())}}"
+        let private_json: str = "{\"kty\":\"RSA\",\"n\":${json_quote(n_b64)},\"e\":${json_quote(e_b64)},\"d\":${json_quote(d_b64)},\"p\":${json_quote(p_b64)},\"q\":${json_quote(q_b64)},\"dp\":${json_quote(dp_b64)},\"dq\":${json_quote(dq_b64)},\"qi\":${json_quote(qi_b64)}}"
+        return JoseKeyPair {
+            public_key: public_json,
+            private_key: private_json,
+            alg: alg.clone(),
+            crv: Option.None,
+        }
+    }
+    fail rs256_unsupported_alg()
+}
+
+pub fn jose_protected_header_str(token: str, key: str) -> Option<str> {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return Option.None
+    }
+    let header_bytes: Vec<u8> = match jws_b64url_decode(parts[0u64].clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let header_text: str = try {
+        std.bytes.to_str(header_bytes.view_of())?
+    } catch {
+        _ => return Option.None,
+    };
+    let header: std.json.Value = match rs256_parse_json_value(header_text) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    rs256_json_str(header, key)
+}
+
+priv fn jws_audience_matches_values(
+    payload: std.json.Value,
+    audiences: Vec<str>,
+) -> bool {
+    if audiences.len() == 0u64 {
+        return match payload.get_view("aud".clone()) {
+            .Some(view) => match view.to_owned() {
+                .Str { value } => !value.is_empty(),
+                .List { .. } => true,
+                _ => false,
+            },
+            .None => false,
+        }
+    }
+    match payload.get_view("aud".clone()) {
+        .Some(view) => match view.to_owned() {
+            .Str { value } => audiences.contains(value),
+            .List { items } => {
+                let mut_i: u64 = 0u64
+                while mut_i < items.len() {
+                    match items[mut_i].clone() {
+                        .Str { value } => if audiences.contains(value) {
+                            return true
+                        },
+                        _ => (),
+                    }
+                    mut_i += 1u64
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Verify a compact JWS against one public JWK and enforce Better Auth's
+/// plugin `verifyJWT` claim policy: optional issuer/audience checks, required
+/// non-empty `sub` and `aud`, numeric `exp`/`nbf`/`iat` when present, and the
+/// caller's clock tolerance. Returns verified claims JSON or None.
+pub fn jose_verify_compact_claims(
+    token: str,
+    alg: str,
+    jwk_json: str,
+    issuer: str,
+    audiences: Vec<str>,
+    tolerance_seconds: i64,
+) -> Option<str> needs { std.sys.Clock } {
+    let claims_text: str = match jose_verify_with_public_jwk(token, alg, jwk_json) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    };
+    let payload: std.json.Value = match rs256_parse_json_value(claims_text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    if !issuer.is_empty() {
+        match rs256_json_str(payload.clone(), "iss".clone()) {
+            .Some(value) => if value != issuer {
+                return Option.None
+            },
+            .None => return Option.None,
+        }
+    }
+    match rs256_json_str(payload.clone(), "sub".clone()) {
+        .Some(value) => if value.is_empty() {
+            return Option.None
+        },
+        .None => return Option.None,
+    }
+    if !jws_audience_matches_values(payload.clone(), audiences) {
+        return Option.None
+    }
+    let now: f64 = rs256_now_seconds().to_f64()
+    let tolerance: f64 = tolerance_seconds.to_f64()
+    match rs256_claim_number(payload.clone(), "exp".clone()) {
+        .Some(.Some(exp)) => if exp <= now - tolerance {
+            return Option.None
+        },
+        .Some(.None) => return Option.None,
+        .None => (),
+    }
+    match rs256_claim_number(payload.clone(), "nbf".clone()) {
+        .Some(.Some(nbf)) => if nbf > now + tolerance {
+            return Option.None
+        },
+        .Some(.None) => return Option.None,
+        .None => (),
+    }
+    match rs256_claim_number(payload.clone(), "iat".clone()) {
+        .Some(.Some(_)) => (),
+        .Some(.None) => return Option.None,
+        .None => (),
+    }
+    Option.Some(claims_text)
+}
+
+// ---------------------------------------------------------------------------
+// Raw WebAuthn/COSE signature verification helpers (Plan 05.4)
+// ---------------------------------------------------------------------------
+
+pub fn jose_hash_bytes(hash_name: str, data: [u8]) -> Option<Vec<u8>> {
+    if hash_name == "sha1" {
+        let digest: [u8; 20] = std.crypto.sha1(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(20u64)
+        let i: u64 = 0u64
+        while i < 20u64 {
+            out.push(digest[i])
+            i += 1u64
+        }
+        return Option.Some(out)
+    }
+    if hash_name == "sha256" {
+        return Option.Some(jose_sha256_vec(data))
+    }
+    if hash_name == "sha384" {
+        let digest: [u8; 48] = std.crypto.sha384(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(48u64)
+        let i: u64 = 0u64
+        while i < 48u64 {
+            out.push(digest[i])
+            i += 1u64
+        }
+        return Option.Some(out)
+    }
+    if hash_name == "sha512" {
+        return Option.Some(jose_sha512_vec(data))
+    }
+    Option.None
+}
+
+pub fn jose_verify_ed25519_raw(
+    x: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool {
+    if x.len() != 32u64 || signature.len() != 64u64 {
+        return false
+    }
+    let key: [u8; 32] = [
+        x[0u64], x[1u64], x[2u64], x[3u64], x[4u64], x[5u64], x[6u64], x[7u64],
+        x[8u64], x[9u64], x[10u64], x[11u64], x[12u64], x[13u64], x[14u64], x[15u64],
+        x[16u64], x[17u64], x[18u64], x[19u64], x[20u64], x[21u64], x[22u64], x[23u64],
+        x[24u64], x[25u64], x[26u64], x[27u64], x[28u64], x[29u64], x[30u64], x[31u64],
+    ]
+    let result: std.crypto.SignatureCheck =
+        std.crypto.ed25519_verify_bytes(key, message, signature)
+    result == .Valid
+}
+
+pub fn jose_verify_ec_raw(
+    curve_name: str,
+    hash_name: str,
+    x: [u8],
+    y: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool {
+    let alg: str = if curve_name == "P-256" {
+        "ES256".clone()
+    } else if curve_name == "P-384" {
+        "ES384".clone()
+    } else if curve_name == "P-521" {
+        "ES512".clone()
+    } else {
+        return false
+    };
+    let curve: EcCurve = match ec_curve(alg) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if x.len() != curve.coord_len || y.len() != curve.coord_len {
+        return false
+    }
+    let public_x: std.bigint.BigInt = match rs256_bigint_from_bytes(x) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let public_y: std.bigint.BigInt = match rs256_bigint_from_bytes(y) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let hash: Vec<u8> = match jose_hash_bytes(hash_name, message) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    ec_verify_hash(hash, signature, public_x, public_y, curve)
+}
+
+priv fn jose_pkcs1_prefix(hash_name: str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    if hash_name == "sha1" {
+        for b in [
+            0x30u8, 0x21u8, 0x30u8, 0x09u8, 0x06u8, 0x05u8, 0x2bu8, 0x0eu8,
+            0x03u8, 0x02u8, 0x1au8, 0x05u8, 0x00u8, 0x04u8, 0x14u8,
+        ] {
+            bytes.push(b)
+        }
+        return Option.Some(bytes)
+    }
+    if hash_name == "sha256" {
+        let i: u64 = 0u64
+        while i < 19u64 {
+            bytes.push(SHA256_DIGEST_INFO_PREFIX[i])
+            i += 1u64
+        }
+        return Option.Some(bytes)
+    }
+    if hash_name == "sha384" {
+        for b in [
+            0x30u8, 0x41u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8,
+            0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x02u8, 0x05u8,
+            0x00u8, 0x04u8, 0x30u8,
+        ] {
+            bytes.push(b)
+        }
+        return Option.Some(bytes)
+    }
+    if hash_name == "sha512" {
+        for b in [
+            0x30u8, 0x51u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8,
+            0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x03u8, 0x05u8,
+            0x00u8, 0x04u8, 0x40u8,
+        ] {
+            bytes.push(b)
+        }
+        return Option.Some(bytes)
+    }
+    Option.None
+}
+
+priv fn jose_mgf1_hash(
+    hash_name: str,
+    seed: [u8],
+    mask_len: u64,
+) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(mask_len)
+    let counter: u32 = 0u32
+    let mut_guard: u64 = 0u64
+    while out.len() < mask_len && mut_guard < 4096u64 {
+        mut_guard += 1u64
+        let counter_bytes: [u8; 4] = [
+            ((counter >> 24u32) & 255u32).to_u8(),
+            ((counter >> 16u32) & 255u32).to_u8(),
+            ((counter >> 8u32) & 255u32).to_u8(),
+            (counter & 255u32).to_u8(),
+        ]
+        let input: Vec<u8> = Vec.with_capacity<u8>(seed.len() + 4u64)
+        let a: u64 = 0u64
+        while a < seed.len() {
+            input.push(seed[a])
+            a += 1u64
+        }
+        let b: u64 = 0u64
+        while b < 4u64 {
+            input.push(counter_bytes[b])
+            b += 1u64
+        }
+        let digest: Vec<u8> = match jose_hash_bytes(hash_name.clone(), input.view_of()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let mut_j: u64 = 0u64
+        while mut_j < digest.len() && out.len() < mask_len {
+            out.push(digest[mut_j])
+            mut_j += 1u64
+        }
+        counter += 1u32
+    }
+    if out.len() != mask_len {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+priv fn jose_pss_verify_hash(
+    hash_name: str,
+    message: [u8],
+    em: [u8],
+    em_bits: u64,
+) -> bool {
+    let h_len: u64 = if hash_name == "sha1" {
+        20u64
+    } else if hash_name == "sha256" {
+        32u64
+    } else if hash_name == "sha384" {
+        48u64
+    } else if hash_name == "sha512" {
+        64u64
+    } else {
+        return false
+    };
+    let em_len: u64 = em.len()
+    if em_len < h_len + 2u64 || em_bits < 1u64 {
+        return false
+    }
+    if em[em_len - 1u64] != 0xbcu8 {
+        return false
+    }
+    let db_len: u64 = em_len - h_len - 1u64
+    let masked_db: Vec<u8> = Vec.with_capacity<u8>(db_len)
+    let mut_i: u64 = 0u64
+    while mut_i < db_len {
+        masked_db.push(em[mut_i])
+        mut_i += 1u64
+    }
+    let h: Vec<u8> = Vec.with_capacity<u8>(h_len)
+    let mut_j: u64 = 0u64
+    while mut_j < h_len {
+        h.push(em[db_len + mut_j])
+        mut_j += 1u64
+    }
+    let unused: u64 = 8u64 * em_len - em_bits
+    if unused > 0u64 {
+        if unused >= 8u64 {
+            return false
+        }
+        let mask: u8 = (0xffu8 << (8u8 - unused.to_u8())) & 0xffu8
+        if (masked_db[0u64] & mask) != 0u8 {
+            return false
+        }
+    }
+    let db_mask: Vec<u8> = match jose_mgf1_hash(hash_name.clone(), h.view_of(), db_len) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let db: Vec<u8> = Vec.with_capacity<u8>(db_len)
+    let mut_k: u64 = 0u64
+    while mut_k < db_len {
+        db.push(masked_db[mut_k] ^ db_mask[mut_k])
+        mut_k += 1u64
+    }
+    if unused > 0u64 {
+        let mask: u8 = (0xffu8 >> unused.to_u8())
+        db[0u64] = db[0u64] & mask
+    }
+    let mut_sep: Option<u64> = Option.None
+    let mut_s: u64 = 0u64
+    while mut_s < db_len && mut_sep is Option.None {
+        let byte: u8 = db[mut_s]
+        if byte == 0u8 {
+            ()
+        } else if byte == 0x01u8 {
+            mut_sep = Option.Some(mut_s)
+        } else {
+            return false
+        }
+        mut_s += 1u64
+    }
+    let sep: u64 = match mut_sep {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let salt_len: u64 = db_len - sep - 1u64
+    if salt_len != h_len {
+        return false
+    }
+    let m_hash: Vec<u8> = match jose_hash_bytes(hash_name.clone(), message) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let m_prime: Vec<u8> = Vec.with_capacity<u8>(8u64 + h_len + salt_len)
+    let z: u64 = 0u64
+    while z < 8u64 {
+        m_prime.push(0u8)
+        z += 1u64
+    }
+    let a: u64 = 0u64
+    while a < m_hash.len() {
+        m_prime.push(m_hash[a])
+        a += 1u64
+    }
+    let b: u64 = sep + 1u64
+    while b < db_len {
+        m_prime.push(db[b])
+        b += 1u64
+    }
+    let expected: Vec<u8> = match jose_hash_bytes(hash_name, m_prime.view_of()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if expected.len() != h.len() {
+        return false
+    }
+    std.crypto.ct_eq(expected.view_of(), h.view_of())
+}
+
+pub fn jose_verify_rsa_raw(
+    mode: str,
+    hash_name: str,
+    n: [u8],
+    e: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool {
+    if n.len == 0u64 || n.len > 1024u64 || e.len == 0u64 || e.len > 8u64 {
+        return false
+    }
+    let n_int: std.bigint.BigInt = match rs256_bigint_from_bytes(n) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let e_int: std.bigint.BigInt = match rs256_bigint_from_bytes(e) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if n_int.is_zero() || n_int.is_neg() || e_int.is_zero() || e_int.is_neg() {
+        return false
+    }
+    let bits: u64 = std.bigint.BigInt.bit_len(n_int.clone())
+    if bits < 1024u64 || bits > 8192u64 {
+        return false
+    }
+    let modulus_bytes: u64 = (bits + 7u64) / 8u64
+    if signature.len != modulus_bytes {
+        return false
+    }
+    let s: std.bigint.BigInt = match rs256_bigint_from_bytes(signature) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if s.is_neg() || s >= n_int.clone() {
+        return false
+    }
+    let m: std.bigint.BigInt = match rs256_modpow(s, e_int, n_int.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if mode == "pkcs1" {
+        let prefix: Vec<u8> = match jose_pkcs1_prefix(hash_name.clone()) {
+            .Some(value) => value,
+            .None => return false,
+        };
+        let digest: Vec<u8> = match jose_hash_bytes(hash_name, message) {
+            .Some(value) => value,
+            .None => return false,
+        };
+        if modulus_bytes < 3u64 + prefix.len() + digest.len() {
+            return false
+        }
+        let expected: Vec<u8> = Vec.with_capacity<u8>(modulus_bytes)
+        expected.push(0x00u8)
+        expected.push(0x01u8)
+        let ps_len: u64 = modulus_bytes - 3u64 - prefix.len() - digest.len()
+        let i: u64 = 0u64
+        while i < ps_len {
+            expected.push(0xffu8)
+            i += 1u64
+        }
+        expected.push(0x00u8)
+        let p: u64 = 0u64
+        while p < prefix.len() {
+            expected.push(prefix[p])
+            p += 1u64
+        }
+        let h: u64 = 0u64
+        while h < digest.len() {
+            expected.push(digest[h])
+            h += 1u64
+        }
+        let expected_int: std.bigint.BigInt = match rs256_bigint_from_bytes(expected.view_of()) {
+            .Some(value) => value,
+            .None => return false,
+        };
+        return m == expected_int
+    }
+    if mode == "pss" {
+        let em_bits: u64 = bits - 1u64
+        let em_len: u64 = (em_bits + 7u64) / 8u64
+        let em: Vec<u8> = match rs256_bigint_to_bytes_padded(m, em_len) {
+            .Some(value) => value,
+            .None => return false,
+        };
+        return jose_pss_verify_hash(hash_name, message, em.view_of(), em_bits)
+    }
+    false
 }

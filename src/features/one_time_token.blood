@@ -1,0 +1,602 @@
+namespace bloody_auth
+
+// One-time-token feature implementing the pinned Better Auth v1.7.31
+// `one-time-token` plugin: GET `/one-time-token/generate` creates a
+// single-use verification row under `one-time-token:<storedToken>` holding the
+// session token, POST `/one-time-token/verify` atomically consumes it and
+// re-issues the session cookie, and the after hook can attach a fresh OTT via
+// `set-ott` on newly created sessions.
+
+pub const ONE_TIME_TOKEN_IDENTIFIER_PREFIX: str = "one-time-token:"
+pub const ONE_TIME_TOKEN_DEFAULT_LENGTH: u64 = 32u64
+pub const ONE_TIME_TOKEN_ALPHABET: str =
+    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+
+pub fn one_time_token_identifier(stored_token: str) -> str {
+    "${ONE_TIME_TOKEN_IDENTIFIER_PREFIX}${stored_token}"
+}
+
+/// Upstream `defaultKeyHasher`: SHA-256 base64url without padding.
+pub fn one_time_token_default_hash(token: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// Declarative equivalent for upstream custom-hasher callbacks: deterministic
+/// SHA-256 lowercase hex (matching the Plan 04 magic-link/email-OTP mapping).
+pub fn one_time_token_custom_hash(token: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+pub fn one_time_token_store_token(config: Config, token: str) -> str {
+    match config.one_time_token.store_token {
+        .Plain => token,
+        .Hashed => one_time_token_default_hash(token),
+        .CustomHashSha256Hex => one_time_token_custom_hash(token),
+    }
+}
+
+priv fn one_time_token_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+priv fn one_time_token_message_reply(status: u16, message: str) -> Reply {
+    let body: str = "{\"message\":${json_quote(message)}}"
+    Reply.bytes(status, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn one_time_token_prepend_headers(
+    move reply: Reply,
+    headers: Vec<Header>,
+) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+priv fn one_time_token_append_headers(
+    move reply: Reply,
+    headers: Vec<Header>,
+) -> Reply {
+    let out: Reply = reply
+    for header in headers {
+        out.headers.push(header.clone())
+    }
+    out
+}
+
+priv fn one_time_token_random(length: u64) -> Result<str, AuthError> needs { std.sys.Random } {
+    if length == 0u64 {
+        return Result.Ok("".clone())
+    }
+    let set_len: u64 = ONE_TIME_TOKEN_ALPHABET.len
+    let max_valid: u64 = (256u64 / set_len) * set_len
+    let out: str = ""
+    while out.len < length {
+        let chunk: Vec<u8> = try {
+            std.sys.Random.bytes(64u64)?
+        } catch {
+            _ => return Result.Err(one_time_token_error(
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                "Internal Server Error".clone(),
+            ))
+        };
+        if chunk.len() == 0u64 {
+            return Result.Err(one_time_token_error(
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                "Internal Server Error".clone(),
+            ))
+        }
+        for b in chunk {
+            if out.len >= length {
+                break
+            }
+            let value: u64 = b.to_u64()
+            if value < max_valid {
+                std.text.push_byte(mut out, ONE_TIME_TOKEN_ALPHABET.byte(value % set_len))
+            }
+        }
+    }
+    Result.Ok(out)
+}
+
+pub fn one_time_token_generate_token(
+    config: Config,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    match config.one_time_token.generate_kind {
+        .Default => one_time_token_random(ONE_TIME_TOKEN_DEFAULT_LENGTH),
+        .Fixed => Result.Ok(config.one_time_token.generate_value.clone()),
+        .Prefix => {
+            let suffix: Result<str, AuthError> =
+                one_time_token_random(ONE_TIME_TOKEN_DEFAULT_LENGTH)
+            match suffix {
+                .Ok(value) => Result.Ok(
+                    "${config.one_time_token.generate_value}${value}",
+                ),
+                .Err(err) => Result.Err(err),
+            }
+        },
+        .Suffix => {
+            let prefix: Result<str, AuthError> =
+                one_time_token_random(ONE_TIME_TOKEN_DEFAULT_LENGTH)
+            match prefix {
+                .Ok(value) => Result.Ok(
+                    "${value}${config.one_time_token.generate_value}",
+                ),
+                .Err(err) => Result.Err(err),
+            }
+        },
+    }
+}
+
+priv fn one_time_token_expiry_iso(config: Config) -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let seconds: u64 =
+        std.u64.saturating_mul(config.one_time_token.expires_in_minutes, 60u64)
+    if seconds > std.i64.MAX.to_u64() {
+        return format_iso_millis(now_ts)
+    }
+    let added: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?
+    } catch {
+        _ => now_ts
+    };
+    format_iso_millis(added)
+}
+
+/// Create the verification row for one session token. Returns `Ok(None)` when
+/// a verification.create.before hook vetoes the row (the sign-in still stands
+/// for the after hook, while the generate endpoint maps it to a 500).
+pub fn one_time_token_generate_for_session(
+    config: Config,
+    session_token: str,
+) -> Result<Option<str>, AuthError> needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let token_result: Result<str, AuthError> =
+        one_time_token_generate_token(config.clone())
+    let token: str = match token_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    let stored_token: str =
+        one_time_token_store_token(config.clone(), token.clone())
+    let identifier: str = one_time_token_identifier(stored_token)
+    let expires_at: str = one_time_token_expiry_iso(config.clone())
+    let row: Verification = Verification {
+        id: "".clone(),
+        identifier: identifier,
+        value: session_token.clone(),
+        expires_at: expires_at,
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    }
+    let saved_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(save_verification_with_config(
+            config.clone(),
+            row,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let saved: Option<Verification> = match saved_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
+    match saved {
+        .Some(_) => Result.Ok(Option.Some(token)),
+        .None => Result.Ok(Option.None),
+    }
+}
+
+/// GET `/one-time-token/generate`.
+pub fn one_time_token_generate(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call.clone(), .Session)
+    let (context, session_headers): (SessionContext, Vec<Header>) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    if config.one_time_token.disable_client_request && !call.context.trusted {
+        return one_time_token_prepend_headers(
+            one_time_token_message_reply(
+                400u16,
+                "Client requests are disabled".clone(),
+            ),
+            session_headers,
+        )
+    }
+    let generated: Result<Option<str>, AuthError> =
+        one_time_token_generate_for_session(
+            config.clone(),
+            context.session.token.clone(),
+        )
+    let token_opt: Option<str> = match generated {
+        .Ok(value) => value,
+        .Err(err) => return one_time_token_prepend_headers(
+            error_reply(err),
+            session_headers,
+        ),
+    };
+    let token: str = match token_opt {
+        .Some(value) => value,
+        .None => {
+            return one_time_token_prepend_headers(
+                credential_error(
+                    500u16,
+                    "FAILED_TO_CREATE_VERIFICATION".clone(),
+                    "Unable to create verification".clone(),
+                ),
+                session_headers,
+            )
+        },
+    };
+    let reply: Reply = Reply.json(
+        200u16,
+        OneTimeTokenGenerateOutput { token: token },
+    )
+    one_time_token_prepend_headers(reply, session_headers)
+}
+
+priv fn one_time_token_parse_verify_body(call: Call) -> Result<str, Reply> {
+    let body: ParsedBody = match parse_json_credential_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return Result.Err(reply),
+    };
+    if !body.is_object {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        ))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    let token_field: BodyField = body.field("token".clone())
+    check_required_string(mut errors, "token".clone(), token_field.clone())
+    if errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(errors),
+        ))
+    }
+    Result.Ok(field_text(token_field))
+}
+
+/// POST `/one-time-token/verify`.
+pub fn one_time_token_verify(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let token: str = match one_time_token_parse_verify_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let stored_token: str =
+        one_time_token_store_token(config.clone(), token.clone())
+    let identifier: str = one_time_token_identifier(stored_token)
+    let consumed_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(
+            config.clone(),
+            identifier.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let consumed: Option<Verification> = match consumed_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let verification: Verification = match consumed {
+        .Some(value) => value,
+        .None => {
+            return one_time_token_message_reply(400u16, "Invalid token".clone())
+        },
+    };
+    let session_result: Result<Option<Session>, AuthError> = try {
+        Result.Ok(find_session_by_token_with_config(
+            config.clone(),
+            verification.value.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session_opt: Option<Session> = match session_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let session: Session = match session_opt {
+        .Some(value) => value,
+        .None => {
+            return one_time_token_message_reply(
+                400u16,
+                "Session not found".clone(),
+            )
+        },
+    };
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(
+            config.clone(),
+            session.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_opt: Option<User> = match user_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user: User = match user_opt {
+        .Some(value) => value,
+        .None => {
+            return one_time_token_message_reply(
+                400u16,
+                "Session not found".clone(),
+            )
+        },
+    };
+    let session_headers: Vec<Header> = if config.one_time_token.disable_set_session_cookie {
+        Vec.new<Header>()
+    } else {
+        let header_result: Result<Vec<Header>, AuthError> = try {
+            Result.Ok(lifecycle_session_cookie_headers(
+                call.clone(),
+                config.clone(),
+                session.clone(),
+                user.clone(),
+                Option.None,
+                Option.None,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match header_result {
+            .Ok(value) => value,
+            .Err(_) => return Reply.empty(500u16),
+        }
+    };
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let expires_ms: Option<i64> =
+        session_timestamp_ms(session.expires_at.clone())
+    let expired: bool = match expires_ms {
+        .Some(ms) => ms < now_ms,
+        .None => true,
+    };
+    if expired {
+        return one_time_token_append_headers(
+            one_time_token_message_reply(400u16, "Session expired".clone()),
+            session_headers,
+        )
+    }
+    let session_json_result: Result<str, AuthError> = try {
+        Result.Ok(session_json_text(config.clone(), session.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session_json: str = match session_json_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let user_json_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config.clone(), user.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_json: str = match user_json_result {
+        .Ok(value) => value,
+        .Err(_) => return Reply.empty(500u16),
+    };
+    let body: str = "{\"session\":${session_json},\"user\":${user_json}}"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    one_time_token_append_headers(reply, session_headers)
+}
+
+/// Global one-time-token after hook: when `setOttHeaderOnNewSession` is
+/// enabled and the response set a new session cookie, mint a fresh token and
+/// expose it through `set-ott` and `Access-Control-Expose-Headers`. A
+/// verification.create.before veto skips the header without failing sign-in.
+pub fn one_time_token_after_reply(config: Config, move reply: Reply) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if !config.features.one_time_token
+        || !config.one_time_token.enabled
+        || !config.one_time_token.set_ott_header_on_new_session
+    {
+        return reply
+    }
+    let cookie_value: Option<str> =
+        bearer_session_cookie_from_reply(config.clone(), reply.clone())
+    let signed_value: str = match cookie_value {
+        .Some(value) => value,
+        .None => return reply,
+    };
+    let settings: CookieSettings = config.cookies.clone()
+    let raw_token: Option<str> = read_signed(signed_value, settings.secret.clone())
+    let session_token: str = match raw_token {
+        .Some(value) => value,
+        .None => return reply,
+    };
+    let generated: Result<Option<str>, AuthError> =
+        one_time_token_generate_for_session(config.clone(), session_token)
+    let token_opt: Option<str> = match generated {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let token: str = match token_opt {
+        .Some(value) => value,
+        .None => return reply,
+    };
+    bearer_attach_exposed_header(reply, "set-ott".clone(), token)
+}
+
+pub fn one_time_token_operation(op_id: str) -> bool {
+    op_id == "generateOneTimeToken" || op_id == "verifyOneTimeToken"
+}
+
+pub fn one_time_token_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    if op_id == "generateOneTimeToken" {
+        one_time_token_generate(call)
+    } else if op_id == "verifyOneTimeToken" {
+        one_time_token_verify(call)
+    } else {
+        error_reply(one_time_token_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "not found".clone(),
+        ))
+    }
+}
+
+pub fn one_time_token_handle(call: Call) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/one-time-token/generate" {
+        "generateOneTimeToken".clone()
+    } else if relative == "/one-time-token/verify" {
+        "verifyOneTimeToken".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return error_reply(one_time_token_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "not found".clone(),
+        ))
+    }
+    one_time_token_handle_op(op_id, call)
+}
+
+pub fn one_time_token_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.one_time_token || !config.one_time_token.enabled {
+        fail one_time_token_error(
+            400u16,
+            "invalid_feature".clone(),
+            "one-time-token feature is not enabled".clone(),
+        )
+    }
+    let generate_op: Operation = Operation {
+        id: "generateOneTimeToken".clone(),
+        method: .Get,
+        path: "/one-time-token/generate".clone(),
+        visibility: .Public,
+        policy: .Session,
+        input_type: "OneTimeTokenGenerateInput".clone(),
+        output_type: "OneTimeTokenGenerateOutput".clone(),
+        handler: .Builtin,
+        errors: [
+            ErrorSpec {
+                code: "FAILED_TO_CREATE_VERIFICATION".clone(),
+                status: 500u16,
+                message: "Unable to create verification".clone(),
+            },
+            ErrorSpec {
+                code: "UNAUTHORIZED".clone(),
+                status: 401u16,
+                message: "Unauthorized".clone(),
+            },
+        ],
+        ..Operation.default("generateOneTimeToken", .Get, "/one-time-token/generate")
+    }
+    let verify_op: Operation = Operation {
+        id: "verifyOneTimeToken".clone(),
+        method: .Post,
+        path: "/one-time-token/verify".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "OneTimeTokenVerifyInput".clone(),
+        output_type: "OneTimeTokenVerifyOutput".clone(),
+        validator: Option.Some("one_time_token_verify_json".clone()),
+        handler: .Builtin,
+        ..Operation.default("verifyOneTimeToken", .Post, "/one-time-token/verify")
+    }
+    let types: Vec<PublicType> = [
+        PublicType {
+            name: "OneTimeTokenGenerateInput".clone(),
+            fields: Vec.new<PublicField>(),
+        },
+        PublicType {
+            name: "OneTimeTokenGenerateOutput".clone(),
+            fields: [
+                PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "OneTimeTokenVerifyInput".clone(),
+            fields: [
+                PublicField { name: "token".clone(), type_name: "str".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "OneTimeTokenVerifyOutput".clone(),
+            fields: [
+                PublicField { name: "session".clone(), type_name: "SessionJson".clone(), optional: false },
+                PublicField { name: "user".clone(), type_name: "SignUpUser".clone(), optional: false },
+            ],
+        },
+    ]
+    let validators: Vec<ValidatorSpec> = [
+        ValidatorSpec {
+            name: "one_time_token_verify_json".clone(),
+            target: "verifyOneTimeToken".clone(),
+            kind: "json".clone(),
+        },
+    ]
+    Feature {
+        name: "one_time_token".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        public_types: types,
+        validators: validators,
+        operations: [generate_op, verify_op],
+        ..Feature.new("one_time_token")
+    }
+}

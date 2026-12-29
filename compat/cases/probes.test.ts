@@ -74,17 +74,21 @@ it(
         ].join("\n"),
         "utf8",
       );
+      const isBun = typeof process.versions.bun === "string";
+      const workerArgs = isBun
+        ? ["--smol", script, concurrentOutput, concurrentStamp]
+        : [tsxCli, script, concurrentOutput, concurrentStamp];
       await Promise.all([
-        execFileAsync(
-          process.execPath,
-          [tsxCli, script, concurrentOutput, concurrentStamp],
-          { cwd: compatRoot, encoding: "utf8", timeout: 120_000 },
-        ),
-        execFileAsync(
-          process.execPath,
-          [tsxCli, script, concurrentOutput, concurrentStamp],
-          { cwd: compatRoot, encoding: "utf8", timeout: 120_000 },
-        ),
+        execFileAsync(process.execPath, workerArgs, {
+          cwd: compatRoot,
+          encoding: "utf8",
+          timeout: 120_000,
+        }),
+        execFileAsync(process.execPath, workerArgs, {
+          cwd: compatRoot,
+          encoding: "utf8",
+          timeout: 120_000,
+        }),
       ]);
       const concurrentBytes = await readFile(concurrentOutput);
       expect(concurrentBytes.length).toBeGreaterThan(1000);

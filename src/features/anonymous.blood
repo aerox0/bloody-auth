@@ -474,6 +474,7 @@ pub fn anonymous_after_reply(
     std.sys.Random,
     CacheSigner,
     EmailServices,
+    http.Client,
 } {
     let config: Config = call.config.clone()
     if !config.features.anonymous || !config.anonymous.enabled {
@@ -576,14 +577,13 @@ pub fn anonymous_after_reply(
         && !same_user
         && !new_is_anonymous
     {
-        let delete_result: Result<(), AuthError> = try {
-            delete_user_with_config(config.clone(), anonymous_session.user.id.clone())?
-            Result.Ok(())
+        let delete_result: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+            Result.Ok(delete_user_with_config(config.clone(), anonymous_session.user.id.clone())?)
         } catch {
-            _ => Result.Ok(()),
+            _ => Result.Ok(Vec.new<OAuthLogoutPlan>()),
         };
         match delete_result {
-            .Ok(()) => (),
+            .Ok(plans) => oauth_token_deliver_logout_plans(config.clone(), plans),
             .Err(_) => (),
         }
     }
@@ -813,6 +813,7 @@ pub fn delete_anonymous_user(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    http.Client,
     CacheSigner,
 } {
     let config: Config = call.config.clone()
@@ -842,38 +843,21 @@ pub fn delete_anonymous_user(call: Call) -> Reply needs {
             headers,
         )
     }
-    let sessions_result: Result<(), AuthError> = try {
-        delete_sessions_by_user_with_config(config.clone(), ctx.user.id.clone())?
-        Result.Ok(())
+    let user_result: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+        Result.Ok(delete_user_with_config(config.clone(), ctx.user.id.clone())?)
     } catch {
         err => Result.Err(err),
     };
-    match sessions_result {
-        .Ok(()) => (),
-        .Err(_) => return anonymous_error_with_headers(
-            500u16,
-            "FAILED_TO_DELETE_ANONYMOUS_USER_SESSIONS".clone(),
-            anonymous_code_message(
-                "FAILED_TO_DELETE_ANONYMOUS_USER_SESSIONS".clone(),
-            ),
-            headers,
-        ),
-    }
-    let user_result: Result<(), AuthError> = try {
-        delete_user_with_config(config.clone(), ctx.user.id.clone())?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
-    };
-    match user_result {
-        .Ok(()) => (),
+    let logout_plans: Vec<OAuthLogoutPlan> = match user_result {
+        .Ok(plans) => plans,
         .Err(_) => return anonymous_error_with_headers(
             500u16,
             "FAILED_TO_DELETE_ANONYMOUS_USER".clone(),
             anonymous_code_message("FAILED_TO_DELETE_ANONYMOUS_USER".clone()),
             headers,
         ),
-    }
+    };
+    oauth_token_deliver_logout_plans(config.clone(), logout_plans);
     let expired: Vec<Header> = delete_session_cookie_into_headers(
         headers,
         call,
@@ -895,6 +879,7 @@ pub fn anonymous_handle_op(op_id: str, call: Call) -> Reply needs {
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    http.Client,
 } {
     if op_id == "signInAnonymous" {
         sign_in_anonymous(call)
@@ -911,6 +896,7 @@ pub fn anonymous_handle(call: Call) -> Reply needs {
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    http.Client,
 } fails { AuthError } {
     let relative: str = relative_path(call.path.clone(), call.base_path.clone())
     if relative == "/sign-in/anonymous" {

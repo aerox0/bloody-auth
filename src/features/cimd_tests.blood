@@ -1,0 +1,136 @@
+namespace bloody_auth
+
+test "cimd_client_id_dot_segments_content_type_and_private_use" {
+    assert cimd_validate_client_id_url(
+        "https://example.com/%2example/meta.json".clone(),
+    ).is_none()
+    assert cimd_validate_client_id_url(
+        "https://example.com/%2e%2e/meta.json".clone(),
+    ) == Option.Some("client_id URL MUST NOT contain dot segments".clone())
+    assert cimd_validate_client_id_url(
+        "https://example.com/.?tenant=a".clone(),
+    ) == Option.Some("client_id URL MUST NOT contain dot segments".clone())
+    assert cimd_validate_client_id_url(
+        "https://example.com/..?tenant=a".clone(),
+    ) == Option.Some("client_id URL MUST NOT contain dot segments".clone())
+    assert cimd_validate_client_id_url(
+        "https://example.com/.%2e#frag".clone(),
+    ) == Option.Some("client_id URL MUST NOT contain dot segments".clone())
+    assert cimd_validate_client_id_url(
+        "https://example.com/client.json".clone(),
+    ).is_none()
+
+    assert cimd_is_json_content_type("application/json".clone())
+    assert cimd_is_json_content_type("application/problem+json; charset=utf-8".clone())
+    assert cimd_is_json_content_type("APPLICATION/JSON".clone())
+    assert !cimd_is_json_content_type("application/jsonp".clone())
+    assert !cimd_is_json_content_type("application/json-extra".clone())
+    assert !cimd_is_json_content_type("application/x+jsonfoo".clone())
+    assert !cimd_is_json_content_type("text/json".clone())
+
+    assert cimd_is_redirect_uri_absolute("https://example.com/callback".clone())
+    assert cimd_is_redirect_uri_absolute("app://rp.example.test/callback".clone())
+    assert cimd_is_redirect_uri_absolute("com.example.app:/callback".clone())
+    assert !cimd_is_redirect_uri_absolute("ftp://example.com/callback".clone())
+    assert !cimd_is_redirect_uri_absolute("ws://example.com/callback".clone())
+    assert !cimd_is_redirect_uri_absolute("wss://example.com/callback".clone())
+    assert !cimd_is_redirect_uri_absolute("mailto:user@example.com".clone())
+    assert !cimd_is_redirect_uri_absolute("blob:https://example.com/id".clone())
+    assert !cimd_is_redirect_uri_absolute("about:blank".clone())
+    assert !cimd_is_redirect_uri_absolute("view-source:https://example.com".clone())
+}
+
+test "cimd_http_date_parser_supports_imf_fixdate_and_rfc3339" {
+    assert cimd_parse_http_date_ms("Sun, 06 Nov 1994 08:49:37 GMT".clone())
+        == Option.Some(784_111_777_000i64)
+    assert cimd_parse_http_date_ms("1994-11-06T08:49:37Z".clone())
+        == Option.Some(784_111_777_000i64)
+    assert cimd_parse_http_date_ms("not a date".clone()).is_none()
+    assert cimd_parse_http_date_ms("Sun, 32 Nov 1994 08:49:37 GMT".clone()).is_none()
+    assert cimd_parse_http_date_ms("Sun, 06 Nov 1994 08:49:37 PST".clone()).is_none()
+}
+
+test "cimd_active_fetch_concurrency_limits" {
+    let global_config: Config = Config {
+        cimd: CimdSettings {
+            enabled: true,
+            maximum_concurrent_fetches: 1u64,
+            maximum_concurrent_fetches_per_origin: 1u64,
+            ..CimdSettings.default()
+        },
+        ..Config.default()
+    }
+    let origin_config: Config = Config {
+        cimd: CimdSettings {
+            enabled: true,
+            maximum_concurrent_fetches: 2u64,
+            maximum_concurrent_fetches_per_origin: 1u64,
+            ..CimdSettings.default()
+        },
+        ..Config.default()
+    }
+    provide { CacheSigner.Default, std.sys.Clock.Fixed } {
+        CacheSigner.cimd_cache_clear()
+        let now_ms: i64 = 1_000_000i64
+        match cimd_active_acquire(
+            global_config.clone(),
+            "client-a".clone(),
+            "https://one.example".clone(),
+            now_ms,
+        ) {
+            .None => (),
+            .Some(_) => assert false,
+        }
+        match cimd_active_acquire(
+            global_config.clone(),
+            "client-b".clone(),
+            "https://one.example".clone(),
+            now_ms,
+        ) {
+            .Some(message) => assert message.contains("global metadata fetch concurrency limit exceeded"),
+            .None => assert false,
+        }
+        cimd_active_release(global_config.clone(), "client-a".clone())
+        match cimd_active_acquire(
+            global_config.clone(),
+            "client-b".clone(),
+            "https://one.example".clone(),
+            now_ms,
+        ) {
+            .None => (),
+            .Some(_) => assert false,
+        }
+        cimd_active_release(global_config.clone(), "client-b".clone())
+
+        match cimd_active_acquire(
+            origin_config.clone(),
+            "origin-a".clone(),
+            "https://one.example".clone(),
+            now_ms,
+        ) {
+            .None => (),
+            .Some(_) => assert false,
+        }
+        match cimd_active_acquire(
+            origin_config.clone(),
+            "origin-b".clone(),
+            "https://one.example".clone(),
+            now_ms,
+        ) {
+            .Some(message) => assert message.contains("concurrency limit exceeded for client origin"),
+            .None => assert false,
+        }
+        match cimd_active_acquire(
+            origin_config.clone(),
+            "origin-c".clone(),
+            "https://two.example".clone(),
+            now_ms,
+        ) {
+            .None => (),
+            .Some(_) => assert false,
+        }
+        cimd_active_release(origin_config.clone(), "origin-a".clone())
+        cimd_active_release(origin_config.clone(), "origin-c".clone())
+        assert CacheSigner.cimd_cache_get(cimd_active_key()).is_none()
+    }
+}

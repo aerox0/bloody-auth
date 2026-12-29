@@ -6,6 +6,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import { createConnection } from "node:net";
 import { CookieJar } from "tough-cookie";
 
 export type SideId = "a" | "b";
@@ -70,8 +71,8 @@ function parseLoopbackOrigin(
   if (url.protocol !== "http:") {
     throw new Error(`${label} must use http`);
   }
-  if (url.hostname !== "127.0.0.1") {
-    throw new Error(`${label} must be a loopback 127.0.0.1 origin`);
+  if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") {
+    throw new Error(`${label} must be a loopback 127.0.0.1 or localhost origin`);
   }
   if (url.username || url.password) {
     throw new Error(`${label} must not include credentials`);
@@ -166,12 +167,70 @@ class OriginCookieJar {
   }
 }
 
+function sendLoopbackWithHttp(
+  fetchUrl: string,
+  method: string,
+  headers: Headers,
+  body: string | Uint8Array,
+): Promise<Response> {
+  return new Promise((resolveResponse, rejectResponse) => {
+    const parsed = new URL(fetchUrl);
+    const rawHeaders: Record<string, string> = {};
+    headers.forEach((value, key) => {
+      rawHeaders[key] = value;
+    });
+    const payload =
+      typeof body === "string" ? Buffer.from(body, "utf8") : Buffer.from(body);
+    rawHeaders["content-length"] = String(payload.byteLength);
+    const req = httpRequest(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        method,
+        path: `${parsed.pathname}${parsed.search}`,
+        headers: rawHeaders,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const responseHeaders = new Headers();
+          for (let index = 0; index < res.rawHeaders.length; index += 2) {
+            const name = res.rawHeaders[index];
+            const value = res.rawHeaders[index + 1];
+            if (name !== undefined && value !== undefined) {
+              responseHeaders.append(name, value);
+            }
+          }
+          const status = res.statusCode ?? 502;
+          const bodyBytes =
+            status === 204 || status === 304 || method === "HEAD"
+              ? null
+              : Buffer.concat(chunks);
+          resolveResponse(
+            new Response(bodyBytes, {
+              status,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders,
+            }),
+          );
+        });
+        res.on("error", rejectResponse);
+      },
+    );
+    req.on("error", rejectResponse);
+    req.end(payload);
+  });
+}
+
 function createSideClient(
   proxyOrigin: string,
   basePath: string,
   id: SideId,
   jar: OriginCookieJar,
 ): SideClient {
+  const isBun = typeof process.versions.bun === "string";
   const send = async (path: string, init: RequestInit = {}): Promise<Response> => {
     const target = resolveTargetUrl(proxyOrigin, basePath, path);
     const separator = target.search ? "&" : "?";
@@ -182,12 +241,30 @@ function createSideClient(
       const cookie = jar.getCookieHeader(target);
       if (cookie) headers.set("cookie", cookie);
     }
-    const response = await fetch(fetchUrl, {
-      ...init,
-      method: init.method ?? "GET",
-      headers,
-      redirect: "manual",
-    });
+    if (isBun && !headers.has("sec-fetch-mode")) {
+      headers.set("sec-fetch-mode", "cors");
+    }
+    if (
+      isBun &&
+      typeof init.body === "string" &&
+      !headers.has("content-type")
+    ) {
+      headers.set("content-type", "text/plain;charset=UTF-8");
+    }
+    const method = (init.method ?? "GET").toUpperCase();
+    const response =
+      isBun &&
+      (method === "OPTIONS" || method === "GET" || method === "HEAD") &&
+      init.body !== undefined &&
+      init.body !== null &&
+      (typeof init.body === "string" || init.body instanceof Uint8Array)
+        ? await sendLoopbackWithHttp(fetchUrl, method, headers, init.body)
+        : await fetch(fetchUrl, {
+            ...init,
+            method,
+            headers,
+            redirect: "manual",
+          });
     if (useJar) {
       jar.store(target, response.headers.getSetCookie());
     }
@@ -295,6 +372,44 @@ function filterHeaders(
   return forwarded;
 }
 
+function applyBrowserNavigation(
+  headers: readonly string[],
+): string[] {
+  let requested = false;
+  for (let index = 0; index < headers.length; index += 2) {
+    const name = headers[index];
+    const value = headers[index + 1];
+    if (name === undefined || value === undefined) continue;
+    if (name.toLowerCase() === "x-bloody-browser-navigation") {
+      requested = value === "1" || value.toLowerCase() === "navigate";
+    }
+  }
+  const filtered: string[] = [];
+  for (let index = 0; index < headers.length; index += 2) {
+    const name = headers[index];
+    const value = headers[index + 1];
+    if (name === undefined || value === undefined) continue;
+    const lower = name.toLowerCase();
+    if (lower === "x-bloody-browser-navigation") {
+      continue;
+    }
+    if (
+      requested &&
+      (lower === "sec-fetch-mode" ||
+        lower === "sec-fetch-dest" ||
+        lower === "sec-fetch-site")
+    ) {
+      continue;
+    }
+    filtered.push(name, value);
+  }
+  if (!requested) return filtered;
+  const out = [...filtered];
+  out.push("sec-fetch-mode", "navigate", "sec-fetch-dest", "document");
+  out.push("sec-fetch-site", "same-origin");
+  return out;
+}
+
 function writeError(
   response: ServerResponse,
   status: number,
@@ -345,7 +460,9 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
   let proxyHost = originUrl.host;
 
   const requests: ProxyRequest[] = [];
-  const agent = new Agent({ keepAlive: true });
+  const agent = new Agent({
+    keepAlive: typeof process.versions.bun !== "string",
+  });
   let browserSide: SideId = "a";
 
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
@@ -374,7 +491,9 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
       writeError(response, 502, "Bad Gateway");
       return;
     }
-    const forwardedHeaders = filterHeaders(request.rawHeaders);
+    const forwardedHeaders = applyBrowserNavigation(
+      filterHeaders(request.rawHeaders),
+    );
     let hasHost = false;
     for (let index = 0; index < forwardedHeaders.length; index += 2) {
       if (forwardedHeaders[index]?.toLowerCase() === "host") {
@@ -386,52 +505,258 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
       forwardedHeaders.push("Host", proxyHost);
     }
 
-    let upstreamRequest: ClientRequest;
-    try {
-      upstreamRequest = httpRequest({
-        protocol: "http:",
-        hostname: upstream.hostname,
-        port: Number(upstream.port),
-        method: request.method ?? "GET",
-        path: upstreamPath,
-        headers: forwardedHeaders,
-        agent,
+    const hasRepeatedHeader = (headers: readonly string[]): boolean => {
+      const seen = new Set<string>();
+      for (let index = 0; index < headers.length; index += 2) {
+        const name = headers[index]?.toLowerCase();
+        if (!name) continue;
+        if (seen.has(name)) return true;
+        seen.add(name);
+      }
+      return false;
+    };
+
+    const forwardRawHttp = (
+      headersToSend: string[],
+      bufferedBody: Buffer,
+    ): void => {
+      const method = (request.method ?? "GET").toUpperCase();
+      let head = `${method} ${upstreamPath} HTTP/1.1\r\n`;
+      let hasLength = false;
+      for (let index = 0; index < headersToSend.length; index += 2) {
+        const name = headersToSend[index];
+        const value = headersToSend[index + 1];
+        if (name === undefined || value === undefined) continue;
+        if (name.toLowerCase() === "content-length") hasLength = true;
+        head += `${name}: ${value}\r\n`;
+      }
+      if (bufferedBody.byteLength > 0 && !hasLength) {
+        head += `Content-Length: ${String(bufferedBody.byteLength)}\r\n`;
+      }
+      head += "Connection: close\r\n\r\n";
+
+      const socket = createConnection(
+        { host: upstream.hostname, port: Number(upstream.port) },
+        () => {
+          socket.write(Buffer.from(head, "latin1"));
+          if (bufferedBody.byteLength > 0) socket.write(bufferedBody);
+        },
+      );
+      const chunks: Buffer[] = [];
+      let finished = false;
+      const tryFinish = (eof: boolean): void => {
+        if (finished) return;
+        const raw = Buffer.concat(chunks);
+        const sep = raw.indexOf("\r\n\r\n");
+        if (sep < 0) {
+          if (eof && !response.headersSent) {
+            finished = true;
+            writeError(response, 502, "Bad Gateway");
+          }
+          return;
+        }
+        const headerLines = raw.subarray(0, sep).toString("latin1").split("\r\n");
+        const statusLine = headerLines[0] ?? "";
+        const match = /^HTTP\/\d+\.\d+\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine);
+        const statusCode = match ? Number(match[1]) : 502;
+        const statusMessage = match?.[2] ?? "";
+        const rawRespHeaders: string[] = [];
+        let contentLength: number | null = null;
+        let isChunked = false;
+        for (const line of headerLines.slice(1)) {
+          const colon = line.indexOf(":");
+          if (colon <= 0) continue;
+          const name = line.slice(0, colon).trim();
+          const value = line.slice(colon + 1).trim();
+          rawRespHeaders.push(name, value);
+          const lower = name.toLowerCase();
+          if (lower === "content-length") {
+            const parsed = Number.parseInt(value, 10);
+            if (Number.isFinite(parsed) && parsed >= 0) contentLength = parsed;
+          } else if (
+            lower === "transfer-encoding" &&
+            value.toLowerCase().includes("chunked")
+          ) {
+            isChunked = true;
+          }
+        }
+        let bodyBytes = raw.subarray(sep + 4);
+        if (isChunked) {
+          const decoded: Buffer[] = [];
+          let cursor = 0;
+          let complete = false;
+          while (cursor < bodyBytes.length) {
+            const lineEnd = bodyBytes.indexOf("\r\n", cursor);
+            if (lineEnd < 0) break;
+            const sizeHex = bodyBytes
+              .subarray(cursor, lineEnd)
+              .toString("ascii")
+              .split(";")[0]!
+              .trim();
+            const size = Number.parseInt(sizeHex, 16);
+            if (!Number.isFinite(size) || size < 0) break;
+            const start = lineEnd + 2;
+            if (size === 0) {
+              if (bodyBytes.length >= start + 2) {
+                complete = true;
+              }
+              break;
+            }
+            if (bodyBytes.length < start + size + 2) break;
+            decoded.push(bodyBytes.subarray(start, start + size));
+            cursor = start + size + 2;
+          }
+          if (!complete && !eof) return;
+          bodyBytes = Buffer.concat(decoded);
+        } else if (contentLength !== null) {
+          if (bodyBytes.length < contentLength && !eof) return;
+          bodyBytes = bodyBytes.subarray(0, contentLength);
+        } else if (
+          statusCode !== 204 &&
+          statusCode !== 304 &&
+          method !== "HEAD" &&
+          !eof
+        ) {
+          return;
+        }
+        finished = true;
+        socket.destroy();
+        const responseHeaders = filterHeaders(rawRespHeaders);
+        if (!response.headersSent) {
+          response.writeHead(statusCode, statusMessage, responseHeaders);
+        }
+        response.end(bodyBytes);
+      };
+      socket.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+        tryFinish(false);
       });
-    } catch {
-      writeError(response, 502, "Bad Gateway");
+      socket.on("end", () => tryFinish(true));
+      socket.on("error", () => {
+        if (!response.headersSent) {
+          writeError(response, 502, "Bad Gateway");
+        } else if (!response.writableEnded) {
+          response.destroy();
+        }
+      });
+      response.on("close", () => {
+        if (!response.writableEnded) socket.destroy();
+      });
+    };
+
+    const forwardToUpstream = (
+      headersToSend: string[],
+      bufferedBody?: Buffer,
+    ): void => {
+      if (
+        typeof process.versions.bun === "string" &&
+        bufferedBody !== undefined &&
+        hasRepeatedHeader(headersToSend)
+      ) {
+        forwardRawHttp(headersToSend, bufferedBody);
+        return;
+      }
+      let upstreamRequest: ClientRequest;
+      try {
+        upstreamRequest = httpRequest({
+          protocol: "http:",
+          hostname: upstream.hostname,
+          port: Number(upstream.port),
+          method: request.method ?? "GET",
+          path: upstreamPath,
+          headers: headersToSend,
+          agent,
+        });
+      } catch {
+        writeError(response, 502, "Bad Gateway");
+        return;
+      }
+
+      upstreamRequest.on("response", (upstreamResponse) => {
+        const responseHeaders = filterHeaders(upstreamResponse.rawHeaders);
+        response.writeHead(
+          upstreamResponse.statusCode ?? 502,
+          upstreamResponse.statusMessage,
+          responseHeaders,
+        );
+        if (typeof process.versions.bun === "string") {
+          const respChunks: Buffer[] = [];
+          upstreamResponse.on("data", (chunk: Buffer) => respChunks.push(chunk));
+          upstreamResponse.on("end", () => {
+            if (!response.writableEnded) {
+              response.end(Buffer.concat(respChunks));
+            }
+          });
+          upstreamResponse.on("error", () => {
+            if (!response.writableEnded) response.destroy();
+          });
+        } else {
+          upstreamResponse.pipe(response);
+          upstreamResponse.on("error", () => {
+            if (!response.writableEnded) response.destroy();
+          });
+        }
+      });
+      upstreamRequest.on("error", () => {
+        if (!response.headersSent) {
+          writeError(response, 502, "Bad Gateway");
+        } else if (!response.writableEnded) {
+          response.destroy();
+        }
+      });
+      request.on("error", () => upstreamRequest.destroy());
+      response.on("close", () => {
+        if (!response.writableEnded) upstreamRequest.destroy();
+      });
+      if (bufferedBody !== undefined) {
+        if (bufferedBody.byteLength > 0) {
+          upstreamRequest.end(bufferedBody);
+        } else {
+          upstreamRequest.end();
+        }
+      } else {
+        request.pipe(upstreamRequest);
+      }
+    };
+
+    if (typeof process.versions.bun === "string") {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const method = (request.method ?? "GET").toUpperCase();
+        const sanitized: string[] = [];
+        for (let index = 0; index < forwardedHeaders.length; index += 2) {
+          const name = forwardedHeaders[index];
+          const value = forwardedHeaders[index + 1];
+          if (name === undefined || value === undefined) continue;
+          if (method === "OPTIONS" && name.toLowerCase() === "content-length") {
+            continue;
+          }
+          sanitized.push(name, value);
+        }
+        if (method === "OPTIONS" && body.byteLength > 0) {
+          sanitized.push("Content-Length", String(body.byteLength));
+        }
+        forwardToUpstream(sanitized, body);
+      });
+      request.on("error", () => {
+        if (!response.headersSent) writeError(response, 400, "Bad Request");
+      });
       return;
     }
 
-    upstreamRequest.on("response", (upstreamResponse) => {
-      const responseHeaders = filterHeaders(upstreamResponse.rawHeaders);
-      response.writeHead(
-        upstreamResponse.statusCode ?? 502,
-        upstreamResponse.statusMessage,
-        responseHeaders,
-      );
-      upstreamResponse.pipe(response);
-      upstreamResponse.on("error", () => {
-        if (!response.writableEnded) response.destroy();
-      });
-    });
-    upstreamRequest.on("error", () => {
-      if (!response.headersSent) {
-        writeError(response, 502, "Bad Gateway");
-      } else if (!response.writableEnded) {
-        response.destroy();
-      }
-    });
-    request.on("error", () => upstreamRequest.destroy());
-    response.on("close", () => {
-      if (!response.writableEnded) upstreamRequest.destroy();
-    });
-    request.pipe(upstreamRequest);
+    forwardToUpstream(forwardedHeaders);
   });
 
   try {
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(Number(originUrl.port), originUrl.hostname, () => resolve());
+      server.listen(
+        Number(originUrl.port),
+        originUrl.hostname === "localhost" ? "127.0.0.1" : originUrl.hostname,
+        () => resolve(),
+      );
     });
   } catch (error) {
     agent.destroy();
@@ -447,7 +772,7 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
     });
     throw new Error("Proxy did not bind to a TCP port");
   }
-  const actualUrl = `http://127.0.0.1:${address.port}`;
+  const actualUrl = `http://${originUrl.hostname === "localhost" ? "localhost" : "127.0.0.1"}:${address.port}`;
   proxyHost = new URL(actualUrl).host;
   const jar = new OriginCookieJar(actualUrl);
 

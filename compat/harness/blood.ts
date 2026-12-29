@@ -22,6 +22,19 @@ import {
   parseOneTapConfig,
   parseOAuthPopupConfig,
   parseOAuthProxyConfig,
+  parseBearerConfig,
+  parseOneTimeTokenConfig,
+  parseApiKeyConfig,
+  parseJwtConfig,
+  parsePasskeyConfig,
+  parseSiweConfig,
+  parseDeviceAuthorizationConfig,
+  parseOAuthProviderConfig,
+  parseMcpConfig,
+  parseCimdConfig,
+  parseSsoConfig,
+  parseScimConfig,
+  type ProfileApiKeyConfiguration,
   parseTwoFactorConfig,
   parseOrganizationConfig,
   parseAdminConfig,
@@ -745,6 +758,302 @@ const CORE_MODEL_FIELDS: Record<string, readonly string[]> = {
     "updatedAt",
   ],
   rateLimit: ["key", "count", "lastRequest"],
+  jwks: [
+    "publicKey",
+    "privateKey",
+    "createdAt",
+    "expiresAt",
+    "alg",
+    "crv",
+  ],
+  passkey: [
+    "name",
+    "publicKey",
+    "userId",
+    "credentialID",
+    "counter",
+    "deviceType",
+    "backedUp",
+    "transports",
+    "createdAt",
+    "aaguid",
+  ],
+  walletAddress: ["userId", "address", "chainId", "isPrimary", "createdAt"],
+  ssoProvider: [
+    "issuer",
+    "oidcConfig",
+    "samlConfig",
+    "userId",
+    "providerId",
+    "organizationId",
+    "domain",
+    "domainVerified",
+  ],
+  scimConnectionBinding: [
+    "connectionId",
+    "connectionKey",
+    "provisioningDomainId",
+    "createdAt",
+    "decommissionedAt",
+    "decommissionStatus",
+    "decommissionCursorUserId",
+    "decommissionReconciledUserCount",
+    "decommissionBatchCount",
+    "decommissionRevision",
+    "decommissionCompletedAt",
+    "decommissionLeaseId",
+    "decommissionLeaseExpiresAt",
+  ],
+  scimIdentityTombstone: [
+    "connectionId",
+    "provisioningDomainId",
+    "externalId",
+    "externalIdKey",
+    "userId",
+    "profile",
+    "deletedAt",
+  ],
+  scimSubject: [
+    "userId",
+    "profileSourceId",
+    "revision",
+    "createdAt",
+    "updatedAt",
+  ],
+  scimUser: [
+    "connectionId",
+    "provisioningDomainId",
+    "userId",
+    "connectionUserKey",
+    "userName",
+    "userNameKey",
+    "primaryEmail",
+    "workEmailValueIndex",
+    "emailValueIndex",
+    "displayName",
+    "formattedName",
+    "givenName",
+    "familyName",
+    "serializedEmails",
+    "serializedAttributes",
+    "externalId",
+    "externalIdKey",
+    "active",
+    "orderKey",
+    "createdAt",
+    "updatedAt",
+  ],
+  scimProjectionGrant: [
+    "connectionId",
+    "provisioningDomainId",
+    "scimUserId",
+    "userId",
+    "sourceKind",
+    "sourceId",
+    "sourceValue",
+    "role",
+    "grantKey",
+    "createdAt",
+    "updatedAt",
+  ],
+  scimGroup: [
+    "connectionId",
+    "provisioningDomainId",
+    "revision",
+    "displayName",
+    "displayNameKey",
+    "externalId",
+    "externalIdKey",
+    "orderKey",
+    "createdAt",
+    "updatedAt",
+  ],
+  scimGroupMember: [
+    "connectionId",
+    "groupId",
+    "scimUserId",
+    "membershipKey",
+    "createdAt",
+  ],
+  scimManagedConnection: [
+    "creationRequestId",
+    "connectionId",
+    "provisioningDomainId",
+    "status",
+    "revision",
+    "createdAt",
+    "createdBy",
+    "decommissionStartedAt",
+    "decommissionStartedBy",
+    "decommissionedAt",
+    "decommissionedBy",
+  ],
+  scimManagedCredential: [
+    "connectionRecordId",
+    "credentialId",
+    "tokenDigest",
+    "hashVersion",
+    "activeSlotKey",
+    "status",
+    "serializedScopes",
+    "expiresAt",
+    "createdAt",
+    "createdBy",
+    "lastUsedAt",
+    "revokedAt",
+    "revokedBy",
+    "decommissionedAt",
+  ],
+  scimManagedConnectionEvent: [
+    "connectionRecordId",
+    "eventKey",
+    "sequence",
+    "type",
+    "actorId",
+    "credentialId",
+    "createdAt",
+  ],
+  deviceCode: [
+    "deviceCode",
+    "userCode",
+    "userId",
+    "expiresAt",
+    "status",
+    "lastPolledAt",
+    "pollingInterval",
+    "clientId",
+    "scope",
+    "oauthClientId",
+    "resources",
+  ],
+  oauthClient: [
+    "clientId",
+    "clientSecret",
+    "clientDiscoveryId",
+    "disabled",
+    "skipConsent",
+    "enableEndSession",
+    "subjectType",
+    "scopes",
+    "clientCredentialsScopes",
+    "userId",
+    "createdAt",
+    "updatedAt",
+    "name",
+    "uri",
+    "icon",
+    "contacts",
+    "tos",
+    "policy",
+    "softwareId",
+    "softwareVersion",
+    "softwareStatement",
+    "redirectUris",
+    "postLogoutRedirectUris",
+    "backchannelLogoutUri",
+    "backchannelLogoutSessionRequired",
+    "tokenEndpointAuthMethod",
+    "applicationType",
+    "jwks",
+    "jwksUri",
+    "grantTypes",
+    "responseTypes",
+    "requirePKCE",
+    "dpopBoundAccessTokens",
+    "referenceId",
+    "metadata",
+  ],
+  oauthConsent: [
+    "clientId",
+    "userId",
+    "referenceId",
+    "resources",
+    "requestedUserInfoClaims",
+    "scopes",
+    "createdAt",
+    "updatedAt",
+  ],
+  oauthClientAssertion: ["expiresAt"],
+  oauthRefreshToken: [
+    "token",
+    "clientId",
+    "sessionId",
+    "userId",
+    "referenceId",
+    "authorizationCodeId",
+    "resources",
+    "requestedUserInfoClaims",
+    "expiresAt",
+    "createdAt",
+    "revoked",
+    "rotatedAt",
+    "rotationReplayResponse",
+    "rotationReplayExpiresAt",
+    "authTime",
+    "confirmation",
+    "scopes",
+  ],
+  oauthAccessToken: [
+    "token",
+    "clientId",
+    "sessionId",
+    "userId",
+    "referenceId",
+    "authorizationCodeId",
+    "resources",
+    "requestedUserInfoClaims",
+    "refreshId",
+    "expiresAt",
+    "createdAt",
+    "revoked",
+    "confirmation",
+    "scopes",
+  ],
+  oauthResource: [
+    "identifier",
+    "name",
+    "accessTokenTtl",
+    "refreshTokenTtl",
+    "signingAlgorithm",
+    "signingKeyId",
+    "allowedScopes",
+    "customClaims",
+    "dpopBoundAccessTokensRequired",
+    "disabled",
+    "createdAt",
+    "updatedAt",
+    "policyVersion",
+    "metadata",
+  ],
+  oauthClientResource: [
+    "clientId",
+    "resourceId",
+    "metadata",
+    "createdAt",
+  ],
+  apikey: [
+    "configId",
+    "name",
+    "start",
+    "referenceId",
+    "prefix",
+    "key",
+    "refillInterval",
+    "refillAmount",
+    "lastRefillAt",
+    "enabled",
+    "rateLimitEnabled",
+    "rateLimitTimeWindow",
+    "rateLimitMax",
+    "requestCount",
+    "remaining",
+    "lastRequest",
+    "expiresAt",
+    "createdAt",
+    "updatedAt",
+    "permissions",
+    "metadata",
+  ],
   twoFactor: [
     "secret",
     "backupCodes",
@@ -1363,6 +1672,181 @@ function hostModelMappings(profile: Profile): HostModelMapping[] {
       mappings.push({
         model,
         table: modelSchema.modelName ?? model,
+        fields,
+        additionalFields,
+      });
+    }
+  }
+  const apiKeySchema = profile.apiKey?.schema?.apikey;
+  if (apiKeySchema) {
+    const fields =
+      apiKeySchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            apiKeySchema.fields,
+            "apikey",
+            "apiKey.schema.apikey.fields",
+          );
+    if (apiKeySchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "apikey",
+        table: apiKeySchema.modelName ?? "apikey",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const jwtSchema = profile.jwt?.schema?.jwks;
+  if (jwtSchema) {
+    const fields =
+      jwtSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            jwtSchema.fields,
+            "jwks",
+            "jwt.schema.jwks.fields",
+          );
+    if (jwtSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "jwks",
+        table: jwtSchema.modelName ?? "jwks",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const passkeySchema = profile.passkey?.schema?.passkey;
+  if (passkeySchema) {
+    const fields =
+      passkeySchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            passkeySchema.fields,
+            "passkey",
+            "passkey.schema.passkey.fields",
+          );
+    if (passkeySchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "passkey",
+        table: passkeySchema.modelName ?? "passkey",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const siweSchema = profile.siwe?.schema?.walletAddress;
+  if (siweSchema) {
+    const fields =
+      siweSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            siweSchema.fields,
+            "walletAddress",
+            "siwe.schema.walletAddress.fields",
+          );
+    if (siweSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "walletAddress",
+        table: siweSchema.modelName ?? "walletAddress",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  const deviceCodeSchema =
+    profile.deviceAuthorization?.schema?.deviceCode;
+  if (deviceCodeSchema) {
+    const fields =
+      deviceCodeSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            deviceCodeSchema.fields,
+            "deviceCode",
+            "deviceAuthorization.schema.deviceCode.fields",
+          );
+    if (deviceCodeSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model: "deviceCode",
+        table: deviceCodeSchema.modelName ?? "deviceCode",
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  for (const model of [
+    "oauthClient",
+    "oauthConsent",
+    "oauthClientAssertion",
+    "oauthRefreshToken",
+    "oauthAccessToken",
+    "oauthResource",
+    "oauthClientResource",
+  ] as const) {
+    const modelSchema = profile.oauthProvider?.schema?.[model];
+    if (!modelSchema) continue;
+    const fields =
+      modelSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            modelSchema.fields,
+            model,
+            `oauthProvider.schema.${model}.fields`,
+          );
+    if (modelSchema.modelName !== undefined || fields.length > 0) {
+      mappings.push({
+        model,
+        table: modelSchema.modelName ?? model,
+        fields,
+        additionalFields: [],
+      });
+    }
+  }
+  if (profile.scim?.schema !== undefined) {
+    for (const [model, schema] of Object.entries(profile.scim.schema)) {
+      if (!schema) continue;
+      const fields =
+        schema.fields === undefined
+          ? []
+          : parseHostFieldMappings(
+              schema.fields,
+              model,
+              `scim.schema.${model}.fields`,
+            );
+      if (schema.modelName !== undefined || fields.length > 0) {
+        mappings.push({
+          model,
+          table: schema.modelName ?? model,
+          fields,
+          additionalFields: [],
+        });
+      }
+    }
+  }
+  const ssoProviderSchema = profile.sso?.schema?.ssoProvider;
+  if (ssoProviderSchema) {
+    const fields =
+      ssoProviderSchema.fields === undefined
+        ? []
+        : parseHostFieldMappings(
+            ssoProviderSchema.fields,
+            "ssoProvider",
+            "sso.schema.ssoProvider.fields",
+          );
+    const additionalFields =
+      ssoProviderSchema.additionalFields === undefined
+        ? []
+        : parseHostAdditionalFields(
+            ssoProviderSchema.additionalFields,
+            "sso.schema.ssoProvider.additionalFields",
+          );
+    if (
+      ssoProviderSchema.modelName !== undefined ||
+      fields.length > 0 ||
+      additionalFields.length > 0
+    ) {
+      mappings.push({
+        model: "ssoProvider",
+        table: ssoProviderSchema.modelName ?? "ssoProvider",
         fields,
         additionalFields,
       });
@@ -2623,6 +3107,63 @@ function profileHasAdditionalFields(profile: Profile): boolean {
   return false;
 }
 
+function apiKeyConfigTomlLines(
+  config: ProfileApiKeyConfiguration,
+): string[] {
+  const lines: string[] = [];
+  if (config.configId !== undefined) {
+    lines.push(`config_id = ${tomlString(config.configId)}`);
+  }
+  lines.push(
+    `api_key_headers = ${JSON.stringify(config.apiKeyHeaders ?? "x-api-key")}`,
+    `disable_key_hashing = ${config.disableKeyHashing ? "true" : "false"}`,
+    `starting_characters_should_store = ${(config.startingCharactersConfig?.shouldStore ?? true) ? "true" : "false"}`,
+    `starting_characters_length = ${config.startingCharactersConfig?.charactersLength ?? 6}`,
+    `default_key_length = ${config.defaultKeyLength ?? 64}`,
+  );
+  if (config.defaultPrefix !== undefined) {
+    lines.push(`default_prefix = ${tomlString(config.defaultPrefix)}`);
+  }
+  lines.push(
+    `maximum_prefix_length = ${config.maximumPrefixLength ?? 32}`,
+    `minimum_prefix_length = ${config.minimumPrefixLength ?? 1}`,
+    `require_name = ${config.requireName ? "true" : "false"}`,
+    `maximum_name_length = ${config.maximumNameLength ?? 32}`,
+    `minimum_name_length = ${config.minimumNameLength ?? 1}`,
+    `enable_metadata = ${config.enableMetadata ? "true" : "false"}`,
+  );
+  if (
+    config.keyExpiration?.defaultExpiresIn !== undefined &&
+    config.keyExpiration.defaultExpiresIn !== null
+  ) {
+    lines.push(
+      `key_expiration_default_expires_in = ${config.keyExpiration.defaultExpiresIn}`,
+    );
+  }
+  lines.push(
+    `key_expiration_disable_custom_expires_time = ${config.keyExpiration?.disableCustomExpiresTime ? "true" : "false"}`,
+    `key_expiration_max_expires_in = ${config.keyExpiration?.maxExpiresIn ?? 365}`,
+    `key_expiration_min_expires_in = ${config.keyExpiration?.minExpiresIn ?? 1}`,
+    `rate_limit_enabled = ${(config.rateLimit?.enabled ?? true) ? "true" : "false"}`,
+    `rate_limit_time_window = ${config.rateLimit?.timeWindow ?? 86400000}`,
+    `rate_limit_max_requests = ${config.rateLimit?.maxRequests ?? 10}`,
+    `enable_session_for_api_keys = ${config.enableSessionForAPIKeys ? "true" : "false"}`,
+  );
+  if (config.permissions?.defaultPermissions !== undefined) {
+    lines.push(
+      `default_permissions_json = ${tomlString(JSON.stringify(config.permissions.defaultPermissions))}`,
+    );
+  }
+  if (config.keyGenerator !== undefined) {
+    lines.push(
+      `key_generator_kind = ${tomlString(config.keyGenerator.kind)}`,
+      `key_generator_value = ${tomlString(config.keyGenerator.value ?? "")}`,
+    );
+  }
+  lines.push(`references = ${tomlString(config.references ?? "user")}`);
+  return lines;
+}
+
 function hostConfigToml(
   profile: Profile,
   includeProbeFixtures = true,
@@ -2698,6 +3239,41 @@ function hostConfigToml(
     profile.oauthProxy !== undefined
       ? parseOAuthProxyConfig(profile.oauthProxy)
       : undefined;
+  const bearerConfig =
+    profile.bearer !== undefined ? parseBearerConfig(profile.bearer) : undefined;
+  const oneTimeTokenConfig =
+    profile.oneTimeToken !== undefined
+      ? parseOneTimeTokenConfig(profile.oneTimeToken)
+      : undefined;
+  const apiKeyConfig =
+    profile.apiKey !== undefined ? parseApiKeyConfig(profile.apiKey) : undefined;
+  const jwtConfig =
+    profile.jwt !== undefined ? parseJwtConfig(profile.jwt) : undefined;
+  const passkeyConfig =
+    profile.passkey !== undefined
+      ? parsePasskeyConfig(profile.passkey)
+      : undefined;
+  const siweConfig =
+    profile.siwe !== undefined ? parseSiweConfig(profile.siwe) : undefined;
+  const deviceAuthorizationConfig =
+    profile.deviceAuthorization !== undefined
+      ? parseDeviceAuthorizationConfig(profile.deviceAuthorization)
+      : undefined;
+  const oauthProviderConfig =
+    profile.oauthProvider !== undefined
+      ? parseOAuthProviderConfig(profile.oauthProvider)
+      : undefined;
+  const mcpConfig =
+    profile.mcp !== undefined ? parseMcpConfig(profile.mcp) : undefined;
+  const cimdConfig =
+    profile.cimd !== undefined ? parseCimdConfig(profile.cimd) : undefined;
+  const ssoConfig =
+    profile.sso !== undefined ? parseSsoConfig(profile.sso) : undefined;
+  const scimConfig =
+    profile.scim !== undefined ? parseScimConfig(profile.scim) : undefined;
+  if ((mcpConfig !== undefined || cimdConfig !== undefined) && oauthProviderConfig === undefined) {
+    throw new Error("Blood host mcp/cimd requires oauthProvider configuration");
+  }
   const oauthPopupEnabled =
     oauthPopupConfig !== undefined && oauthPopupConfig.enabled !== false;
   const oauthProxyEnabled =
@@ -3114,6 +3690,18 @@ function hostConfigToml(
     `generic_oauth = ${genericOAuthConfig !== undefined ? "true" : "false"}`,
     `oauth_popup = ${oauthPopupEnabled ? "true" : "false"}`,
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
+    `bearer = ${bearerConfig !== undefined ? "true" : "false"}`,
+    `one_time_token = ${oneTimeTokenConfig !== undefined ? "true" : "false"}`,
+    `api_key = ${apiKeyConfig !== undefined ? "true" : "false"}`,
+    `jwt = ${jwtConfig !== undefined ? "true" : "false"}`,
+    `passkey = ${passkeyConfig !== undefined ? "true" : "false"}`,
+    `siwe = ${siweConfig !== undefined ? "true" : "false"}`,
+    `device_authorization = ${deviceAuthorizationConfig !== undefined ? "true" : "false"}`,
+    `oauth_provider = ${oauthProviderConfig !== undefined ? "true" : "false"}`,
+    `mcp = ${mcpConfig !== undefined ? "true" : "false"}`,
+    `cimd = ${cimdConfig !== undefined ? "true" : "false"}`,
+    `sso = ${ssoConfig !== undefined ? "true" : "false"}`,
+    `scim = ${scimConfig !== undefined ? "true" : "false"}`,
     "",
     "[auth.session_cache]",
     `enabled = ${sessionOptions.cookieCacheEnabled ? "true" : "false"}`,
@@ -3597,6 +4185,960 @@ function hostConfigToml(
       : []),
     ...(oauthPopupEnabled
       ? ["", "[auth.oauth_popup]", "enabled = true"]
+      : []),
+    ...(bearerConfig !== undefined
+      ? [
+          "",
+          "[auth.bearer]",
+          "enabled = true",
+          `require_signature = ${bearerConfig.requireSignature ? "true" : "false"}`,
+        ]
+      : []),
+    ...(oneTimeTokenConfig !== undefined
+      ? [
+          "",
+          "[auth.one_time_token]",
+          "enabled = true",
+          `expires_in_minutes = ${oneTimeTokenConfig.expiresIn ?? 3}`,
+          `disable_client_request = ${oneTimeTokenConfig.disableClientRequest ? "true" : "false"}`,
+          `disable_set_session_cookie = ${oneTimeTokenConfig.disableSetSessionCookie ? "true" : "false"}`,
+          `store_token = ${tomlString(oneTimeTokenConfig.storeToken ?? "plain")}`,
+          `generate_kind = ${tomlString(oneTimeTokenConfig.generateToken?.kind ?? "default")}`,
+          `generate_value = ${tomlString(oneTimeTokenConfig.generateToken?.value ?? "")}`,
+          `set_ott_header_on_new_session = ${oneTimeTokenConfig.setOttHeaderOnNewSession ? "true" : "false"}`,
+        ]
+      : []),
+    ...(apiKeyConfig !== undefined
+      ? [
+          "",
+          "[auth.api_key]",
+          "enabled = true",
+          ...(apiKeyConfig.configurations !== undefined
+            ? apiKeyConfig.configurations.length === 0
+              ? (() => {
+                  throw new TypeError(
+                    "apiKey.configurations must be a non-empty array",
+                  );
+                })()
+              : apiKeyConfig.configurations.flatMap((configuration) => [
+                  "",
+                  "[[auth.api_key.configs]]",
+                  ...apiKeyConfigTomlLines(configuration),
+                ])
+            : apiKeyConfigTomlLines(apiKeyConfig)),
+        ]
+      : []),
+    ...(jwtConfig !== undefined
+      ? (() => {
+          const keyPairConfig = jwtConfig.jwks?.keyPairConfig;
+          const keyPairAlg = keyPairConfig?.alg ?? "EdDSA";
+          const lines: string[] = [
+            "",
+            "[auth.jwt]",
+            "enabled = true",
+            `session_cookie_cache = ${jwtConfig.sessionCookieCache ? "true" : "false"}`,
+            `disable_setting_jwt_header = ${jwtConfig.disableSettingJwtHeader ? "true" : "false"}`,
+            `key_pair_alg = ${tomlString(keyPairAlg)}`,
+            `key_pair_alg_explicit = ${keyPairConfig !== undefined ? "true" : "false"}`,
+          ];
+          if (keyPairConfig?.crv !== undefined) {
+            lines.push(`key_pair_crv = ${tomlString(keyPairConfig.crv)}`);
+          }
+          if (keyPairConfig?.modulusLength !== undefined) {
+            lines.push(`key_pair_modulus_length = ${keyPairConfig.modulusLength}`);
+          }
+          lines.push(
+            `disable_private_key_encryption = ${jwtConfig.jwks?.disablePrivateKeyEncryption ? "true" : "false"}`,
+            `jwks_path = ${tomlString(jwtConfig.jwks?.jwksPath ?? "/jwks")}`,
+            `subject_source = ${tomlString(jwtConfig.jwt?.subject ?? "user.id")}`,
+          );
+          if (jwtConfig.jwks?.rotationInterval !== undefined) {
+            lines.push(`rotation_interval = ${jwtConfig.jwks.rotationInterval}`);
+          }
+          if (jwtConfig.jwks?.gracePeriod !== undefined) {
+            lines.push(`grace_period = ${jwtConfig.jwks.gracePeriod}`);
+          }
+          if (jwtConfig.jwks?.remoteUrl !== undefined) {
+            lines.push(`remote_url = ${tomlString(jwtConfig.jwks.remoteUrl)}`);
+          }
+          if (jwtConfig.jwt?.issuer !== undefined) {
+            lines.push(`issuer = ${tomlString(jwtConfig.jwt.issuer)}`);
+          }
+          if (jwtConfig.jwt?.audience !== undefined) {
+            lines.push(
+              `audience = ${Array.isArray(jwtConfig.jwt.audience) ? JSON.stringify(jwtConfig.jwt.audience) : tomlString(jwtConfig.jwt.audience)}`,
+            );
+          }
+          if (jwtConfig.jwt?.expirationTime !== undefined) {
+            lines.push(
+              typeof jwtConfig.jwt.expirationTime === "number"
+                ? `expiration_time = ${jwtConfig.jwt.expirationTime}`
+                : `expiration_time = ${tomlString(jwtConfig.jwt.expirationTime)}`,
+            );
+          }
+          if (jwtConfig.jwt?.definePayload !== undefined) {
+            lines.push(
+              `define_payload_json = ${tomlString(JSON.stringify(jwtConfig.jwt.definePayload))}`,
+            );
+          }
+          for (const extra of jwtConfig.jwks?.keyPairConfigs ?? []) {
+            lines.push(
+              "",
+              "[[auth.jwt.key_pair_configs]]",
+              `alg = ${tomlString(extra.alg)}`,
+            );
+            if (extra.crv !== undefined) {
+              lines.push(`crv = ${tomlString(extra.crv)}`);
+            }
+            if (extra.modulusLength !== undefined) {
+              lines.push(`modulus_length = ${extra.modulusLength}`);
+            }
+          }
+          return lines;
+        })()
+      : []),
+    ...(passkeyConfig !== undefined
+      ? (() => {
+          const lines: string[] = [
+            "",
+            "[auth.passkey]",
+            "enabled = true",
+          ];
+          if (passkeyConfig.rpID !== undefined) {
+            lines.push(`rp_id = ${tomlString(passkeyConfig.rpID)}`);
+          }
+          if (passkeyConfig.rpName !== undefined) {
+            lines.push(`rp_name = ${tomlString(passkeyConfig.rpName)}`);
+          }
+          if (passkeyConfig.origin !== undefined && passkeyConfig.origin !== null) {
+            if (typeof passkeyConfig.origin === "string") {
+              lines.push(`origin = ${tomlString(passkeyConfig.origin)}`);
+            } else {
+              lines.push(`origins = ${JSON.stringify(passkeyConfig.origin)}`);
+            }
+          }
+          if (passkeyConfig.advanced?.webAuthnChallengeCookie !== undefined) {
+            lines.push(
+              `cookie_name = ${tomlString(passkeyConfig.advanced.webAuthnChallengeCookie)}`,
+            );
+          }
+          const selection = passkeyConfig.authenticatorSelection;
+          if (selection?.authenticatorAttachment !== undefined) {
+            lines.push(
+              `authenticator_attachment = ${tomlString(selection.authenticatorAttachment)}`,
+            );
+          }
+          if (selection?.residentKey !== undefined) {
+            lines.push(`resident_key = ${tomlString(selection.residentKey)}`);
+          }
+          if (selection?.requireResidentKey !== undefined) {
+            lines.push(
+              `require_resident_key = ${selection.requireResidentKey ? "true" : "false"}`,
+            );
+          }
+          if (selection?.userVerification !== undefined) {
+            lines.push(
+              `user_verification = ${tomlString(selection.userVerification)}`,
+            );
+          }
+          const registration = passkeyConfig.registration;
+          if (registration?.supportedAlgorithmIDs !== undefined) {
+            lines.push(
+              `supported_algorithm_ids = ${JSON.stringify(registration.supportedAlgorithmIDs)}`,
+            );
+          }
+          if (registration?.requireSession !== undefined) {
+            lines.push(
+              `require_session = ${registration.requireSession ? "true" : "false"}`,
+            );
+          }
+          if (registration?.resolveUser !== undefined) {
+            lines.push(
+              `resolve_user_json = ${tomlString(JSON.stringify(registration.resolveUser))}`,
+            );
+          }
+          if (registration?.afterVerification !== undefined) {
+            lines.push(
+              `after_verification_json = ${tomlString(JSON.stringify(registration.afterVerification))}`,
+            );
+          }
+          if (registration?.extensions !== undefined) {
+            lines.push(
+              `registration_extensions_json = ${tomlString(JSON.stringify(registration.extensions))}`,
+            );
+          }
+          if (passkeyConfig.authentication?.extensions !== undefined) {
+            lines.push(
+              `authentication_extensions_json = ${tomlString(JSON.stringify(passkeyConfig.authentication.extensions))}`,
+            );
+          }
+          if (passkeyConfig.authentication?.afterVerification?.fail !== undefined) {
+            lines.push(
+              `authentication_after_verification_fail = ${passkeyConfig.authentication.afterVerification.fail ? "true" : "false"}`,
+            );
+          }
+          return lines;
+        })()
+      : []),
+    ...(siweConfig !== undefined
+      ? (() => {
+          const lines: string[] = [
+            "",
+            "[auth.siwe]",
+            "enabled = true",
+            `domain = ${tomlString(siweConfig.domain)}`,
+          ];
+          if (siweConfig.emailDomainName !== undefined) {
+            lines.push(
+              `email_domain_name = ${tomlString(siweConfig.emailDomainName)}`,
+            );
+          }
+          if (siweConfig.anonymous !== undefined) {
+            lines.push(
+              `anonymous = ${siweConfig.anonymous ? "true" : "false"}`,
+            );
+          }
+          if (siweConfig.nonce !== undefined) {
+            lines.push(`nonce_kind = ${tomlString(siweConfig.nonce.kind)}`);
+            if (siweConfig.nonce.value !== undefined) {
+              lines.push(`nonce_value = ${tomlString(siweConfig.nonce.value)}`);
+            }
+          }
+          if (siweConfig.ensLookup !== undefined) {
+            lines.push(
+              `ens_lookup_json = ${tomlString(JSON.stringify(siweConfig.ensLookup))}`,
+            );
+          }
+          return lines;
+        })()
+      : []),
+    ...(deviceAuthorizationConfig !== undefined
+      ? (() => {
+          const lines: string[] = [
+            "",
+            "[auth.device_authorization]",
+            "enabled = true",
+          ];
+          if (deviceAuthorizationConfig.expiresIn !== undefined) {
+            lines.push(
+              `expires_in = ${tomlString(deviceAuthorizationConfig.expiresIn)}`,
+            );
+          }
+          if (deviceAuthorizationConfig.interval !== undefined) {
+            lines.push(
+              `interval = ${tomlString(deviceAuthorizationConfig.interval)}`,
+            );
+          }
+          if (deviceAuthorizationConfig.deviceCodeLength !== undefined) {
+            lines.push(
+              `device_code_length = ${deviceAuthorizationConfig.deviceCodeLength}`,
+            );
+          }
+          if (deviceAuthorizationConfig.userCodeLength !== undefined) {
+            lines.push(
+              `user_code_length = ${deviceAuthorizationConfig.userCodeLength}`,
+            );
+          }
+          if (deviceAuthorizationConfig.generateDeviceCode !== undefined) {
+            const generator = deviceAuthorizationConfig.generateDeviceCode;
+            lines.push(
+              `generate_device_code_kind = ${tomlString(generator.kind)}`,
+            );
+            if (generator.kind === "fixed") {
+              lines.push(
+                `generate_device_code_value = ${tomlString(generator.value)}`,
+              );
+            } else if (generator.kind === "sequence") {
+              lines.push(
+                `generate_device_code_values = ${JSON.stringify(generator.values)}`,
+              );
+            }
+          }
+          if (deviceAuthorizationConfig.generateUserCode !== undefined) {
+            const generator = deviceAuthorizationConfig.generateUserCode;
+            lines.push(
+              `generate_user_code_kind = ${tomlString(generator.kind)}`,
+            );
+            if (generator.kind === "fixed") {
+              lines.push(
+                `generate_user_code_value = ${tomlString(generator.value)}`,
+              );
+            } else if (generator.kind === "sequence") {
+              lines.push(
+                `generate_user_code_values = ${JSON.stringify(generator.values)}`,
+              );
+            }
+          }
+          if (deviceAuthorizationConfig.clients !== undefined) {
+            lines.push(
+              `clients = ${JSON.stringify(deviceAuthorizationConfig.clients)}`,
+            );
+          }
+          if (deviceAuthorizationConfig.verificationUri !== undefined) {
+            lines.push(
+              `verification_uri = ${tomlString(deviceAuthorizationConfig.verificationUri)}`,
+            );
+          }
+          lines.push(
+            `on_device_auth_request_effects = ${JSON.stringify(
+              includeProbeFixtures &&
+                deviceAuthorizationConfig.onDeviceAuthRequest !== undefined
+                ? [deviceAuthorizationConfig.onDeviceAuthRequest]
+                : [],
+            )}`,
+          );
+          if (deviceAuthorizationConfig.oauthProviderDeviceGrant) {
+            lines.push("oauth_provider_device_grant = true");
+          }
+          return lines;
+        })()
+      : []),
+    ...(oauthProviderConfig !== undefined
+      ? (() => {
+          const lines: string[] = [
+            "",
+            "[auth.oauth_provider]",
+            "enabled = true",
+            `login_page = ${tomlString(oauthProviderConfig.loginPage!)}`,
+            `consent_page = ${tomlString(oauthProviderConfig.consentPage!)}`,
+          ];
+          const pushArray = (key: string, value: string[] | undefined): void => {
+            if (value !== undefined) lines.push(`${key} = ${JSON.stringify(value)}`);
+          };
+          const pushBool = (key: string, value: boolean | undefined): void => {
+            if (value !== undefined) lines.push(`${key} = ${value ? "true" : "false"}`);
+          };
+          const pushStr = (key: string, value: string | undefined): void => {
+            if (value !== undefined) lines.push(`${key} = ${tomlString(value)}`);
+          };
+          const pushNum = (key: string, value: number | undefined): void => {
+            if (value !== undefined) lines.push(`${key} = ${value}`);
+          };
+          pushArray("scopes", oauthProviderConfig.scopes);
+          pushBool("require_openid", oauthProviderConfig.requireOpenId);
+          pushBool(
+            "allow_dynamic_client_registration",
+            oauthProviderConfig.allowDynamicClientRegistration,
+          );
+          pushBool(
+            "allow_unauthenticated_client_registration",
+            oauthProviderConfig.allowUnauthenticatedClientRegistration,
+          );
+          pushBool(
+            "allow_public_client_prelogin",
+            oauthProviderConfig.allowPublicClientPrelogin,
+          );
+          pushBool("disable_jwt_plugin", oauthProviderConfig.disableJwtPlugin);
+          pushArray("grant_types", oauthProviderConfig.grantTypes);
+          pushArray(
+            "allow_insecure_redirect_origins",
+            oauthProviderConfig.allowInsecureRedirectOrigins,
+          );
+          pushArray(
+            "validate_redirect_origins",
+            oauthProviderConfig.validateRedirectOrigins,
+          );
+          pushStr("pairwise_secret", oauthProviderConfig.pairwiseSecret);
+          pushArray(
+            "client_registration_default_scopes",
+            oauthProviderConfig.clientRegistrationDefaultScopes,
+          );
+          pushArray(
+            "client_registration_allowed_scopes",
+            oauthProviderConfig.clientRegistrationAllowedScopes,
+          );
+          pushBool(
+            "client_registration_require_pkce",
+            oauthProviderConfig.clientRegistrationRequirePKCE,
+          );
+          pushStr(
+            "client_registration_default_application_type",
+            oauthProviderConfig.clientRegistrationDefaultApplicationType,
+          );
+          pushNum(
+            "client_registration_client_secret_expiration",
+            oauthProviderConfig.clientRegistrationClientSecretExpiration,
+          );
+          pushStr(
+            "prefix_client_secret",
+            oauthProviderConfig.prefixClientSecret,
+          );
+          pushStr("store_client_secret", oauthProviderConfig.storeClientSecret);
+          pushArray(
+            "advertised_scopes_supported",
+            oauthProviderConfig.advertisedScopesSupported,
+          );
+          pushArray(
+            "advertised_claims_supported",
+            oauthProviderConfig.advertisedClaimsSupported,
+          );
+          pushArray(
+            "advertised_token_endpoint_auth_methods_supported",
+            oauthProviderConfig.advertisedTokenEndpointAuthMethodsSupported,
+          );
+          pushStr(
+            "client_reference_mode",
+            oauthProviderConfig.clientReferenceMode,
+          );
+          pushStr(
+            "client_reference_value",
+            oauthProviderConfig.clientReferenceValue,
+          );
+          if (oauthProviderConfig.clientPrivileges !== undefined) {
+            lines.push(
+              `client_privileges_json = ${tomlString(JSON.stringify(oauthProviderConfig.clientPrivileges))}`,
+            );
+          }
+          pushArray(
+            "trusted_client_ids",
+            oauthProviderConfig.trustedClientIds,
+          );
+          pushBool(
+            "allow_client_key_rotation",
+            oauthProviderConfig.allowClientKeyRotation,
+          );
+          pushNum(
+            "assertion_max_lifetime",
+            oauthProviderConfig.assertionMaxLifetime,
+          );
+          pushNum(
+            "assertion_clock_tolerance",
+            oauthProviderConfig.assertionClockTolerance,
+          );
+          pushNum("code_expires_in", oauthProviderConfig.codeExpiresIn);
+          pushNum(
+            "access_token_expires_in",
+            oauthProviderConfig.accessTokenExpiresIn,
+          );
+          pushNum(
+            "m2m_access_token_expires_in",
+            oauthProviderConfig.m2mAccessTokenExpiresIn,
+          );
+          pushNum(
+            "id_token_expires_in",
+            oauthProviderConfig.idTokenExpiresIn,
+          );
+          pushNum(
+            "refresh_token_expires_in",
+            oauthProviderConfig.refreshTokenExpiresIn,
+          );
+          pushNum(
+            "refresh_token_reuse_interval",
+            oauthProviderConfig.refreshTokenReuseInterval,
+          );
+          pushStr(
+            "prefix_opaque_access_token",
+            oauthProviderConfig.prefixOpaqueAccessToken,
+          );
+          pushStr(
+            "prefix_refresh_token",
+            oauthProviderConfig.prefixRefreshToken,
+          );
+          pushNum(
+            "dpop_proof_max_age",
+            oauthProviderConfig.dpopProofMaxAgeSeconds,
+          );
+          pushArray(
+            "dpop_signing_algorithms",
+            oauthProviderConfig.dpopSigningAlgorithms,
+          );
+          if (oauthProviderConfig.signup !== undefined) {
+            pushStr("signup_page", oauthProviderConfig.signup.page);
+            pushBool(
+              "signup_should_redirect",
+              oauthProviderConfig.signup.shouldRedirect,
+            );
+            pushStr(
+              "signup_redirect_page",
+              oauthProviderConfig.signup.redirectPage,
+            );
+          }
+          if (oauthProviderConfig.selectAccount !== undefined) {
+            pushStr(
+              "select_account_page",
+              oauthProviderConfig.selectAccount.page,
+            );
+            pushBool(
+              "select_account_should_redirect",
+              oauthProviderConfig.selectAccount.shouldRedirect,
+            );
+          }
+          if (oauthProviderConfig.postLogin !== undefined) {
+            pushStr("post_login_page", oauthProviderConfig.postLogin.page);
+            if (oauthProviderConfig.postLogin.shouldRedirect !== undefined) {
+              lines.push(
+                `post_login_should_redirect = ${tomlString(
+                  typeof oauthProviderConfig.postLogin.shouldRedirect === "boolean"
+                    ? oauthProviderConfig.postLogin.shouldRedirect
+                      ? "always"
+                      : "never"
+                    : oauthProviderConfig.postLogin.shouldRedirect,
+                )}`,
+              );
+            }
+            pushStr(
+              "post_login_consent_reference_id",
+              oauthProviderConfig.postLogin.consentReferenceId,
+            );
+          }
+          if (oauthProviderConfig.initialAccessTokens !== undefined) {
+            lines.push(
+              `initial_access_tokens_json = ${tomlString(JSON.stringify(oauthProviderConfig.initialAccessTokens))}`,
+            );
+          }
+          if (oauthProviderConfig.resources !== undefined) {
+            lines.push(
+              `resources_json = ${tomlString(JSON.stringify(oauthProviderConfig.resources))}`,
+            );
+          }
+          pushStr("resource_seed_mode", oauthProviderConfig.resourceSeedMode);
+          pushStr("resource_seed_scope", oauthProviderConfig.resourceSeedScope);
+          pushBool(
+            "enforce_per_client_resources",
+            oauthProviderConfig.enforcePerClientResources,
+          );
+          pushArray(
+            "client_registration_default_resources",
+            oauthProviderConfig.clientRegistrationDefaultResources,
+          );
+          pushArray(
+            "client_registration_allowed_resources",
+            oauthProviderConfig.clientRegistrationAllowedResources,
+          );
+          pushArray(
+            "identifier_validator_allowed_prefixes",
+            oauthProviderConfig.identifierValidatorAllowedPrefixes,
+          );
+          pushArray(
+            "identifier_validator_denied_prefixes",
+            oauthProviderConfig.identifierValidatorDeniedPrefixes,
+          );
+          if (oauthProviderConfig.resourcePrivileges !== undefined) {
+            lines.push(
+              `resource_privileges_json = ${tomlString(JSON.stringify(oauthProviderConfig.resourcePrivileges))}`,
+            );
+          }
+          return lines;
+        })()
+      : []),
+    ...(mcpConfig !== undefined
+      ? [
+          "",
+          "[auth.mcp]",
+          "enabled = true",
+          `resource = ${tomlString(mcpConfig.resource)}`,
+          ...(mcpConfig.path !== undefined ? [`path = ${tomlString(mcpConfig.path)}`] : []),
+          ...(mcpConfig.name !== undefined ? [`name = ${tomlString(mcpConfig.name)}`] : []),
+          ...(mcpConfig.version !== undefined ? [`version = ${tomlString(mcpConfig.version)}`] : []),
+          ...(mcpConfig.requiredScopes !== undefined
+            ? [`required_scopes = ${JSON.stringify(mcpConfig.requiredScopes)}`]
+            : []),
+          ...(mcpConfig.challengeScopes !== undefined
+            ? [`challenge_scopes = ${JSON.stringify(mcpConfig.challengeScopes)}`]
+            : []),
+          ...(mcpConfig.issuer !== undefined ? [`issuer = ${tomlString(mcpConfig.issuer)}`] : []),
+          ...(mcpConfig.jwksUrl !== undefined ? [`jwks_url = ${tomlString(mcpConfig.jwksUrl)}`] : []),
+          ...(mcpConfig.refreshTokenReuseInterval !== undefined
+            ? [`refresh_token_reuse_interval = ${mcpConfig.refreshTokenReuseInterval}`]
+            : []),
+        ]
+      : []),
+    ...(cimdConfig !== undefined
+      ? [
+          "",
+          "[auth.cimd]",
+          "enabled = true",
+          ...(cimdConfig.metadataProfile !== undefined
+            ? [`metadata_profile = ${tomlString(cimdConfig.metadataProfile)}`]
+            : []),
+          ...(cimdConfig.metadataRevalidationInterval !== undefined
+            ? [`metadata_revalidation_interval = ${typeof cimdConfig.metadataRevalidationInterval === "string" ? 0 : cimdConfig.metadataRevalidationInterval}`]
+            : []),
+          ...(cimdConfig.metadataStaleIfError !== undefined
+            ? [`metadata_stale_if_error = ${typeof cimdConfig.metadataStaleIfError === "string" ? 0 : cimdConfig.metadataStaleIfError}`]
+            : []),
+          ...(cimdConfig.maxCacheEntries !== undefined
+            ? [`max_cache_entries = ${cimdConfig.maxCacheEntries}`]
+            : []),
+          ...(cimdConfig.originBoundFields !== undefined
+            ? [`origin_bound_fields = ${JSON.stringify(cimdConfig.originBoundFields)}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.minimumFetchInterval !== undefined
+            ? [`minimum_fetch_interval = ${typeof cimdConfig.metadataFetchPolicy.minimumFetchInterval === "string" ? 0 : cimdConfig.metadataFetchPolicy.minimumFetchInterval}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.maximumConcurrentFetches !== undefined
+            ? [`maximum_concurrent_fetches = ${cimdConfig.metadataFetchPolicy.maximumConcurrentFetches}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.maximumConcurrentFetchesPerOrigin !== undefined
+            ? [`maximum_concurrent_fetches_per_origin = ${cimdConfig.metadataFetchPolicy.maximumConcurrentFetchesPerOrigin}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.maximumFetchesPerMinute !== undefined
+            ? [`maximum_fetches_per_minute = ${cimdConfig.metadataFetchPolicy.maximumFetchesPerMinute}`]
+            : []),
+          ...(cimdConfig.metadataFetchPolicy?.maximumFetchesPerOriginPerMinute !== undefined
+            ? [`maximum_fetches_per_origin_per_minute = ${cimdConfig.metadataFetchPolicy.maximumFetchesPerOriginPerMinute}`]
+            : []),
+          ...(cimdConfig.allowedOrigins !== undefined
+            ? [`allowed_origins = ${JSON.stringify(cimdConfig.allowedOrigins)}`]
+            : []),
+          ...(cimdConfig.allowCrossOriginJwks !== undefined
+            ? [`allow_cross_origin_jwks = ${cimdConfig.allowCrossOriginJwks ? "true" : "false"}`]
+            : []),
+          ...(cimdConfig.crossOriginJwksOrigins !== undefined
+            ? [`cross_origin_jwks_origins = ${JSON.stringify(cimdConfig.crossOriginJwksOrigins)}`]
+            : []),
+          ...(cimdConfig.clientStoreEnabled !== undefined
+            ? [`client_store_enabled = ${cimdConfig.clientStoreEnabled ? "true" : "false"}`]
+            : []),
+        ]
+      : []),
+    ...(ssoConfig !== undefined
+      ? [
+          "",
+          "[auth.sso]",
+          "enabled = true",
+          ...(ssoConfig.domainVerification !== undefined
+            ? [
+                `domain_verification_enabled = ${ssoConfig.domainVerification.enabled === true ? "true" : "false"}`,
+                ...(ssoConfig.domainVerification.tokenPrefix !== undefined
+                  ? [`domain_verification_token_prefix = ${tomlString(ssoConfig.domainVerification.tokenPrefix)}`]
+                  : []),
+              ]
+            : []),
+          ...(ssoConfig.providersLimit !== undefined
+            ? [`providers_limit = ${ssoConfig.providersLimit}`]
+            : []),
+          ...(ssoConfig.disableImplicitSignUp !== undefined
+            ? [`disable_implicit_sign_up = ${ssoConfig.disableImplicitSignUp ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.trustEmailVerified !== undefined
+            ? [`trust_email_verified = ${ssoConfig.trustEmailVerified ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.defaultOverrideUserInfo !== undefined
+            ? [`default_override_user_info = ${ssoConfig.defaultOverrideUserInfo ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.provisionUserOnEveryLogin !== undefined
+            ? [`provision_user_on_every_login = ${ssoConfig.provisionUserOnEveryLogin ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.organizationProvisioning?.disabled !== undefined
+            ? [`organization_provisioning_disabled = ${ssoConfig.organizationProvisioning.disabled ? "true" : "false"}`]
+            : []),
+          ...(ssoConfig.organizationProvisioning?.defaultRole !== undefined
+            ? [`organization_provisioning_default_role = ${tomlString(ssoConfig.organizationProvisioning.defaultRole)}`]
+            : []),
+          ...(ssoConfig.redirectURI !== undefined
+            ? [`redirect_uri = ${tomlString(ssoConfig.redirectURI)}`]
+            : []),
+          ...(ssoConfig.dnsResolver !== undefined
+            ? [`dns_resolver = ${tomlString(ssoConfig.dnsResolver)}`]
+            : []),
+          ...(ssoConfig.saml !== undefined
+            ? [
+                ...(ssoConfig.saml.enableSingleLogout !== undefined
+                  ? [
+                      `saml_enable_single_logout = ${ssoConfig.saml.enableSingleLogout ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.allowIdpInitiated !== undefined
+                  ? [
+                      `saml_allow_idp_initiated = ${ssoConfig.saml.allowIdpInitiated ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.enableInResponseToValidation !== undefined
+                  ? [
+                      `saml_enable_in_response_to_validation = ${ssoConfig.saml.enableInResponseToValidation ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.requestTTL !== undefined
+                  ? [`saml_request_ttl = ${ssoConfig.saml.requestTTL}`]
+                  : []),
+                ...(ssoConfig.saml.logoutRequestTTL !== undefined
+                  ? [`saml_logout_request_ttl = ${ssoConfig.saml.logoutRequestTTL}`]
+                  : []),
+                ...(ssoConfig.saml.clockSkew !== undefined
+                  ? [`saml_clock_skew = ${ssoConfig.saml.clockSkew}`]
+                  : []),
+                ...(ssoConfig.saml.requireTimestamps !== undefined
+                  ? [
+                      `saml_require_timestamps = ${ssoConfig.saml.requireTimestamps ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.maxResponseSize !== undefined
+                  ? [`saml_max_response_size = ${ssoConfig.saml.maxResponseSize}`]
+                  : []),
+                ...(ssoConfig.saml.maxMetadataSize !== undefined
+                  ? [`saml_max_metadata_size = ${ssoConfig.saml.maxMetadataSize}`]
+                  : []),
+                ...(ssoConfig.saml.wantLogoutRequestSigned !== undefined
+                  ? [
+                      `saml_want_logout_request_signed = ${ssoConfig.saml.wantLogoutRequestSigned ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.wantLogoutResponseSigned !== undefined
+                  ? [
+                      `saml_want_logout_response_signed = ${ssoConfig.saml.wantLogoutResponseSigned ? "true" : "false"}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.idpInitiatedCallbackUrl !== undefined
+                  ? [
+                      `saml_idp_initiated_callback_url = ${tomlString(ssoConfig.saml.idpInitiatedCallbackUrl)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.onDeprecated !== undefined
+                  ? [
+                      `saml_algorithms_on_deprecated = ${tomlString(ssoConfig.saml.algorithms.onDeprecated)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.allowedSignatureAlgorithms !== undefined
+                  ? [
+                      `saml_allowed_signature_algorithms = ${JSON.stringify(ssoConfig.saml.algorithms.allowedSignatureAlgorithms)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.allowedDigestAlgorithms !== undefined
+                  ? [
+                      `saml_allowed_digest_algorithms = ${JSON.stringify(ssoConfig.saml.algorithms.allowedDigestAlgorithms)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.allowedKeyEncryptionAlgorithms !== undefined
+                  ? [
+                      `saml_allowed_key_encryption_algorithms = ${JSON.stringify(ssoConfig.saml.algorithms.allowedKeyEncryptionAlgorithms)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.saml.algorithms?.allowedDataEncryptionAlgorithms !== undefined
+                  ? [
+                      `saml_allowed_data_encryption_algorithms = ${JSON.stringify(ssoConfig.saml.algorithms.allowedDataEncryptionAlgorithms)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(ssoConfig.defaultSSO ?? []).flatMap((entry) => [
+            "",
+            "[[auth.sso.default_sso]]",
+            `provider_id = ${tomlString(entry.providerId)}`,
+            `domain = ${tomlString(entry.domain)}`,
+            ...(entry.oidcConfig.issuer !== undefined
+              ? [`issuer = ${tomlString(entry.oidcConfig.issuer)}`]
+              : []),
+            ...(entry.oidcConfig.clientId !== undefined
+              ? [`client_id = ${tomlString(entry.oidcConfig.clientId)}`]
+              : []),
+            ...(entry.oidcConfig.clientSecret !== undefined
+              ? [`client_secret = ${tomlString(entry.oidcConfig.clientSecret)}`]
+              : []),
+            ...(entry.oidcConfig.authorizationEndpoint !== undefined
+              ? [
+                  `authorization_endpoint = ${tomlString(entry.oidcConfig.authorizationEndpoint)}`,
+                ]
+              : []),
+            ...(entry.oidcConfig.tokenEndpoint !== undefined
+              ? [`token_endpoint = ${tomlString(entry.oidcConfig.tokenEndpoint)}`]
+              : []),
+            ...(entry.oidcConfig.jwksEndpoint !== undefined
+              ? [`jwks_endpoint = ${tomlString(entry.oidcConfig.jwksEndpoint)}`]
+              : []),
+            ...(entry.oidcConfig.userInfoEndpoint !== undefined
+              ? [
+                  `user_info_endpoint = ${tomlString(entry.oidcConfig.userInfoEndpoint)}`,
+                ]
+              : []),
+            ...(entry.oidcConfig.discoveryEndpoint !== undefined
+              ? [
+                  `discovery_endpoint = ${tomlString(entry.oidcConfig.discoveryEndpoint)}`,
+                ]
+              : []),
+            ...(entry.oidcConfig.tokenEndpointAuthentication !== undefined
+              ? [
+                  `token_endpoint_authentication = ${tomlString(entry.oidcConfig.tokenEndpointAuthentication)}`,
+                ]
+              : []),
+            ...(entry.oidcConfig.pkce !== undefined
+              ? [`pkce = ${entry.oidcConfig.pkce ? "true" : "false"}`]
+              : []),
+            ...(entry.oidcConfig.scopes !== undefined
+              ? [`scopes = ${JSON.stringify(entry.oidcConfig.scopes)}`]
+              : []),
+            ...(entry.oidcConfig.overrideUserInfo !== undefined
+              ? [
+                  `override_user_info = ${entry.oidcConfig.overrideUserInfo ? "true" : "false"}`,
+                ]
+              : []),
+          ]),
+          ...(ssoConfig.resolveUser !== undefined
+            ? [
+                `resolve_user_mode = ${tomlString(ssoConfig.resolveUser.mode)}`,
+                ...(ssoConfig.resolveUser.scimConnectionId !== undefined
+                  ? [
+                      `resolve_user_scim_connection_id = ${tomlString(ssoConfig.resolveUser.scimConnectionId)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.resolveUser.rejectCode !== undefined
+                  ? [
+                      `resolve_user_reject_code = ${tomlString(ssoConfig.resolveUser.rejectCode)}`,
+                    ]
+                  : []),
+                ...(ssoConfig.resolveUser.rejectMessage !== undefined
+                  ? [
+                      `resolve_user_reject_message = ${tomlString(ssoConfig.resolveUser.rejectMessage)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+        ]
+      : []),
+    ...(scimConfig !== undefined
+      ? [
+          "",
+          "[auth.scim]",
+          "enabled = true",
+          ...(scimConfig.managedConnections !== undefined
+            ? [
+                "managed_connections_enabled = true",
+                ...(scimConfig.managedConnections.credentialHashSecret !== undefined
+                  ? [
+                      `managed_credential_hash_secret = ${tomlString(scimConfig.managedConnections.credentialHashSecret)}`,
+                    ]
+                  : []),
+                ...(scimConfig.managedConnections.maxActiveCredentials !== undefined
+                  ? [
+                      `managed_max_active_credentials = ${scimConfig.managedConnections.maxActiveCredentials}`,
+                    ]
+                  : []),
+                ...(scimConfig.managedConnections.lastUsedWriteIntervalSeconds !== undefined
+                  ? [
+                      `managed_last_used_write_interval_seconds = ${scimConfig.managedConnections.lastUsedWriteIntervalSeconds}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(scimConfig.dynamicCredentials !== undefined
+            ? ["dynamic_auth_enabled = true"]
+            : []),
+          ...(scimConfig.identity !== undefined
+            ? [
+                ...(scimConfig.identity.resolveMode !== undefined
+                  ? [
+                      `identity_resolve_mode = ${tomlString(scimConfig.identity.resolveMode)}`,
+                    ]
+                  : []),
+                ...(scimConfig.identity.linkProfile !== undefined
+                  ? [
+                      `identity_link_profile = ${tomlString(scimConfig.identity.linkProfile)}`,
+                    ]
+                  : []),
+                ...(scimConfig.identity.linkEmails !== undefined
+                  ? [
+                      `identity_link_emails = ${JSON.stringify(scimConfig.identity.linkEmails)}`,
+                    ]
+                  : []),
+                ...(scimConfig.identity.rejectCode !== undefined
+                  ? [
+                      `identity_reject_code = ${tomlString(scimConfig.identity.rejectCode)}`,
+                    ]
+                  : []),
+                ...(scimConfig.identity.rejectMessage !== undefined
+                  ? [
+                      `identity_reject_message = ${tomlString(scimConfig.identity.rejectMessage)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(scimConfig.organizationProjection !== undefined
+            ? [
+                `organization_projection_enabled = ${scimConfig.organizationProjection.enabled === true ? "true" : "false"}`,
+                ...(scimConfig.organizationProjection.membershipSource !== undefined
+                  ? [
+                      `organization_membership_source = ${tomlString(scimConfig.organizationProjection.membershipSource)}`,
+                    ]
+                  : []),
+                ...(scimConfig.organizationProjection.defaultRole !== undefined
+                  ? [
+                      `organization_default_role = ${tomlString(scimConfig.organizationProjection.defaultRole)}`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(scimConfig.compatibility?.microsoftEntra?.acceptLegacyGroupSchema !== undefined
+            ? [
+                `entra_accept_legacy_group_schema = ${scimConfig.compatibility.microsoftEntra.acceptLegacyGroupSchema ? "true" : "false"}`,
+              ]
+            : []),
+          ...(scimConfig.connections ?? []).flatMap((connection) => [
+            "",
+            "[[auth.scim.connections]]",
+            `id = ${tomlString(connection.id)}`,
+            ...(connection.provisioningDomainId !== undefined
+              ? [
+                  `provisioning_domain_id = ${tomlString(connection.provisioningDomainId)}`,
+                ]
+              : []),
+            ...connection.credentials.flatMap((credential) => [
+              "",
+              "[[auth.scim.connections.credentials]]",
+              `id = ${tomlString(credential.id)}`,
+              `token = ${tomlString(credential.token)}`,
+              ...(credential.scopes !== undefined
+                ? [`scopes = ${JSON.stringify(credential.scopes)}`]
+                : []),
+              ...(credential.expiresInSeconds !== undefined
+                ? [
+                    `expires_at_unix_ms = ${Date.now() + credential.expiresInSeconds * 1000}`,
+                  ]
+                : []),
+            ]),
+          ]),
+          ...(scimConfig.dynamicCredentials !== undefined
+            ? scimConfig.dynamicCredentials.flatMap((credential) => [
+                "",
+                "[[auth.scim.dynamic_credentials]]",
+                `token = ${tomlString(credential.token)}`,
+                ...(credential.kind !== undefined
+                  ? [`kind = ${tomlString(credential.kind)}`]
+                  : []),
+                ...(credential.connectionId !== undefined
+                  ? [`connection_id = ${tomlString(credential.connectionId)}`]
+                  : []),
+                ...(credential.provisioningDomainId !== undefined
+                  ? [
+                      `provisioning_domain_id = ${tomlString(credential.provisioningDomainId)}`,
+                    ]
+                  : []),
+                ...(credential.credentialId !== undefined
+                  ? [`credential_id = ${tomlString(credential.credentialId)}`]
+                  : []),
+                ...(credential.scopes !== undefined
+                  ? [`scopes = ${JSON.stringify(credential.scopes)}`]
+                  : []),
+                ...(credential.expiresInSeconds !== undefined
+                  ? [
+                      `expires_at_unix_ms = ${Date.now() + credential.expiresInSeconds * 1000}`,
+                    ]
+                  : []),
+                ...(credential.connection !== undefined
+                  ? [
+                      `resolved_connection_id = ${tomlString(credential.connection.id)}`,
+                      `resolved_provisioning_domain_id = ${tomlString(credential.connection.provisioningDomainId)}`,
+                    ]
+                  : []),
+              ])
+            : []),
+          ...(scimConfig.organizationProjection?.roleMappings ?? []).flatMap(
+            (mapping) => [
+              "",
+              "[[auth.scim.role_mappings]]",
+              ...(mapping.groupExternalId !== undefined
+                ? [
+                    `group_external_id = ${tomlString(mapping.groupExternalId)}`,
+                  ]
+                : []),
+              ...(mapping.groupDisplayName !== undefined
+                ? [
+                    `group_display_name = ${tomlString(mapping.groupDisplayName)}`,
+                  ]
+                : []),
+              `roles = ${JSON.stringify(mapping.roles)}`,
+            ],
+          ),
+        ]
       : []),
     ...(oauthProxyEnabled && oauthProxyConfig !== undefined
       ? [

@@ -1,9 +1,9 @@
 import {
   createServer,
-  request as httpRequest,
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import { createConnection } from "node:net";
 import { describe, expect, it } from "vitest";
 import { startProxy, type TestProxy } from "../harness/proxy.js";
 
@@ -364,33 +364,85 @@ describe("shared-origin test proxy transport", () => {
     await withFixture(async (proxy) => {
       const target = new URL(`${proxy.url}/api/auth/echo`);
       const body = await new Promise<string>((resolve, reject) => {
-        const request = httpRequest(
-          {
-            hostname: target.hostname,
-            port: Number(target.port),
-            path: `${target.pathname}${target.search}`,
-            method: "GET",
-            headers: [
-              "Host",
-              target.host,
-              "x-repeat",
-              "one",
-              "x-repeat",
-              "two",
-              "x-fixture",
-              "yes",
-            ],
-          },
-          (response) => {
-            const chunks: Buffer[] = [];
-            response.on("data", (chunk: Buffer) => chunks.push(chunk));
-            response.on("end", () =>
-              resolve(Buffer.concat(chunks).toString("utf8")),
+        const socket = createConnection(
+          { host: target.hostname, port: Number(target.port) },
+          () => {
+            socket.write(
+              `GET ${target.pathname}${target.search} HTTP/1.1\r\n` +
+                `Host: ${target.host}\r\n` +
+                `x-repeat: one\r\n` +
+                `x-repeat: two\r\n` +
+                `x-fixture: yes\r\n` +
+                `Connection: close\r\n\r\n`,
             );
           },
         );
-        request.on("error", reject);
-        request.end();
+        const chunks: Buffer[] = [];
+        let settled = false;
+        const tryParse = (eof: boolean): void => {
+          if (settled) return;
+          const raw = Buffer.concat(chunks);
+          const sep = raw.indexOf("\r\n\r\n");
+          if (sep < 0) {
+            if (eof) {
+              settled = true;
+              reject(new Error("Missing HTTP response header terminator"));
+            }
+            return;
+          }
+          const headText = raw.subarray(0, sep).toString("latin1");
+          const payload = raw.subarray(sep + 4);
+          const clMatch = /^content-length:\s*(\d+)/im.exec(headText);
+          if (/transfer-encoding:\s*chunked/i.test(headText)) {
+            const decoded: Buffer[] = [];
+            let cursor = 0;
+            let complete = false;
+            while (cursor < payload.length) {
+              const lineEnd = payload.indexOf("\r\n", cursor);
+              if (lineEnd < 0) break;
+              const size = Number.parseInt(
+                payload
+                  .subarray(cursor, lineEnd)
+                  .toString("ascii")
+                  .split(";")[0]!
+                  .trim(),
+                16,
+              );
+              if (!Number.isFinite(size) || size < 0) break;
+              const start = lineEnd + 2;
+              if (size === 0) {
+                if (payload.length >= start + 2) complete = true;
+                break;
+              }
+              if (payload.length < start + size + 2) break;
+              decoded.push(payload.subarray(start, start + size));
+              cursor = start + size + 2;
+            }
+            if (!complete && !eof) return;
+            settled = true;
+            socket.destroy();
+            resolve(Buffer.concat(decoded).toString("utf8"));
+            return;
+          }
+          if (clMatch) {
+            const expected = Number.parseInt(clMatch[1]!, 10);
+            if (payload.length < expected && !eof) return;
+            settled = true;
+            socket.destroy();
+            resolve(payload.subarray(0, expected).toString("utf8"));
+            return;
+          }
+          if (eof) {
+            settled = true;
+            resolve(payload.toString("utf8"));
+          }
+        };
+        socket.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+          tryParse(false);
+        });
+        socket.on("end", () => tryParse(true));
+        socket.on("error", reject);
       });
       const echo = JSON.parse(body) as {
         side: string;

@@ -1,0 +1,218 @@
+namespace bloody_auth
+
+priv const API_KEY_TEST_SECRET: str = "synthetic-api-key-test-secret-0123456789abcdef"
+
+priv fn api_key_test_config() -> Config {
+    let configurations: Vec<ApiKeyConfiguration> = Vec.new<ApiKeyConfiguration>()
+    configurations.push(ApiKeyConfiguration.default())
+    let base: Config = Config {
+        keys: KeyRing.single(API_KEY_TEST_SECRET.clone()),
+        cookies: CookieSettings {
+            secret: API_KEY_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features {
+            api_key: true,
+            ..Features.default()
+        },
+        api_key: ApiKeySettings {
+            enabled: true,
+            configurations: configurations,
+        },
+        ..Config.default()
+    }
+    apply_api_key_models(base)
+}
+
+test "api_key_hashing_generation_and_messages" {
+    assert api_key_default_hasher("api-key-vector".clone()) ==
+        "hS0o1k7sNX4_NwdBqBqM4648HsyhwZRWpRh09a7e47E"
+    assert api_key_default_hasher("".clone()) ==
+        "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+    assert api_key_code_message("INVALID_API_KEY".clone()) == "Invalid API key."
+    assert api_key_code_message("USAGE_EXCEEDED".clone()) ==
+        "API Key has reached its usage limit"
+    assert api_key_code_message("SERVER_ONLY_PROPERTY".clone()) ==
+        "The property you're trying to set can only be set from the server auth instance only."
+    assert api_key_code_message("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND".clone()) ==
+        "No default api-key configuration found."
+    assert api_key_config_id_matches("default".clone(), "".clone())
+    assert api_key_config_id_matches("".clone(), "default".clone())
+    assert !api_key_config_id_matches("org-keys".clone(), "default".clone())
+    assert api_key_config_id_matches("org-keys".clone(), "org-keys".clone())
+
+    provide { std.sys.Random.Fixed } {
+        let default_config: ApiKeyConfiguration = ApiKeyConfiguration.default()
+        let generated: str = api_key_generate_key(default_config.clone(), Option.Some("pre_".clone()))?
+        assert generated.starts_with("pre_")
+        assert generated.len == 68u64
+        for i: u64 in 0u64..generated.len {
+            let b: u8 = generated.byte(i)
+            let valid: bool = (b >= 97u8 && b <= 122u8)
+                || (b >= 65u8 && b <= 90u8)
+                || b == 112u8
+                || b == 114u8
+                || b == 101u8
+                || b == 95u8
+            assert valid
+        }
+        let fixed_config: ApiKeyConfiguration = ApiKeyConfiguration {
+            key_generator_kind: .Fixed,
+            key_generator_value: "fixed-api-key".clone(),
+            ..ApiKeyConfiguration.default()
+        }
+        assert api_key_generate_key(fixed_config, Option.None)? == "fixed-api-key"
+        let prefix_config: ApiKeyConfiguration = ApiKeyConfiguration {
+            default_key_length: 8u64,
+            key_generator_kind: .Prefix,
+            key_generator_value: "typed_".clone(),
+            ..ApiKeyConfiguration.default()
+        }
+        let prefixed: str = api_key_generate_key(prefix_config, Option.None)?
+        assert prefixed.starts_with("typed_")
+        assert prefixed.len == 14u64
+        let suffix_config: ApiKeyConfiguration = ApiKeyConfiguration {
+            default_key_length: 8u64,
+            key_generator_kind: .Suffix,
+            key_generator_value: "_typed".clone(),
+            ..ApiKeyConfiguration.default()
+        }
+        let suffixed: str = api_key_generate_key(suffix_config, Option.None)?
+        assert suffixed.ends_with("_typed")
+        assert suffixed.len == 14u64
+    }
+}
+
+test "api_key_feature_metadata_and_config_validation" {
+    let config: Config = api_key_test_config()
+    let feature: Feature = api_key_feature(config.clone())?
+    assert feature.name == "api_key"
+    assert feature.operations.len() == 7u64
+    let create_op: Operation = feature.operations[0u64].clone()
+    assert create_op.id == "createApiKey"
+    assert create_op.path == "/api-key/create"
+    assert create_op.method is http.Method.Post
+    assert create_op.visibility is Visibility.Public
+    let verify_op: Operation = feature.operations[1u64].clone()
+    assert verify_op.id == "verifyApiKey"
+    assert verify_op.path == ""
+    assert verify_op.visibility is Visibility.Private
+    assert verify_op.policy is Policy.Trusted
+    let delete_expired_op: Operation = feature.operations[6u64].clone()
+    assert delete_expired_op.id == "deleteAllExpiredApiKeys"
+    assert delete_expired_op.path == ""
+    assert delete_expired_op.visibility is Visibility.Private
+    assert api_key_operation("verifyApiKey".clone())
+    assert !api_key_operation("signInEmail".clone())
+    let disabled_rejected: bool = try {
+        let _ = api_key_feature(Config.default())?
+        false
+    } catch {
+        e => e.code == "invalid_feature"
+    }
+    assert disabled_rejected
+    validate_config(config.clone())?
+
+    let mismatch: Config = Config {
+        features: Features {
+            api_key: false,
+            ..config.features.clone()
+        },
+        ..config.clone()
+    }
+    let mismatch_rejected: bool = try {
+        validate_config(mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch_rejected
+
+    let disabled_with_configs: Config = Config {
+        api_key: ApiKeySettings {
+            enabled: false,
+            configurations: config.api_key.configurations.clone(),
+        },
+        ..Config.default()
+    }
+    let disabled_with_configs_rejected: bool = try {
+        validate_config(disabled_with_configs)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert disabled_with_configs_rejected
+
+    let multiple_missing_id: Vec<ApiKeyConfiguration> = Vec.new<ApiKeyConfiguration>()
+    multiple_missing_id.push(ApiKeyConfiguration.default())
+    multiple_missing_id.push(ApiKeyConfiguration.default())
+    let missing_id_config: Config = Config {
+        api_key: ApiKeySettings {
+            enabled: true,
+            configurations: multiple_missing_id,
+        },
+        ..config.clone()
+    }
+    let missing_id_rejected: bool = try {
+        validate_config(missing_id_config)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert missing_id_rejected
+
+    let secondary_config: Config = Config {
+        api_key: ApiKeySettings {
+            enabled: true,
+            configurations: [ApiKeyConfiguration {
+                storage: .SecondaryStorage,
+                ..ApiKeyConfiguration.default()
+            }],
+        },
+        ..config.clone()
+    }
+    let secondary_rejected: bool = try {
+        validate_config(secondary_config)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert secondary_rejected
+
+    let fixed_without_value: Config = Config {
+        api_key: ApiKeySettings {
+            enabled: true,
+            configurations: [ApiKeyConfiguration {
+                key_generator_kind: .Fixed,
+                key_generator_value: "".clone(),
+                ..ApiKeyConfiguration.default()
+            }],
+        },
+        ..config.clone()
+    }
+    let fixed_rejected: bool = try {
+        validate_config(fixed_without_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert fixed_rejected
+
+    let zero_length: Config = Config {
+        api_key: ApiKeySettings {
+            enabled: true,
+            configurations: [ApiKeyConfiguration {
+                default_key_length: 0u64,
+                ..ApiKeyConfiguration.default()
+            }],
+        },
+        ..config.clone()
+    }
+    let zero_rejected: bool = try {
+        validate_config(zero_length)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert zero_rejected
+}

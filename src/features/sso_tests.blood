@@ -1,0 +1,452 @@
+namespace bloody_auth
+
+priv fn sso_test_secret() -> str {
+    "synthetic-sso-test-secret-0123456789abcdef"
+}
+
+priv fn sso_test_base_config() -> Config {
+    let secret: str = sso_test_secret()
+    Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn sso_test_enabled_config() -> Config {
+    let base: Config = sso_test_base_config()
+    let models: Vec<ModelConfig> = apply_sso_model_entries(base.models.clone())
+    Config {
+        features: Features {
+            sso: true,
+            ..base.features.clone()
+        },
+        sso: SsoSettings {
+            enabled: true,
+            domain_verification_enabled: true,
+            ..SsoSettings.default()
+        },
+        models: models,
+        ..base
+    }
+}
+
+test "sso_config_validation_enabled_disabled_and_bounds" {
+    validate_config(sso_test_base_config())?
+    let enabled: Config = sso_test_enabled_config()
+    validate_config(enabled.clone())?
+    let tables: Vec<TableSpec> = expected_tables(enabled.clone())
+    let mut_sso_table: bool = false
+    for table in tables {
+        if table.name == "ssoProvider" {
+            mut_sso_table = true
+            assert table.columns.len() == 9u64
+            let mut_verified: bool = false
+            for column in table.columns {
+                if column.name == "domainVerified" {
+                    mut_verified = true
+                    assert column.nullable
+                }
+            }
+            assert mut_verified
+        }
+    }
+    assert mut_sso_table
+
+    let mismatch: Config = Config {
+        features: Features {
+            sso: false,
+            ..enabled.features.clone()
+        },
+        ..enabled.clone()
+    }
+    let rejected_mismatch: bool = try {
+        validate_config(mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_mismatch
+
+    let bad_prefix: Config = Config {
+        sso: SsoSettings {
+            domain_verification_token_prefix: "bad_prefix!".clone(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    }
+    let rejected_prefix: bool = try {
+        validate_config(bad_prefix)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_prefix
+
+    let bad_role: Config = Config {
+        sso: SsoSettings {
+            organization_provisioning_default_role: "owner".clone(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    }
+    let rejected_role: bool = try {
+        validate_config(bad_role)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_role
+
+    let bad_redirect: Config = Config {
+        sso: SsoSettings {
+            redirect_uri: Option.Some("https://example.test/\n".clone()),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    }
+    let rejected_redirect: bool = try {
+        validate_config(bad_redirect)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_redirect
+
+    let disabled_models: Config = Config {
+        features: Features {
+            sso: false,
+            ..enabled.features.clone()
+        },
+        sso: SsoSettings.default(),
+        ..enabled.clone()
+    }
+    let rejected_disabled_model: bool = try {
+        validate_config(disabled_models)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_disabled_model
+
+    let default_provider: DefaultSsoProvider = DefaultSsoProvider {
+        provider_id: "default-provider".clone(),
+        domain: "default.example.test".clone(),
+        issuer: "https://idp.example.test".clone(),
+        client_id: "default-client".clone(),
+        client_secret: Option.Some("default-secret".clone()),
+        authorization_endpoint: Option.None,
+        token_endpoint: Option.None,
+        jwks_endpoint: Option.None,
+        user_info_endpoint: Option.None,
+        discovery_endpoint: Option.None,
+        token_endpoint_authentication: Option.None,
+        pkce: Option.Some(true),
+        scopes: Option.Some(["openid".clone(), "email".clone()].to_vec()),
+        override_user_info: Option.Some(false),
+    };
+    let valid_default: Config = Config {
+        sso: SsoSettings {
+            default_sso: [default_provider.clone()].to_vec(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    };
+    validate_config(valid_default.clone())?
+    let missing_secret: Config = Config {
+        sso: SsoSettings {
+            default_sso: [
+                DefaultSsoProvider {
+                    client_secret: Option.None,
+                    ..default_provider.clone()
+                },
+            ].to_vec(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    };
+    let rejected_missing_secret: bool = try {
+        validate_config(missing_secret)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_missing_secret
+    let duplicate_default: Config = Config {
+        sso: SsoSettings {
+            default_sso: [default_provider.clone(), default_provider.clone()].to_vec(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    };
+    let rejected_duplicate_default: bool = try {
+        validate_config(duplicate_default)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_duplicate_default
+    let bad_endpoint: Config = Config {
+        sso: SsoSettings {
+            default_sso: [
+                DefaultSsoProvider {
+                    token_endpoint: Option.Some("/relative".clone()),
+                    ..default_provider.clone()
+                },
+            ].to_vec(),
+            ..enabled.sso.clone()
+        },
+        ..enabled.clone()
+    };
+    let rejected_bad_endpoint: bool = try {
+        validate_config(bad_endpoint)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    };
+    assert rejected_bad_endpoint
+}
+
+test "sso_provider_domain_parsing_matching_and_masking" {
+    let domains_opt: Option<Vec<str>> = sso_parse_provider_domains(
+        "Company.COM, subsidiary.example ,company.com".clone(),
+    )
+    let domains: Vec<str> = match domains_opt {
+        .Some(value) => value,
+        .None => fail AuthError.new(.InvalidInput, 400u16, "test".clone(), "missing domains".clone()),
+    };
+    assert domains.len() == 2u64
+    assert domains[0u64] == "company.com"
+    assert domains[1u64] == "subsidiary.example"
+    let url_domains_opt: Option<Vec<str>> = sso_parse_provider_domains(
+        "https://Example.com:8443/path?x=1,https://sub.example.test/".clone(),
+    )
+    let url_domains: Vec<str> = match url_domains_opt {
+        .Some(value) => value,
+        .None => fail AuthError.new(.InvalidInput, 400u16, "test".clone(), "missing domains".clone()),
+    };
+    assert url_domains[0u64] == "example.com"
+    assert url_domains[1u64] == "sub.example.test"
+    assert sso_parse_provider_domains(" , ,".clone()) is Option.None
+    assert sso_parse_provider_domains("bad domain".clone()) is Option.None
+    assert sso_domain_matches("example.com".clone(), "example.com".clone())
+    assert sso_domain_matches("sub.example.com".clone(), "example.com".clone())
+    assert !sso_domain_matches("notexample.com".clone(), "example.com".clone())
+    assert sso_validate_email_domain("ada@Example.COM".clone(), "example.com".clone())
+    assert sso_validate_email_domain("ada@sub.example.com".clone(), "example.com".clone())
+    assert !sso_validate_email_domain("ada@other.test".clone(), "example.com".clone())
+    assert sso_mask_client_id("abcdefgh".clone()) == "****efgh"
+    assert sso_mask_client_id("abcd".clone()) == "****"
+    assert sso_compute_discovery_url("https://idp.example.test/".clone())
+        == "https://idp.example.test/.well-known/openid-configuration"
+    assert sso_compute_discovery_url("https://idp.example.test/issuer/".clone())
+        == "https://idp.example.test/issuer/.well-known/openid-configuration"
+}
+
+test "sso_provider_reference_ignores_secrets_and_binds_row" {
+    let row_a: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"row-1\",\"providerId\":\"workforce\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"organizationId\":null,\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"client\\\",\\\"clientSecret\\\":\\\"secret-a\\\",\\\"tokenEndpoint\\\":\\\"https://idp.example.test/token\\\"}\"}".clone(),
+    )?
+    let row_b: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"row-1\",\"providerId\":\"workforce\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"organizationId\":null,\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"client\\\",\\\"clientSecret\\\":\\\"secret-b\\\",\\\"tokenEndpoint\\\":\\\"https://idp.example.test/token\\\"}\"}".clone(),
+    )?
+    let row_c: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"row-1\",\"providerId\":\"workforce\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"organizationId\":null,\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"client\\\",\\\"clientSecret\\\":\\\"secret-a\\\",\\\"tokenEndpoint\\\":\\\"https://attacker.example.test/token\\\"}\"}".clone(),
+    )?
+    let row_d: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"row-2\",\"providerId\":\"workforce\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"organizationId\":null,\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"client\\\",\\\"clientSecret\\\":\\\"secret-a\\\",\\\"tokenEndpoint\\\":\\\"https://idp.example.test/token\\\"}\"}".clone(),
+    )?
+    assert sso_provider_fingerprint(row_a.clone()) == sso_provider_fingerprint(row_b.clone())
+    assert sso_provider_fingerprint(row_a.clone()) != sso_provider_fingerprint(row_c.clone())
+    let reference_text: str = sso_provider_reference_json(row_a.clone())
+    let reference: std.json.Value = std.json.Value.parse(reference_text)?
+    assert sso_is_current_reference(row_b.clone(), reference.clone())
+    assert !sso_is_current_reference(row_c.clone(), reference.clone())
+    assert !sso_is_current_reference(row_d.clone(), reference.clone())
+    let configured_row: std.json.Value = std.json.Value.parse(
+        "{\"providerId\":\"configured\",\"issuer\":\"https://idp.example.test\",\"domain\":\"example.com\",\"domainVerified\":true,\"oidcConfig\":\"{\\\"clientId\\\":\\\"c\\\",\\\"clientSecret\\\":\\\"s\\\"}\"}".clone(),
+    )?
+    let configured_ref: std.json.Value = std.json.Value.parse(
+        sso_provider_reference_json(configured_row.clone()),
+    )?
+    assert sso_is_current_reference(configured_row.clone(), configured_ref.clone())
+    assert !sso_is_current_reference(row_a.clone(), configured_ref)
+}
+
+priv fn sso_test_txt_response(
+    id: u16,
+    question_name: str,
+    question_type: u16,
+    question_class: u16,
+    flags: u16,
+) -> Vec<u8> {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    msg.push_u16_be(id)
+    msg.push_u16_be(flags)
+    msg.push_u16_be(1u16)
+    let has_answer: bool = (flags & 15u16) == 0u16
+    if has_answer {
+        msg.push_u16_be(1u16)
+    } else {
+        msg.push_u16_be(0u16)
+    }
+    msg.push_u16_be(0u16)
+    msg.push_u16_be(0u16)
+    for label in question_name.split(".") {
+        msg.push_byte(label.len.to_u8())
+        msg.push_str(label)
+    }
+    msg.push_byte(0u8)
+    msg.push_u16_be(question_type)
+    msg.push_u16_be(question_class)
+    if has_answer {
+        msg.push_u16_be(0xc00cu16)
+        msg.push_u16_be(16u16)
+        msg.push_u16_be(1u16)
+        msg.push_u32_be(60u32)
+        msg.push_u16_be(11u16)
+        msg.push_byte(6u8)
+        msg.push_str("token=")
+        msg.push_byte(3u8)
+        msg.push_str("abc")
+    }
+    msg.into_vec()
+}
+
+priv fn sso_test_dns_rejected(bytes: Vec<u8>, id: u16, name: str) -> bool {
+    try {
+        let _ = sso_dns_parse_txt_response(bytes.view_of(), id, name)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+test "sso_dns_query_and_txt_segment_join" {
+    let query: Vec<u8> = sso_dns_build_query(
+        "_better-auth-token-workforce.example.com".clone(),
+        0x1234u16,
+    )?
+    assert query.len() > 12u64
+    assert query[0u8] == 0x12u8 && query[1u8] == 0x34u8
+    assert query[2u8] == 0x01u8 && query[3u8] == 0x00u8
+    assert query[4u8] == 0u8 && query[5u8] == 1u8
+    let bad: bool = try {
+        let _ = sso_dns_build_query("bad name.example.com".clone(), 0x1234u16)?
+        false
+    } catch {
+        _ => true
+    };
+    assert bad
+
+    let valid: Vec<u8> = sso_test_txt_response(
+        0x1234u16,
+        "_t.example.com".clone(),
+        16u16,
+        1u16,
+        0x8180u16,
+    )
+    let records: Vec<str> = sso_dns_parse_txt_response(
+        valid.view_of(),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )?
+    assert records.len() == 1u64
+    assert records[0u64] == "token=abc"
+
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 16u16, 1u16, 0x8180u16),
+        0x9999u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_u.example.com".clone(), 16u16, 1u16, 0x8180u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 1u16, 1u16, 0x8180u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 16u16, 3u16, 0x8180u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 16u16, 1u16, 0x0180u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+    assert sso_test_dns_rejected(
+        sso_test_txt_response(0x1234u16, "_t.example.com".clone(), 16u16, 1u16, 0x8380u16),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )
+
+    let nx: Vec<u8> = sso_test_txt_response(
+        0x1234u16,
+        "_t.example.com".clone(),
+        16u16,
+        1u16,
+        0x8183u16,
+    )
+    let empty: Vec<str> = sso_dns_parse_txt_response(
+        nx.view_of(),
+        0x1234u16,
+        "_t.example.com".clone(),
+    )?
+    assert empty.len() == 0u64
+}
+
+
+priv fn sso_test_location(reply: Reply) -> str {
+    for header in reply.headers {
+        if credential_ascii_lower(header.name.clone()) == "location" {
+            return header.value.clone()
+        }
+    }
+    ""
+}
+
+test "sso_callback_link_error_mapping_preserves_upstream_spaced_codes" {
+    let config: Config = sso_test_base_config()
+    let state: OAuthSsoState = OAuthSsoState {
+        callback_url: "/dashboard".clone(),
+        error_url: Option.Some("https://app.example.test/error".clone()),
+        new_user_url: Option.None,
+        request_sign_up: Option.None,
+        code_verifier: "".clone(),
+        id_token_nonce: Option.None,
+        server_context_json: Option.None,
+        headers: Vec.new<Header>(),
+    };
+    assert sso_test_location(sso_callback_link_error_reply(
+        config.clone(),
+        state.clone(),
+        sso_err(400u16, "unable_to_create_user".clone(), "".clone()),
+    )) == "https://app.example.test/error?error=unable+to+create+user"
+    assert sso_test_location(sso_callback_link_error_reply(
+        config.clone(),
+        state.clone(),
+        sso_err(400u16, "unable_to_create_session".clone(), "".clone()),
+    )) == "https://app.example.test/error?error=unable+to+create+session"
+    assert sso_test_location(sso_callback_link_error_reply(
+        config.clone(),
+        state.clone(),
+        sso_err(500u16, "internal_server_error".clone(), "".clone()),
+    )) == "https://app.example.test/error?error=internal_server_error"
+    let no_error_state: OAuthSsoState = OAuthSsoState {
+        error_url: Option.None,
+        ..state.clone()
+    };
+    assert sso_test_location(sso_callback_link_error_reply(
+        config.clone(),
+        no_error_state,
+        sso_err(400u16, "unable_to_create_user".clone(), "".clone()),
+    )) == "/dashboard?error=unable+to+create+user"
+}

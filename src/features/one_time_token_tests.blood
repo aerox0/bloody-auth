@@ -1,0 +1,191 @@
+namespace bloody_auth
+
+priv const OTT_TEST_SECRET: str = "synthetic-ott-test-secret-0123456789abcdef"
+
+priv fn ott_test_config() -> Config {
+    Config {
+        keys: KeyRing.single(OTT_TEST_SECRET.clone()),
+        cookies: CookieSettings {
+            secret: OTT_TEST_SECRET.clone(),
+            ..CookieSettings.default()
+        },
+        features: Features {
+            one_time_token: true,
+            ..Features.default()
+        },
+        one_time_token: OneTimeTokenSettings {
+            enabled: true,
+            ..OneTimeTokenSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+test "one_time_token_identifier_storage_and_generation" {
+    let config: Config = ott_test_config()
+    assert one_time_token_identifier("abc".clone()) == "one-time-token:abc"
+    assert one_time_token_store_token(config.clone(), "token".clone()) == "token"
+    assert one_time_token_default_hash("123456".clone()) ==
+        "jZae727K08KaOmKSgOaGzww_XVqGr_PKEgIMkjrcbJI"
+    let hashed_config: Config = Config {
+        one_time_token: OneTimeTokenSettings {
+            enabled: true,
+            store_token: .Hashed,
+            ..OneTimeTokenSettings.default()
+        },
+        ..config.clone()
+    }
+    let hashed: str = one_time_token_store_token(hashed_config.clone(), "123456".clone())
+    assert hashed == one_time_token_default_hash("123456".clone())
+    let custom_config: Config = Config {
+        one_time_token: OneTimeTokenSettings {
+            enabled: true,
+            store_token: .CustomHashSha256Hex,
+            ..OneTimeTokenSettings.default()
+        },
+        ..config.clone()
+    }
+    let custom: str = one_time_token_store_token(custom_config, "123456".clone())
+    assert custom == one_time_token_custom_hash("123456".clone())
+    assert custom.len == 64u64
+
+    let fixed_config: Config = Config {
+        one_time_token: OneTimeTokenSettings {
+            enabled: true,
+            generate_kind: .Fixed,
+            generate_value: "fixed-ott".clone(),
+            ..OneTimeTokenSettings.default()
+        },
+        ..config.clone()
+    }
+    provide { std.sys.Random.Fixed } {
+        assert one_time_token_generate_token(fixed_config)? == "fixed-ott"
+        let default_token: str = one_time_token_generate_token(config.clone())?
+        assert default_token.len == 32u64
+        for i: u64 in 0u64..32u64 {
+            let b: u8 = default_token.byte(i)
+            let valid: bool = (b >= 97u8 && b <= 122u8)
+                || (b >= 48u8 && b <= 57u8)
+                || (b >= 65u8 && b <= 90u8)
+                || b == 45u8
+                || b == 95u8
+            assert valid
+        }
+        let prefix_config: Config = Config {
+            one_time_token: OneTimeTokenSettings {
+                enabled: true,
+                generate_kind: .Prefix,
+                generate_value: "ott_".clone(),
+                ..OneTimeTokenSettings.default()
+            },
+            ..config.clone()
+        }
+        let prefix_token: str = one_time_token_generate_token(prefix_config)?
+        assert prefix_token.starts_with("ott_")
+        assert prefix_token.len == 36u64
+        let suffix_config: Config = Config {
+            one_time_token: OneTimeTokenSettings {
+                enabled: true,
+                generate_kind: .Suffix,
+                generate_value: "_ott".clone(),
+                ..OneTimeTokenSettings.default()
+            },
+            ..config.clone()
+        }
+        let suffix_token: str = one_time_token_generate_token(suffix_config)?
+        assert suffix_token.ends_with("_ott")
+        assert suffix_token.len == 36u64
+    }
+}
+
+test "one_time_token_feature_metadata_and_config_validation" {
+    let config: Config = ott_test_config()
+    let feature: Feature = one_time_token_feature(config.clone())?
+    assert feature.name == "one_time_token"
+    assert feature.operations.len() == 2u64
+    assert feature.operations[0u64].id == "generateOneTimeToken"
+    assert feature.operations[0u64].path == "/one-time-token/generate"
+    assert feature.operations[0u64].method is http.Method.Get
+    assert feature.operations[0u64].visibility is Visibility.Public
+    assert feature.operations[0u64].policy is Policy.Session
+    assert feature.operations[1u64].id == "verifyOneTimeToken"
+    assert feature.operations[1u64].path == "/one-time-token/verify"
+    assert feature.operations[1u64].method is http.Method.Post
+    assert feature.operations[1u64].policy is Policy.Public
+    assert one_time_token_operation("generateOneTimeToken".clone())
+    assert one_time_token_operation("verifyOneTimeToken".clone())
+    assert !one_time_token_operation("signInEmail".clone())
+    let disabled_rejected: bool = try {
+        let _ = one_time_token_feature(Config.default())?
+        false
+    } catch {
+        e => e.code == "invalid_feature"
+    }
+    assert disabled_rejected
+
+    validate_config(config.clone())?
+    let mismatch: Config = Config {
+        features: Features {
+            one_time_token: false,
+            ..config.features.clone()
+        },
+        ..config.clone()
+    }
+    let mismatch_rejected: bool = try {
+        validate_config(mismatch)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert mismatch_rejected
+
+    let disabled_with_options: Config = Config {
+        one_time_token: OneTimeTokenSettings {
+            enabled: false,
+            disable_client_request: true,
+            ..OneTimeTokenSettings.default()
+        },
+        ..Config.default()
+    }
+    let disabled_rejected_config: bool = try {
+        validate_config(disabled_with_options)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert disabled_rejected_config
+
+    let fixed_without_value: Config = Config {
+        one_time_token: OneTimeTokenSettings {
+            enabled: true,
+            generate_kind: .Fixed,
+            generate_value: "".clone(),
+            ..OneTimeTokenSettings.default()
+        },
+        ..config.clone()
+    }
+    let fixed_rejected: bool = try {
+        validate_config(fixed_without_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert fixed_rejected
+
+    let default_with_value: Config = Config {
+        one_time_token: OneTimeTokenSettings {
+            enabled: true,
+            generate_kind: .Default,
+            generate_value: "unexpected".clone(),
+            ..OneTimeTokenSettings.default()
+        },
+        ..config.clone()
+    }
+    let default_rejected: bool = try {
+        validate_config(default_with_value)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+    }
+    assert default_rejected
+}

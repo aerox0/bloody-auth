@@ -733,3 +733,166 @@ pub fn a256gcm_decrypt(
     }
     out.into_vec()
 }
+
+// Generic FIPS-197 AES-128/192/256 CBC decryption used by XML Encryption
+// (AES-128/192/256-CBC). Shares the constant-time algebraic S-box helpers.
+
+priv fn saml_aes_expand_key(key: [u8], mut rk: [u8; 240]) -> Option<u64> {
+    if key.len != 16u64 && key.len != 24u64 && key.len != 32u64 {
+        return Option.None
+    }
+    let nk: u64 = key.len / 4u64
+    let nr: u64 = nk + 6u64
+    let total_words: u64 = 4u64 * (nr + 1u64)
+    let mut_i: u64 = 0u64
+    while mut_i < key.len {
+        rk[mut_i] = key[mut_i]
+        mut_i += 1u64
+    }
+    let rcon: u8 = 1u8
+    mut_i = nk
+    while mut_i < total_words {
+        let prev: u64 = 4u64 * (mut_i - 1u64)
+        let t0: u8 = rk[prev]
+        let t1: u8 = rk[prev + 1u64]
+        let t2: u8 = rk[prev + 2u64]
+        let t3: u8 = rk[prev + 3u64]
+        let w0: u8 = t0
+        let w1: u8 = t1
+        let w2: u8 = t2
+        let w3: u8 = t3
+        if (mut_i % nk) == 0u64 {
+            rk[4u64 * mut_i] = jwe_aes_sbox(t1) ^ rcon
+            rk[4u64 * mut_i + 1u64] = jwe_aes_sbox(t2)
+            rk[4u64 * mut_i + 2u64] = jwe_aes_sbox(t3)
+            rk[4u64 * mut_i + 3u64] = jwe_aes_sbox(t0)
+            rcon = jwe_xtime(rcon)
+        } else if nk > 6u64 && (mut_i % nk) == 4u64 {
+            rk[4u64 * mut_i] = jwe_aes_sbox(w0)
+            rk[4u64 * mut_i + 1u64] = jwe_aes_sbox(w1)
+            rk[4u64 * mut_i + 2u64] = jwe_aes_sbox(w2)
+            rk[4u64 * mut_i + 3u64] = jwe_aes_sbox(w3)
+        } else {
+            rk[4u64 * mut_i] = w0
+            rk[4u64 * mut_i + 1u64] = w1
+            rk[4u64 * mut_i + 2u64] = w2
+            rk[4u64 * mut_i + 3u64] = w3
+        }
+        let base: u64 = 4u64 * (mut_i - nk)
+        let at: u64 = 4u64 * mut_i
+        rk[at] = rk[at] ^ rk[base]
+        rk[at + 1u64] = rk[at + 1u64] ^ rk[base + 1u64]
+        rk[at + 2u64] = rk[at + 2u64] ^ rk[base + 2u64]
+        rk[at + 3u64] = rk[at + 3u64] ^ rk[base + 3u64]
+        mut_i += 1u64
+    }
+    Option.Some(nr)
+}
+
+priv fn saml_aes_decrypt_block_generic(
+    rk: [u8; 240],
+    nr: u64,
+    block: [u8; 16],
+) -> [u8; 16] {
+    let state: [u8; 16] = block
+    jwe_add_round_key(mut state, rk, nr)
+    let round: u64 = nr - 1u64
+    while round > 0u64 {
+        jwe_inv_shift_rows(mut state)
+        jwe_inv_sub_bytes(mut state)
+        jwe_add_round_key(mut state, rk, round)
+        jwe_inv_mix_columns(mut state)
+        round -= 1u64
+    }
+    jwe_inv_shift_rows(mut state)
+    jwe_inv_sub_bytes(mut state)
+    jwe_add_round_key(mut state, rk, 0u64)
+    let out: [u8; 16] = state
+    std.mem.volatile_zero_slice(mut state)
+    out
+}
+
+pub fn aes_cbc_decrypt_raw_generic(
+    key: [u8],
+    iv: [u8],
+    ciphertext: [u8],
+) -> Vec<u8> fails { AuthError } {
+    if (key.len != 16u64 && key.len != 24u64 && key.len != 32u64)
+        || iv.len != AES_BLOCK_BYTES
+        || ciphertext.len == 0u64
+        || (ciphertext.len % AES_BLOCK_BYTES) != 0u64
+        || ciphertext.len > MAX_JWE_CIPHERTEXT_BYTES
+    {
+        fail jwe_primitives_invalid_input()
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero_slice(mut rk)
+    let nr: u64 = match saml_aes_expand_key(key, mut rk) {
+        .Some(value) => value,
+        .None => fail jwe_primitives_invalid_input(),
+    };
+    let previous: [u8; 16] = [0u8; 16]
+    defer std.mem.volatile_zero_slice(mut previous)
+    let mut_i: u64 = 0u64
+    while mut_i < 16u64 {
+        previous[mut_i] = iv[mut_i]
+        mut_i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ciphertext.len)
+    let offset: u64 = 0u64
+    while offset < ciphertext.len {
+        let block: [u8; 16] = [0u8; 16]
+        defer std.mem.volatile_zero_slice(mut block)
+        let mut_j: u64 = 0u64
+        while mut_j < 16u64 {
+            block[mut_j] = ciphertext[offset + mut_j]
+            mut_j += 1u64
+        }
+        let decrypted: [u8; 16] = saml_aes_decrypt_block_generic(rk, nr, block)
+        let plain_block: [u8; 16] = [0u8; 16]
+        defer std.mem.volatile_zero_slice(mut plain_block)
+        mut_j = 0u64
+        while mut_j < 16u64 {
+            plain_block[mut_j] = decrypted[mut_j] ^ previous[mut_j]
+            mut_j += 1u64
+        }
+        out.push_bytes(plain_block)
+        mut_j = 0u64
+        while mut_j < 16u64 {
+            previous[mut_j] = block[mut_j]
+            mut_j += 1u64
+        }
+        offset += 16u64
+    }
+    out.into_vec()
+}
+
+pub fn aes_cbc_pkcs7_decrypt_generic(
+    key: [u8],
+    iv: [u8],
+    ciphertext: [u8],
+) -> Vec<u8> fails { AuthError } {
+    if (key.len != 16u64 && key.len != 24u64 && key.len != 32u64)
+        || iv.len != AES_BLOCK_BYTES
+        || ciphertext.len < AES_BLOCK_BYTES
+        || (ciphertext.len % AES_BLOCK_BYTES) != 0u64
+        || ciphertext.len > MAX_JWE_CIPHERTEXT_BYTES
+    {
+        fail jwe_primitives_authentication_failed()
+    }
+    let padded: Vec<u8> = try {
+        aes_cbc_decrypt_raw_generic(key, iv, ciphertext)?
+    } catch {
+        _ => fail jwe_primitives_authentication_failed(),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut padded)
+    let plain_len: u64 = match jwe_pkcs7_unpadded_len(padded.view_of()) {
+        .Some(value) => value,
+        .None => fail jwe_primitives_authentication_failed(),
+    };
+    let out: Vec<u8> = Vec.with_capacity(plain_len)
+    if plain_len > 0u64 {
+        out.push_bytes(padded[0u64..plain_len])
+    }
+    out
+}

@@ -1,0 +1,148 @@
+namespace bloody_auth
+
+priv fn oauth_provider_test_config(
+    disable_jwt: bool,
+    jwt_enabled: bool,
+    jwt_issuer: Option<str>,
+) -> Config {
+    let secret: str = "synthetic-oauth-provider-config-secret-0123456789"
+    let base: Config = Config {
+        keys: KeyRing.single(secret),
+        cookies: CookieSettings {
+            secret: secret.clone(),
+            ..CookieSettings.default()
+        },
+        ..Config.default()
+    }
+    let with_oauth: Vec<ModelConfig> =
+        apply_oauth_provider_model_entries(base.models.clone())
+    let models: Vec<ModelConfig> = if jwt_enabled {
+        apply_jwt_model_entries(with_oauth)
+    } else {
+        with_oauth
+    };
+    let jwt_settings: JwtSettings = if jwt_enabled {
+        JwtSettings {
+            enabled: true,
+            issuer: jwt_issuer.clone(),
+            ..JwtSettings.default()
+        }
+    } else {
+        JwtSettings.default()
+    };
+    Config {
+        features: Features {
+            oauth_provider: true,
+            jwt: jwt_enabled,
+            ..base.features.clone()
+        },
+        oauth_provider: OAuthProviderSettings {
+            enabled: true,
+            disable_jwt_plugin: disable_jwt,
+            ..OAuthProviderSettings.default()
+        },
+        jwt: jwt_settings,
+        models: models,
+        ..base
+    }
+}
+
+test "oauth_provider_startup_requires_jwt_plugin_unless_disabled" {
+    let secret: str = "synthetic-oauth-provider-config-secret-0123456789"
+    let missing_jwt: Config = oauth_provider_test_config(false, false, Option.None)
+    let rejected_missing: bool = try {
+        validate_config(missing_jwt)?
+        false
+    } catch {
+        e => e.code == "invalid_config" && !e.message.contains(secret.clone())
+    };
+    assert rejected_missing
+
+    let invalid_issuer: Config = oauth_provider_test_config(
+        false,
+        true,
+        Option.Some("not-a-valid-url".clone()),
+    )
+    let rejected_issuer: bool = try {
+        validate_config(invalid_issuer)?
+        false
+    } catch {
+        e => e.code == "invalid_config"
+            && !e.message.contains(secret.clone())
+            && !e.message.contains("not-a-valid-url".clone())
+    };
+    assert rejected_issuer
+
+    let valid_issuer: Config = oauth_provider_test_config(
+        false,
+        true,
+        Option.Some("https://issuer.example.test".clone()),
+    )
+    validate_config(valid_issuer)?
+
+    let disabled_jwt: Config = oauth_provider_test_config(true, false, Option.None)
+    validate_config(disabled_jwt)?
+}
+
+test "oauth_provider_assertion_clock_tolerance_clamps_to_upstream_bound" {
+    let base: Config = oauth_provider_test_config(
+        true,
+        false,
+        Option.None,
+    )
+    let wide: Config = Config {
+        oauth_provider: OAuthProviderSettings {
+            assertion_clock_tolerance_seconds: 120u64,
+            ..base.oauth_provider.clone()
+        },
+        ..base.clone()
+    }
+    validate_config(wide.clone())?
+    assert oauthp_assertion_clock_tolerance(wide) == 60i64
+    assert oauthp_assertion_clock_tolerance(base.clone()) == 0i64
+    let narrow: Config = Config {
+        oauth_provider: OAuthProviderSettings {
+            assertion_clock_tolerance_seconds: 30u64,
+            ..base.oauth_provider.clone()
+        },
+        ..base
+    }
+    assert oauthp_assertion_clock_tolerance(narrow) == 30i64
+}
+
+test "oauth_provider_private_host_classification_matches_public_mapped_ipv4" {
+    assert !oauthp_is_private_hostname("::ffff:8.8.8.8".clone())
+    assert !oauthp_is_private_hostname("[::ffff:8.8.8.8]".clone())
+    assert oauthp_is_private_hostname("::ffff:127.0.0.1".clone())
+    assert oauthp_is_private_hostname("::ffff:7f00:1".clone())
+    assert oauthp_is_private_hostname("[::ffff:a9fe:a9fe]".clone())
+    assert oauthp_is_private_hostname("127.0.0.1".clone())
+    assert !oauthp_is_private_hostname("8.8.8.8".clone())
+}
+
+test "oauth_provider_trusted_jwks_origin_matches_wildcard_patterns" {
+    let base: Config = oauth_provider_test_config(
+        true,
+        false,
+        Option.None,
+    )
+    let config: Config = Config {
+        trusted_origins: [
+            "https://*.example.test".clone(),
+            "https://trusted.example.test".clone(),
+        ],
+        ..base
+    };
+    assert oauthp_trusted_jwks_origin(
+        config.clone(),
+        "https://sub.example.test/jwks.json".clone(),
+    )
+    assert oauthp_trusted_jwks_origin(
+        config.clone(),
+        "https://trusted.example.test/jwks.json".clone(),
+    )
+    assert !oauthp_trusted_jwks_origin(
+        config,
+        "https://evil.test/jwks.json".clone(),
+    )
+}

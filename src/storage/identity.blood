@@ -524,21 +524,24 @@ priv fn execute_insert_id(
     }
 }
 
-priv fn insert_user_and_account(
+/// Insert one user row inside the current transaction scope without running
+/// identity hooks. Shared by credential/OAuth/SIWE flows so user field
+/// projection (username/phone/admin role/additional fields) stays identical.
+pub fn insert_user_record_with_config(
     config: Config,
     user: User,
-    encoded: str,
     fields_json: str,
     username_skip_validation: bool,
     reject_unverified_phone: bool,
-) -> (User, Account) needs { sql.Db, std.sys.Random } fails { AuthError } {
+) -> User needs { sql.Db, std.sys.Random } fails { AuthError } {
     let explicit_user_id: Option<str> = match config.id_generation {
         .Uuid | .Serial => .None,
         .Text => {
             if user.id.trim().is_empty() {
-                fail invalid_identity()
+                explicit_insert_id(config.clone(), "user".clone())?
+            } else {
+                .Some(user.id.clone())
             }
-            .Some(user.id.clone())
         },
         .Configured => {
             if user.id.trim().is_empty() {
@@ -584,11 +587,27 @@ priv fn insert_user_and_account(
         .Identity,
         false,
     )?
-    let created_user: User = User {
-        id: user_id.clone(),
+    User {
+        id: user_id,
         ..user_for_insert.clone()
     }
+}
 
+priv fn insert_user_and_account(
+    config: Config,
+    user: User,
+    encoded: str,
+    fields_json: str,
+    username_skip_validation: bool,
+    reject_unverified_phone: bool,
+) -> (User, Account) needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let created_user: User = insert_user_record_with_config(
+        config.clone(),
+        user,
+        fields_json,
+        username_skip_validation,
+        reject_unverified_phone,
+    )?
     let explicit_account_id: Option<str> = explicit_insert_id(config.clone(), "account".clone())?
     let account: Account = credential_account(
         match explicit_account_id.clone() {
@@ -2232,7 +2251,7 @@ priv fn delete_rows_for_user(
 pub fn delete_user_with_config(
     config: Config,
     user_id: str,
-) -> () needs { sql.Db } fails { AuthError } {
+) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
     if user_id.trim().is_empty() {
         fail invalid_identity()
     }
@@ -2254,34 +2273,41 @@ pub fn delete_user_with_config(
         "userId".clone(),
         user_id.clone(),
     )?
-    let attempt: Result<(), AuthError> = try {
-        sql.tx(|mut tx: sql.Tx| -> () {
-            provide { sql.InTx(tx.id()) } {
-                delete_rows_for_user(
-                    config.clone(),
-                    "session".clone(),
-                    "userId".clone(),
-                    session_user_bind.clone(),
-                )?
-                delete_rows_for_user(
-                    config.clone(),
-                    "account".clone(),
-                    "userId".clone(),
-                    account_user_bind.clone(),
-                )?
-                delete_rows_for_user(
-                    config.clone(),
-                    "user".clone(),
-                    "id".clone(),
-                    user_bind.clone(),
-                )?
-                match find_user_by_id_with_config(config.clone(), user_id.clone())? {
-                    .Some(_) => fail delete_user_failed(),
-                    .None => (),
+    let attempt: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+        let plans: Vec<OAuthLogoutPlan> =
+            sql.tx(|mut tx: sql.Tx| -> Vec<OAuthLogoutPlan> {
+                provide { sql.InTx(tx.id()) } {
+                    let captured: Vec<OAuthLogoutPlan> =
+                        oauth_token_capture_revoke_sessions_by_user_in_tx(
+                            config.clone(),
+                            user_id.clone(),
+                        )?
+                    delete_rows_for_user(
+                        config.clone(),
+                        "session".clone(),
+                        "userId".clone(),
+                        session_user_bind.clone(),
+                    )?
+                    delete_rows_for_user(
+                        config.clone(),
+                        "account".clone(),
+                        "userId".clone(),
+                        account_user_bind.clone(),
+                    )?
+                    delete_rows_for_user(
+                        config.clone(),
+                        "user".clone(),
+                        "id".clone(),
+                        user_bind.clone(),
+                    )?
+                    match find_user_by_id_with_config(config.clone(), user_id.clone())? {
+                        .Some(_) => fail delete_user_failed(),
+                        .None => (),
+                    }
+                    captured
                 }
-            }
-        })?
-        Result.Ok(())
+            })?
+        Result.Ok(plans)
     } catch {
         AuthError { cause, status, code, message } => Result.Err(AuthError {
             cause: cause,
@@ -2292,11 +2318,11 @@ pub fn delete_user_with_config(
         _ => Result.Err(storage_error()),
     }
     match attempt {
-        .Ok(()) => (),
+        .Ok(value) => value,
         .Err(err) => fail err,
     }
 }
 
-pub fn delete_user(user_id: str) -> () needs { sql.Db } fails { AuthError } {
+pub fn delete_user(user_id: str) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
     delete_user_with_config(Config.default(), user_id)?
 }

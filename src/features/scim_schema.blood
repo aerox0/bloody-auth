@@ -1,0 +1,1895 @@
+namespace bloody_auth
+
+// SCIM 2.0 resource validation, canonical User profile normalization, null
+// attribute stripping, case-insensitive attribute names and Entra ingress
+// compatibility normalization.
+
+@derive(Eq)
+pub struct ScimValidationError {
+    pub detail: str,
+    pub scim_type: str,
+}
+
+pub fn scim_invalid(detail: str) -> ScimValidationError {
+    ScimValidationError {
+        detail: detail.clone(),
+        scim_type: "invalidValue".clone(),
+    }
+}
+
+pub fn scim_invalid_syntax(detail: str) -> ScimValidationError {
+    ScimValidationError {
+        detail: detail.clone(),
+        scim_type: "invalidSyntax".clone(),
+    }
+}
+
+pub fn scim_invalid_path(detail: str) -> ScimValidationError {
+    ScimValidationError {
+        detail: detail.clone(),
+        scim_type: "invalidPath".clone(),
+    }
+}
+
+pub fn scim_mutability_error(detail: str) -> ScimValidationError {
+    ScimValidationError {
+        detail: detail.clone(),
+        scim_type: "mutability".clone(),
+    }
+}
+
+pub fn scim_no_target_error(detail: str) -> ScimValidationError {
+    ScimValidationError {
+        detail: detail.clone(),
+        scim_type: "noTarget".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// std.json.Value object helpers
+// ---------------------------------------------------------------------------
+
+pub fn scim_obj_set(value: std.json.Value, key: str, entry: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let mut_replaced: bool = false
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    std.buf.push(mut out_keys, key.clone())
+                    std.buf.push(mut out_values, entry.clone())
+                    mut_replaced = true
+                } else {
+                    std.buf.push(mut out_keys, keys[i].clone())
+                    std.buf.push(mut out_values, values[i].clone())
+                }
+                i += 1u64
+            }
+            if !mut_replaced {
+                std.buf.push(mut out_keys, key.clone())
+                std.buf.push(mut out_values, entry.clone())
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            std.buf.push(mut out_keys, key.clone())
+            std.buf.push(mut out_values, entry.clone())
+            .Object { keys: out_keys, values: out_values }
+        },
+    }
+}
+
+pub fn scim_obj_remove(value: std.json.Value, key: str) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] != key {
+                    std.buf.push(mut out_keys, keys[i].clone())
+                    std.buf.push(mut out_values, values[i].clone())
+                }
+                i += 1u64
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        _ => value.clone(),
+    }
+}
+
+pub fn scim_obj_is_empty(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, .. } => keys.len() == 0u64,
+        _ => false,
+    }
+}
+
+pub fn scim_obj_keys(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match value {
+        .Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                out.push(keys[i].clone())
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn scim_obj_entries(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn scim_value_kind(value: std.json.Value) -> str {
+    match value {
+        .Null => "null".clone(),
+        .Bool { .. } => "boolean".clone(),
+        .Number { .. } => "number".clone(),
+        .Str { .. } => "string".clone(),
+        .List { .. } => "array".clone(),
+        .Object { .. } => "object".clone(),
+    }
+}
+
+pub fn scim_is_email(value: str) -> bool {
+    if value.is_empty() || value.len > 254u64 {
+        return false
+    }
+    let at: i64 = -1i64
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        if b == 64u8 {
+            if at >= 0i64 {
+                return false
+            }
+            at = i.to_i64()
+        }
+        i += 1u64
+    }
+    if at <= 0i64 {
+        return false
+    }
+    let at_u: u64 = at.to_u64()
+    let domain: str = value[at_u + 1u64..value.len].clone()
+    if domain.is_empty() || domain.starts_with(".".clone()) || domain.ends_with(".".clone())
+        || !domain.contains(".".clone())
+    {
+        return false
+    }
+    let local: str = value[0u64..at_u].clone()
+    if local.starts_with(".".clone()) || local.ends_with(".".clone())
+        || local.contains("..".clone())
+    {
+        return false
+    }
+    true
+}
+
+pub fn scim_read_scalar_string(
+    value: std.json.Value,
+    max_len: u64,
+    trim: bool,
+) -> Option<str> {
+    let scalar: std.json.Value = match value {
+        .List { items } if items.len() == 1u64 => items[0].clone(),
+        other => other,
+    };
+    match scalar {
+        .Str { value } => {
+            let normalized: str = if trim { value.trim().clone() } else { value.clone() };
+            if normalized.is_empty() || normalized.len > max_len {
+                Option.None
+            } else {
+                Option.Some(normalized)
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn scim_normalize_email_type(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => {
+            let trimmed: str = text.trim().clone()
+            if trimmed.is_empty() {
+                Option.None
+            } else {
+                Option.Some(scim_ascii_lower(trimmed))
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical User profile
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ScimCanonicalEmail {
+    pub value: str,
+    pub primary: bool,
+    pub email_type: Option<str>,
+}
+
+@derive(Eq)
+pub struct ScimUserProfile {
+    pub user_name: str,
+    pub primary_email: str,
+    pub display_name: str,
+    pub formatted_name: str,
+    pub given_name: Option<str>,
+    pub family_name: Option<str>,
+    pub emails: Vec<ScimCanonicalEmail>,
+    pub attributes_json: str,
+    pub external_id: Option<str>,
+    pub active: bool,
+}
+
+pub fn scim_email_tuple_key(email: ScimCanonicalEmail) -> str {
+    let type_text: str = match email.email_type {
+        .Some(value) => json_quote(value),
+        .None => "null".clone(),
+    };
+    "[${type_text},${json_quote(scim_ascii_lower(email.value.trim().clone()))}]"
+}
+
+pub fn scim_normalize_emails(
+    user_name: str,
+    emails: Vec<ScimCanonicalEmail>,
+) -> Vec<ScimCanonicalEmail> {
+    let normalized: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+    for email in emails {
+        normalized.push(ScimCanonicalEmail {
+            value: scim_ascii_lower(email.value.trim().clone()),
+            primary: email.primary,
+            email_type: scim_normalize_email_type(email.email_type),
+        })
+    }
+    if normalized.len() == 0u64 {
+        normalized.push(ScimCanonicalEmail {
+            value: scim_ascii_lower(user_name.trim().clone()),
+            primary: true,
+            email_type: Option.None,
+        })
+        return normalized
+    }
+    let mut_explicit: i64 = -1i64
+    let mut_work: i64 = -1i64
+    let i: u64 = 0u64
+    while i < normalized.len() {
+        if normalized[i].primary && mut_explicit < 0i64 {
+            mut_explicit = i.to_i64()
+        }
+        if normalized[i].email_type == Option.Some("work".clone()) && mut_work < 0i64 {
+            mut_work = i.to_i64()
+        }
+        i += 1u64
+    }
+    let primary_index: i64 = if mut_explicit >= 0i64 {
+        mut_explicit
+    } else if mut_work >= 0i64 {
+        mut_work
+    } else {
+        0i64
+    };
+    let out: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+    let j: u64 = 0u64
+    while j < normalized.len() {
+        out.push(ScimCanonicalEmail {
+            value: normalized[j].value.clone(),
+            primary: j.to_i64() == primary_index,
+            email_type: normalized[j].email_type.clone(),
+        })
+        j += 1u64
+    }
+    out
+}
+
+pub fn scim_email_json(email: ScimCanonicalEmail) -> str {
+    let mut_out: str = "{}".clone()
+    mut_out = scim_json_object_set(mut_out, "value".clone(), json_quote(email.value))
+    mut_out = scim_json_object_set(mut_out, "primary".clone(), scim_json_opt_bool(Option.Some(email.primary)))
+    match email.email_type {
+        .Some(kind) => mut_out = scim_json_object_set(mut_out, "type".clone(), json_quote(kind)),
+        .None => (),
+    }
+    mut_out
+}
+
+pub fn scim_emails_json(emails: Vec<ScimCanonicalEmail>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < emails.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(scim_email_json(emails[i].clone()))
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn scim_emails_serialized(emails: Vec<ScimCanonicalEmail>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < emails.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let entry: str = "{\"value\":${json_quote(emails[i].value.clone())}"
+        out.push(entry)
+        match emails[i].email_type.clone() {
+            .Some(kind) => out.push(",\"type\":${json_quote(kind)}"),
+            .None => (),
+        }
+        if emails[i].primary {
+            out.push(",\"primary\":true")
+        }
+        out.push("}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn scim_email_value_token(email: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    parts.push("scim-email-value".clone())
+    parts.push(scim_ascii_lower(email.trim().clone()))
+    scim_scoped_key(parts)
+}
+
+pub fn scim_email_value_index(emails: Vec<ScimCanonicalEmail>, type_filter: Option<str>) -> str {
+    let tokens: Vec<str> = Vec.new<str>()
+    for email in emails {
+        let include: bool = match type_filter.clone() {
+            .None => true,
+            .Some(kind) => email.email_type == Option.Some(kind.clone()),
+        };
+        if include {
+            let token: str = scim_email_value_token(email.value.clone())
+            if !tokens.contains(token.clone()) {
+                tokens.push(token)
+            }
+        }
+    }
+    tokens.sort()
+    let out: str = "|"
+    for token in tokens {
+        out.push(token)
+        out.push("|")
+    }
+    out
+}
+
+pub fn scim_user_attributes_from_profile(
+    schemas: Vec<str>,
+    formatted_name: str,
+    given_name: Option<str>,
+    family_name: Option<str>,
+    middle_name: Option<str>,
+    honorific_prefix: Option<str>,
+    honorific_suffix: Option<str>,
+    emails: Vec<ScimCanonicalEmail>,
+    title: Option<str>,
+    user_type: Option<str>,
+    preferred_language: Option<str>,
+    locale: Option<str>,
+    timezone: Option<str>,
+    phone_numbers: Option<std.json.Value>,
+    addresses: Option<std.json.Value>,
+    roles: Option<std.json.Value>,
+    entitlements: Option<std.json.Value>,
+    enterprise: Option<std.json.Value>,
+) -> str {
+    let mut_out: str = "{}".clone()
+    mut_out = scim_json_object_set(mut_out, "schemas".clone(), scim_string_array_json(schemas))
+    let mut_name: str = "{}".clone()
+    mut_name = scim_json_object_set(mut_name, "formatted".clone(), json_quote(formatted_name))
+    match given_name.clone() {
+        .Some(value) => mut_name = scim_json_object_set(mut_name, "givenName".clone(), json_quote(value)),
+        .None => (),
+    }
+    match family_name.clone() {
+        .Some(value) => mut_name = scim_json_object_set(mut_name, "familyName".clone(), json_quote(value)),
+        .None => (),
+    }
+    match middle_name.clone() {
+        .Some(value) => mut_name = scim_json_object_set(mut_name, "middleName".clone(), json_quote(value)),
+        .None => (),
+    }
+    match honorific_prefix.clone() {
+        .Some(value) => mut_name = scim_json_object_set(mut_name, "honorificPrefix".clone(), json_quote(value)),
+        .None => (),
+    }
+    match honorific_suffix.clone() {
+        .Some(value) => mut_name = scim_json_object_set(mut_name, "honorificSuffix".clone(), json_quote(value)),
+        .None => (),
+    }
+    mut_out = scim_json_object_set(mut_out, "name".clone(), mut_name)
+    mut_out = scim_json_object_set(mut_out, "emails".clone(), scim_emails_serialized(emails))
+    match title {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "title".clone(), json_quote(value)),
+        .None => (),
+    }
+    match user_type {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "userType".clone(), json_quote(value)),
+        .None => (),
+    }
+    match preferred_language {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "preferredLanguage".clone(), json_quote(value)),
+        .None => (),
+    }
+    match locale {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "locale".clone(), json_quote(value)),
+        .None => (),
+    }
+    match timezone {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "timezone".clone(), json_quote(value)),
+        .None => (),
+    }
+    match phone_numbers {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "phoneNumbers".clone(), value.encode()),
+        .None => (),
+    }
+    match addresses {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "addresses".clone(), value.encode()),
+        .None => (),
+    }
+    match roles {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "roles".clone(), value.encode()),
+        .None => (),
+    }
+    match entitlements {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, "entitlements".clone(), value.encode()),
+        .None => (),
+    }
+    match enterprise {
+        .Some(value) => mut_out = scim_json_object_set(mut_out, SCIM_ENTERPRISE_USER_SCHEMA.clone(), value.encode()),
+        .None => (),
+    }
+    mut_out
+}
+
+pub fn scim_canonical_stored_attributes_json(attributes_json: str) -> str {
+    match scim_json_parse(attributes_json.clone()) {
+        .Some(value) if scim_json_is_object(value.clone()) => {
+            match scim_json_field(value.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone()) {
+                .Some(enterprise) => {
+                    let removed: std.json.Value =
+                        scim_obj_remove(value, SCIM_ENTERPRISE_USER_SCHEMA.clone())
+                    let moved: std.json.Value = scim_obj_set(removed, "enterprise".clone(), enterprise)
+                    moved.encode()
+                },
+                .None => attributes_json.clone(),
+            }
+        },
+        _ => attributes_json.clone(),
+    }
+}
+
+pub fn scim_expand_stored_attributes_value(value: std.json.Value) -> std.json.Value {
+    if !scim_json_is_object(value.clone()) {
+        return value.clone()
+    }
+    if scim_json_field(value.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone()) is Option.Some { .. } {
+        return value.clone()
+    }
+    match scim_json_field(value.clone(), "enterprise".clone()) {
+        .Some(enterprise) => {
+            let removed: std.json.Value = scim_obj_remove(value, "enterprise".clone())
+            scim_obj_set(removed, SCIM_ENTERPRISE_USER_SCHEMA.clone(), enterprise)
+        },
+        .None => value.clone(),
+    }
+}
+
+pub fn scim_parse_emails_value(
+    value: std.json.Value,
+) -> Result<Vec<ScimCanonicalEmail>, ScimValidationError> {
+    let items: Vec<std.json.Value> = match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        },
+        _ => return Result.Err(scim_invalid("emails must be an array")),
+    };
+    if items.len() > SCIM_MAX_MULTI_VALUE_COUNT {
+        return Result.Err(scim_invalid("emails: Too big: expected array to have <=20 items"))
+    }
+    let emails: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+    let seen_types: Vec<str> = Vec.new<str>()
+    let seen_tuples: Vec<str> = Vec.new<str>()
+    let mut_primary_count: u64 = 0u64
+    for item in items {
+        match item {
+            .Object { .. } => (),
+            _ => return Result.Err(scim_invalid("emails entries must be objects")),
+        }
+        let value_text: str = match scim_json_field(item.clone(), "value".clone()) {
+            .Some(.Str { value }) => value,
+            _ => return Result.Err(scim_invalid("emails.value must be an email")),
+        };
+        if !scim_is_email(value_text.clone()) {
+            return Result.Err(scim_invalid("emails.value must be an email"))
+        }
+        let primary: bool = match scim_json_field(item.clone(), "primary".clone()) {
+            .None => false,
+            .Some(.Bool { value }) => value,
+            .Some(_) => return Result.Err(scim_invalid("emails.primary must be a boolean")),
+        };
+        let email_type: Option<str> = match scim_json_field(item.clone(), "type".clone()) {
+            .None => Option.None,
+            .Some(.Str { value }) => {
+                let trimmed: str = value.trim().clone()
+                if trimmed.is_empty() || trimmed.len > 256u64 {
+                    return Result.Err(scim_invalid("emails.type must be a non-empty string"))
+                }
+                Option.Some(scim_ascii_lower(trimmed))
+            },
+            .Some(_) => return Result.Err(scim_invalid("emails.type must be a string")),
+        };
+        if primary {
+            mut_primary_count += 1u64
+        }
+        match email_type.clone() {
+            .Some(kind) => if seen_types.contains(kind.clone()) {
+                return Result.Err(scim_invalid("emails cannot contain duplicate defined types"))
+            } else {
+                seen_types.push(kind)
+            },
+            .None => (),
+        }
+        let email: ScimCanonicalEmail = ScimCanonicalEmail {
+            value: value_text,
+            primary: primary,
+            email_type: email_type,
+        };
+        let tuple_key: str = scim_email_tuple_key(email.clone())
+        if seen_tuples.contains(tuple_key.clone()) {
+            return Result.Err(scim_invalid("emails cannot contain duplicate type and value pairs"))
+        }
+        seen_tuples.push(tuple_key)
+        emails.push(email)
+    }
+    if mut_primary_count > 1u64 {
+        return Result.Err(scim_invalid("emails cannot contain multiple primary values"))
+    }
+    Result.Ok(emails)
+}
+
+pub fn scim_normalize_multi_typed_array(
+    field: str,
+    value: std.json.Value,
+    max_items: u64,
+    value_key: str,
+    value_max: u64,
+    has_display: bool,
+    require_address_value: bool,
+) -> Result<std.json.Value, ScimValidationError> {
+    let items: Vec<std.json.Value> = match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        },
+        _ => return Result.Err(scim_invalid("${field} must be an array")),
+    };
+    if items.len() > max_items {
+        return Result.Err(scim_invalid("${field}: Too big: expected array to have <=${max_items} items"))
+    }
+    let seen_types: Vec<str> = Vec.new<str>()
+    let mut_primary_count: u64 = 0u64
+    let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        match item {
+            .Object { .. } => (),
+            _ => return Result.Err(scim_invalid("${field} entries must be objects")),
+        }
+        let mut_entry: str = "{}".clone()
+        let mut_has_value: bool = false
+        let mut_has_address_value: bool = false
+        let keys: Vec<str> = scim_obj_keys(item.clone())
+        let values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for (_, entry_value) in scim_obj_entries(item.clone()) {
+            values.push(entry_value.clone())
+        }
+        let mut_i: u64 = 0u64
+        while mut_i < keys.len() && mut_i < values.len() {
+            let key: str = keys[mut_i].clone()
+            let raw: std.json.Value = values[mut_i].clone()
+            let lower: str = scim_ascii_lower(key.clone())
+            if lower == value_key {
+                let text: str = match scim_read_scalar_string(raw.clone(), value_max, true) {
+                    .Some(value) => value,
+                    .None => return Result.Err(scim_invalid("${field}.${key} must be a non-empty string")),
+                };
+                mut_entry = scim_json_object_set(mut_entry, key.clone(), json_quote(text))
+                mut_has_value = true
+                mut_has_address_value = true
+            } else if lower == "type" {
+                match raw {
+                    .Str { value } => {
+                        let trimmed: str = value.trim().clone()
+                        if trimmed.is_empty() || trimmed.len > 256u64 {
+                            return Result.Err(scim_invalid("${field}.type must be a non-empty string"))
+                        }
+                        let lower_type: str = scim_ascii_lower(trimmed)
+                        if seen_types.contains(lower_type.clone()) {
+                            return Result.Err(scim_invalid("${field} cannot contain duplicate defined types"))
+                        }
+                        seen_types.push(lower_type.clone())
+                        mut_entry = scim_json_object_set(mut_entry, "type".clone(), json_quote(lower_type))
+                    },
+                    _ => return Result.Err(scim_invalid("${field}.type must be a string")),
+                }
+            } else if lower == "primary" {
+                match raw {
+                    .Bool { value } => {
+                        if value {
+                            mut_primary_count += 1u64
+                        }
+                        mut_entry = scim_json_object_set(mut_entry, "primary".clone(), if value { "true".clone() } else { "false".clone() })
+                    },
+                    _ => return Result.Err(scim_invalid("${field}.primary must be a boolean")),
+                }
+            } else if lower == "display" && has_display {
+                match scim_read_scalar_string(raw.clone(), 1024u64, true) {
+                    .Some(value) => mut_entry = scim_json_object_set(mut_entry, "display".clone(), json_quote(value)),
+                    .None => return Result.Err(scim_invalid("${field}.display must be a non-empty string")),
+                }
+            } else if require_address_value && (lower == "formatted" || lower == "streetaddress") {
+                match scim_read_scalar_string(raw.clone(), 1024u64, true) {
+                    .Some(value) => {
+                        mut_has_address_value = true
+                        mut_entry = scim_json_object_set(mut_entry, key.clone(), json_quote(value))
+                    },
+                    .None => return Result.Err(scim_invalid("${field}.${key} must be a non-empty string")),
+                }
+            } else if require_address_value
+                && (lower == "locality" || lower == "region" || lower == "postalcode" || lower == "country")
+            {
+                match scim_read_scalar_string(raw.clone(), 256u64, true) {
+                    .Some(value) => {
+                        mut_has_address_value = true
+                        mut_entry = scim_json_object_set(mut_entry, key.clone(), json_quote(value))
+                    },
+                    .None => return Result.Err(scim_invalid("${field}.${key} must be a non-empty string")),
+                }
+            }
+            mut_i += 1u64
+        }
+        if !require_address_value && !mut_has_value {
+            return Result.Err(scim_invalid("${field}.${value_key} must be a non-empty string"))
+        }
+        if require_address_value && !mut_has_address_value {
+            return Result.Err(scim_invalid("addresses must contain at least one address value"))
+        }
+        std.buf.push(mut out_items, std.json.Value.parse(mut_entry.clone()) ?? std.json.Value.Null)
+    }
+    if mut_primary_count > 1u64 {
+        return Result.Err(scim_invalid("${field} cannot contain multiple primary values"))
+    }
+    Result.Ok(std.json.Value.List { items: out_items })
+}
+
+pub fn scim_parse_manager(
+    value: std.json.Value,
+) -> Result<Option<std.json.Value>, ScimValidationError> {
+    match value {
+        .Str { value: text } => {
+            let trimmed: str = text.trim().clone()
+            if trimmed.is_empty() || trimmed.len > 256u64 {
+                return Result.Err(scim_invalid("manager must be a non-empty string"))
+            }
+            let out: str = "{\"value\":${json_quote(trimmed)}}"
+            return Result.Ok(Option.Some(std.json.Value.parse(out) ?? std.json.Value.Null))
+        },
+        .List { items } => {
+            if items.len() != 1u64 {
+                return Result.Err(scim_invalid("manager array must contain one value"))
+            }
+            return scim_parse_manager(items[0].clone())
+        },
+        .Object { .. } => {
+            let mut_value: Option<str> = Option.None
+            let mut_ref: Option<str> = Option.None
+            match scim_json_field(value.clone(), "value".clone()) {
+                .None => (),
+                .Some(raw) => match scim_read_scalar_string(raw, 256u64, true) {
+                    .Some(text) => mut_value = Option.Some(text),
+                    .None => return Result.Err(scim_invalid("manager.value must be a non-empty string")),
+                },
+            }
+            match scim_json_field(value.clone(), "$$ref".clone()) {
+                .None => (),
+                .Some(raw) => match scim_read_scalar_string(raw, 2048u64, true) {
+                    .Some(text) => mut_ref = Option.Some(text),
+                    .None => return Result.Err(scim_invalid("manager.$$ref must be a non-empty string")),
+                },
+            }
+            match mut_value.clone() {
+                .Some(text) => {
+                    let mut_built: str = "{}".clone()
+                    mut_built = scim_json_object_set(mut_built, "value".clone(), json_quote(text))
+                    match mut_ref {
+                        .Some(reference) => {
+                            mut_built = scim_json_object_set(mut_built, "$$ref".clone(), json_quote(reference))
+                            return Result.Ok(Option.Some(std.json.Value.parse(mut_built) ?? std.json.Value.Null))
+                        },
+                        .None => return Result.Ok(Option.Some(std.json.Value.parse(mut_built) ?? std.json.Value.Null)),
+                    }
+                },
+                .None => match mut_ref {
+                    .Some(reference) => {
+                        let mut_built: str = "{}".clone()
+                        mut_built = scim_json_object_set(mut_built, "$$ref".clone(), json_quote(reference))
+                        return Result.Ok(Option.Some(std.json.Value.parse(mut_built) ?? std.json.Value.Null))
+                    },
+                    .None => return Result.Ok(Option.None),
+                },
+            }
+        },
+        _ => Result.Err(scim_invalid("manager must be a string or object")),
+    }
+}
+
+pub fn scim_parse_enterprise_input(
+    value: std.json.Value,
+) -> Result<std.json.Value, ScimValidationError> {
+    match value {
+        .Object { .. } => (),
+        _ => return Result.Err(scim_invalid("enterprise user extension must be an object")),
+    }
+    let mut_out: str = "{}".clone()
+    let short_fields: [str; 2] = ["employeeNumber".clone(), "costCenter".clone()]
+    let long_fields: [str; 3] = ["organization".clone(), "division".clone(), "department".clone()]
+    let keys: Vec<str> = scim_obj_keys(value.clone())
+    let entries: Vec<(str, std.json.Value)> = scim_obj_entries(value.clone())
+    for (key, raw) in entries {
+        let lower: str = scim_ascii_lower(key.clone())
+        let mut_matched: bool = false
+        for field in short_fields.clone() {
+            if scim_ascii_lower(field.clone()) == lower {
+                let text: str = match scim_read_scalar_string(raw.clone(), 256u64, true) {
+                    .Some(v) => v,
+                    .None => return Result.Err(scim_invalid("${field} must be a non-empty string")),
+                };
+                mut_out = scim_json_object_set(mut_out, field.clone(), json_quote(text))
+                mut_matched = true
+            }
+        }
+        for field in long_fields.clone() {
+            if scim_ascii_lower(field.clone()) == lower {
+                let text: str = match scim_read_scalar_string(raw.clone(), 1024u64, true) {
+                    .Some(v) => v,
+                    .None => return Result.Err(scim_invalid("${field} must be a non-empty string")),
+                };
+                mut_out = scim_json_object_set(mut_out, field.clone(), json_quote(text))
+                mut_matched = true
+            }
+        }
+        if lower == "manager" {
+            let parsed: Option<std.json.Value> = scim_parse_manager(raw.clone())?
+            match parsed {
+                .Some(manager) => mut_out = scim_json_object_set(mut_out, "manager".clone(), manager.encode()),
+                .None => (),
+            }
+            mut_matched = true
+        }
+        let _ = mut_matched
+        let _ = key
+    }
+    Result.Ok(std.json.Value.parse(mut_out) ?? std.json.Value.Null)
+}
+
+pub fn scim_normalize_user_input(
+    root: std.json.Value,
+) -> Result<ScimUserProfile, ScimValidationError> {
+    match root {
+        .Object { .. } => (),
+        _ => return Result.Err(scim_invalid("[body] Invalid input: expected object, received ${scim_value_kind(root)}")),
+    }
+    // schemas
+    let schemas_raw: Vec<std.json.Value> = match scim_json_array(root.clone(), "schemas".clone()) {
+        .Some(items) => items,
+        .None => return Result.Err(scim_invalid("schemas: Invalid input: expected array")),
+    };
+    if schemas_raw.len() == 0u64 || schemas_raw.len() > 2u64 {
+        return Result.Err(scim_invalid("schemas must contain 1 to 2 supported schemas"))
+    }
+    let mut_has_core: bool = false
+    let mut_has_enterprise: bool = false
+    let mut_seen_schemas: Vec<str> = Vec.new<str>()
+    for item in schemas_raw {
+        let text: str = match item {
+            .Str { value } => value,
+            _ => return Result.Err(scim_invalid("schemas entries must be strings")),
+        };
+        if text != SCIM_USER_SCHEMA && text != SCIM_ENTERPRISE_USER_SCHEMA {
+            return Result.Err(scim_invalid("Unsupported SCIM User schema ${text}"))
+        }
+        if mut_seen_schemas.contains(text.clone()) {
+            return Result.Err(scim_invalid("SCIM User schema ${text} must not be duplicated"))
+        }
+        mut_seen_schemas.push(text.clone())
+        if text == SCIM_USER_SCHEMA {
+            mut_has_core = true
+        } else {
+            mut_has_enterprise = true
+        }
+    }
+    if !mut_has_core {
+        return Result.Err(scim_invalid("schemas must contain ${SCIM_USER_SCHEMA}"))
+    }
+    let schemas: Vec<str> = Vec.new<str>()
+    schemas.push(SCIM_USER_SCHEMA.clone())
+    if mut_has_enterprise {
+        schemas.push(SCIM_ENTERPRISE_USER_SCHEMA.clone())
+    }
+    // userName
+    let user_name: str = match scim_json_field(root.clone(), "userName".clone()) {
+        .Some(.Str { value }) => {
+            let trimmed: str = value.trim().clone()
+            if trimmed.is_empty() || trimmed.len > 512u64 {
+                return Result.Err(scim_invalid("userName must contain between 1 and 512 characters"))
+            }
+            trimmed
+        },
+        .Some(other) => return Result.Err(scim_invalid("userName: Invalid input: expected string, received ${scim_value_kind(other)}")),
+        .None => return Result.Err(scim_invalid("userName: Invalid input: expected string, received undefined")),
+    };
+    // externalId
+    let external_id: Option<str> = match scim_json_field(root.clone(), "externalId".clone()) {
+        .None => Option.None,
+        .Some(raw) => match scim_read_scalar_string(raw, 1024u64, true) {
+            .Some(value) => Option.Some(value),
+            .None => return Result.Err(scim_invalid("externalId must be a non-empty string")),
+        },
+    };
+    // displayName
+    let input_display_name: Option<str> = match scim_json_field(root.clone(), "displayName".clone()) {
+        .None => Option.None,
+        .Some(raw) => match scim_read_scalar_string(raw, 1024u64, true) {
+            .Some(value) => Option.Some(value),
+            .None => return Result.Err(scim_invalid("displayName must be a non-empty string")),
+        },
+    };
+    // name
+    let mut_given: Option<str> = Option.None
+    let mut_family: Option<str> = Option.None
+    let mut_middle: Option<str> = Option.None
+    let mut_prefix: Option<str> = Option.None
+    let mut_suffix: Option<str> = Option.None
+    let mut_input_formatted: Option<str> = Option.None
+    match scim_json_field(root.clone(), "name".clone()) {
+        .None => (),
+        .Some(raw) => match raw {
+            .Object { .. } => {
+                let entries: Vec<(str, std.json.Value)> = scim_obj_entries(raw.clone())
+                for (key, value) in entries {
+                    let lower: str = scim_ascii_lower(key.clone())
+                    let max_len: u64 = if lower == "formatted" { 1024u64 } else { 256u64 }
+                    let text: str = match scim_read_scalar_string(value, max_len, true) {
+                        .Some(v) => v,
+                        .None => return Result.Err(scim_invalid("name.${key} must be a non-empty string")),
+                    };
+                    if lower == "formatted" {
+                        mut_input_formatted = Option.Some(text)
+                    } else if lower == "givenname" {
+                        mut_given = Option.Some(text)
+                    } else if lower == "familyname" {
+                        mut_family = Option.Some(text)
+                    } else if lower == "middlename" {
+                        mut_middle = Option.Some(text)
+                    } else if lower == "honorificprefix" {
+                        mut_prefix = Option.Some(text)
+                    } else if lower == "honorificsuffix" {
+                        mut_suffix = Option.Some(text)
+                    }
+                }
+            },
+            _ => return Result.Err(scim_invalid("name must be an object")),
+        },
+    }
+    // emails
+    let mut_raw_emails: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+    match scim_json_field(root.clone(), "emails".clone()) {
+        .None => (),
+        .Some(raw) => {
+            mut_raw_emails = scim_parse_emails_value(raw)?
+        },
+    }
+    if mut_raw_emails.len() == 0u64 && !scim_is_email(user_name.clone()) {
+        return Result.Err(scim_invalid("emails must contain an email when userName is not an email address"))
+    }
+    let emails: Vec<ScimCanonicalEmail> = scim_normalize_emails(user_name.clone(), mut_raw_emails)
+    let mut_primary_email: str = user_name.clone()
+    for email in emails.clone() {
+        if email.primary {
+            mut_primary_email = email.value.clone()
+        }
+    }
+    // single-valued strings
+    let mut_title: Option<str> = Option.None
+    let mut_user_type: Option<str> = Option.None
+    let mut_preferred: Option<str> = Option.None
+    let mut_locale: Option<str> = Option.None
+    let mut_timezone: Option<str> = Option.None
+    for (field, max_len) in [
+        ("title".clone(), 1024u64),
+        ("userType".clone(), 256u64),
+        ("preferredLanguage".clone(), 256u64),
+        ("locale".clone(), 256u64),
+        ("timezone".clone(), 256u64),
+    ] {
+        match scim_json_field(root.clone(), field.clone()) {
+            .None => (),
+            .Some(raw) => {
+                let text: str = match scim_read_scalar_string(raw, max_len, true) {
+                    .Some(v) => v,
+                    .None => return Result.Err(scim_invalid("${field} must be a non-empty string")),
+                };
+                if field == "title" {
+                    mut_title = Option.Some(text)
+                } else if field == "userType" {
+                    mut_user_type = Option.Some(text)
+                } else if field == "preferredLanguage" {
+                    mut_preferred = Option.Some(text)
+                } else if field == "locale" {
+                    mut_locale = Option.Some(text)
+                } else {
+                    mut_timezone = Option.Some(text)
+                }
+            },
+        }
+    }
+    // multi-valued attributes
+    let mut_phone_numbers: Option<std.json.Value> = Option.None
+    match scim_json_field(root.clone(), "phoneNumbers".clone()) {
+        .None => (),
+        .Some(raw) => {
+            mut_phone_numbers = Option.Some(scim_normalize_multi_typed_array(
+                "phoneNumbers".clone(),
+                raw,
+                SCIM_MAX_STRUCTURED_VALUE_COUNT,
+                "value".clone(),
+                1024u64,
+                false,
+                false,
+            )?)
+        },
+    }
+    let mut_addresses: Option<std.json.Value> = Option.None
+    match scim_json_field(root.clone(), "addresses".clone()) {
+        .None => (),
+        .Some(raw) => {
+            mut_addresses = Option.Some(scim_normalize_multi_typed_array(
+                "addresses".clone(),
+                raw,
+                SCIM_MAX_STRUCTURED_VALUE_COUNT,
+                "formatted".clone(),
+                1024u64,
+                false,
+                true,
+            )?)
+        },
+    }
+    let mut_roles: Option<std.json.Value> = Option.None
+    match scim_json_field(root.clone(), "roles".clone()) {
+        .None => (),
+        .Some(raw) => {
+            mut_roles = Option.Some(scim_normalize_multi_typed_array(
+                "roles".clone(),
+                raw,
+                SCIM_MAX_STRUCTURED_VALUE_COUNT,
+                "value".clone(),
+                1024u64,
+                true,
+                false,
+            )?)
+        },
+    }
+    let mut_entitlements: Option<std.json.Value> = Option.None
+    match scim_json_field(root.clone(), "entitlements".clone()) {
+        .None => (),
+        .Some(raw) => {
+            mut_entitlements = Option.Some(scim_normalize_multi_typed_array(
+                "entitlements".clone(),
+                raw,
+                SCIM_MAX_STRUCTURED_VALUE_COUNT,
+                "value".clone(),
+                1024u64,
+                true,
+                false,
+            )?)
+        },
+    }
+    // active
+    let mut_active: bool = true
+    match scim_json_field(root.clone(), "active".clone()) {
+        .None => (),
+        .Some(.Bool { value }) => mut_active = value,
+        .Some(other) => return Result.Err(scim_invalid("active: Invalid input: expected boolean, received ${scim_value_kind(other)}")),
+    }
+    // enterprise extension
+    let mut_enterprise: Option<std.json.Value> = Option.None
+    match scim_json_field(root.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone()) {
+        .None => (),
+        .Some(raw) => {
+            if !mut_has_enterprise {
+                return Result.Err(scim_invalid("The Enterprise User extension requires ${SCIM_ENTERPRISE_USER_SCHEMA} in schemas"))
+            }
+            mut_enterprise = Option.Some(scim_parse_enterprise_input(raw)?)
+        },
+    }
+    // serialized size bound
+    if root.encode().len > SCIM_MAX_SERIALIZED_USER_ATTRIBUTES_LENGTH {
+        return Result.Err(scim_invalid("SCIM User attributes exceed the supported serialized size"))
+    }
+    let mut_given_trim: Option<str> = match mut_given {
+        .Some(v) if !v.is_empty() => Option.Some(v),
+        _ => Option.None,
+    }
+    let mut_family_trim: Option<str> = match mut_family {
+        .Some(v) if !v.is_empty() => Option.Some(v),
+        _ => Option.None,
+    }
+    let mut_middle_trim: Option<str> = match mut_middle {
+        .Some(v) if !v.is_empty() => Option.Some(v),
+        _ => Option.None,
+    }
+    let mut_prefix_trim: Option<str> = match mut_prefix {
+        .Some(v) if !v.is_empty() => Option.Some(v),
+        _ => Option.None,
+    }
+    let mut_suffix_trim: Option<str> = match mut_suffix {
+        .Some(v) if !v.is_empty() => Option.Some(v),
+        _ => Option.None,
+    };
+    let mut_composed: str = ""
+    match mut_given_trim.clone() {
+        .Some(v) => mut_composed = v,
+        .None => (),
+    }
+    match mut_family_trim.clone() {
+        .Some(v) => {
+            if !mut_composed.is_empty() {
+                mut_composed.push(" ")
+            }
+            mut_composed.push(v)
+        },
+        .None => (),
+    }
+    let formatted_name: str = match mut_input_formatted.clone() {
+        .Some(v) => v,
+        .None => match input_display_name.clone() {
+            .Some(v) => v,
+            .None => if !mut_composed.is_empty() { mut_composed } else { mut_primary_email.clone() },
+        },
+    };
+    let display_name: str = match input_display_name.clone() {
+        .Some(v) => v,
+        .None => formatted_name.clone(),
+    };
+    let attributes_json: str = scim_user_attributes_from_profile(
+        schemas.clone(),
+        formatted_name.clone(),
+        mut_given_trim.clone(),
+        mut_family_trim.clone(),
+        mut_middle_trim.clone(),
+        mut_prefix_trim.clone(),
+        mut_suffix_trim.clone(),
+        emails.clone(),
+        mut_title.clone(),
+        mut_user_type.clone(),
+        mut_preferred.clone(),
+        mut_locale.clone(),
+        mut_timezone.clone(),
+        mut_phone_numbers.clone(),
+        mut_addresses.clone(),
+        mut_roles.clone(),
+        mut_entitlements.clone(),
+        mut_enterprise.clone(),
+    );
+    Result.Ok(ScimUserProfile {
+        user_name: user_name,
+        primary_email: mut_primary_email,
+        display_name: display_name,
+        formatted_name: formatted_name,
+        given_name: mut_given_trim,
+        family_name: mut_family_trim,
+        emails: emails,
+        attributes_json: attributes_json,
+        external_id: external_id,
+        active: mut_active,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Group input validation
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ScimGroupInput {
+    pub external_id: Option<str>,
+    pub display_name: str,
+    pub member_ids: Vec<str>,
+}
+
+pub fn scim_normalize_group_input(
+    root: std.json.Value,
+) -> Result<ScimGroupInput, ScimValidationError> {
+    match root {
+        .Object { .. } => (),
+        _ => return Result.Err(scim_invalid("[body] Invalid input: expected object, received ${scim_value_kind(root)}")),
+    }
+    let schemas: Vec<std.json.Value> = match scim_json_array(root.clone(), "schemas".clone()) {
+        .Some(items) => items,
+        .None => return Result.Err(scim_invalid("schemas must contain only the core SCIM Group schema")),
+    };
+    if schemas.len() != 1u64 {
+        return Result.Err(scim_invalid("schemas must contain only the core SCIM Group schema"))
+    }
+    match schemas[0].clone() {
+        .Str { value } if value == SCIM_GROUP_SCHEMA => (),
+        _ => return Result.Err(scim_invalid("schemas must contain only the core SCIM Group schema")),
+    }
+    let external_id: Option<str> = match scim_json_field(root.clone(), "externalId".clone()) {
+        .None => Option.None,
+        .Some(.Str { value }) => if value.is_empty() {
+            return Result.Err(scim_invalid("externalId must contain at least 1 character"))
+        } else {
+            Option.Some(value)
+        },
+        .Some(_) => return Result.Err(scim_invalid("externalId must be a string")),
+    };
+    let display_name: str = match scim_json_field(root.clone(), "displayName".clone()) {
+        .Some(.Str { value }) => {
+            let trimmed: str = value.trim().clone()
+            if trimmed.is_empty() {
+                return Result.Err(scim_invalid("displayName must contain at least 1 character"))
+            }
+            trimmed
+        },
+        .Some(other) => return Result.Err(scim_invalid("displayName: Invalid input: expected string, received ${scim_value_kind(other)}")),
+        .None => return Result.Err(scim_invalid("displayName: Invalid input: expected string, received undefined")),
+    };
+    let member_ids: Vec<str> = Vec.new<str>()
+    match scim_json_field(root.clone(), "members".clone()) {
+        .None => (),
+        .Some(.List { items }) => {
+            if items.len() > SCIM_MAX_GROUP_MEMBERS {
+                return Result.Err(scim_invalid("members: Too big: expected array to have <=1000 items"))
+            }
+            let mut_i: u64 = 0u64
+            while mut_i < items.len() {
+                match items[mut_i].clone() {
+                    .Object { .. } => (),
+                    _ => return Result.Err(scim_invalid("Group members must reference a SCIM User")),
+                }
+                let member_value: str = match scim_json_field(items[mut_i].clone(), "value".clone()) {
+                    .Some(.Str { value }) if !value.is_empty() => value,
+                    _ => return Result.Err(scim_invalid("Group members must reference a SCIM User")),
+                };
+                match scim_json_field(items[mut_i].clone(), "type".clone()) {
+                    .None => (),
+                    .Some(.Str { value }) => if scim_ascii_lower(value.trim().clone()) != "user" {
+                        return Result.Err(scim_invalid("Group members must reference a SCIM User"))
+                    },
+                    .Some(_) => return Result.Err(scim_invalid("Group members must reference a SCIM User")),
+                }
+                if member_value.trim().is_empty() {
+                    return Result.Err(scim_invalid("Group members must reference a SCIM User"))
+                }
+                if !member_ids.contains(member_value.clone()) {
+                    member_ids.push(member_value)
+                }
+                mut_i += 1u64
+            }
+        },
+        .Some(_) => return Result.Err(scim_invalid("members must be an array")),
+    }
+    Result.Ok(ScimGroupInput {
+        external_id: external_id,
+        display_name: display_name,
+        member_ids: member_ids,
+    })
+}
+
+pub fn scim_normalize_entra_group_schema(
+    body: std.json.Value,
+    enabled: bool,
+) -> Result<std.json.Value, ScimValidationError> {
+    match body {
+        .Object { .. } => (),
+        _ => return Result.Ok(body.clone()),
+    }
+    if scim_json_has_key(body.clone(), SCIM_LEGACY_ENTRA_GROUP_SCHEMA.clone()) {
+        return Result.Err(scim_invalid("The Microsoft Entra Group compatibility schema cannot contain attributes"))
+    }
+    let schemas_opt: Option<Vec<std.json.Value>> = scim_json_array(body.clone(), "schemas".clone())
+    match schemas_opt {
+        .None => Result.Ok(body.clone()),
+        .Some(items) => {
+            let mut_marker_count: u64 = 0u64
+            for item in items.clone() {
+                if item is .Str { value } && value == SCIM_LEGACY_ENTRA_GROUP_SCHEMA {
+                    mut_marker_count += 1u64
+                }
+            }
+            if mut_marker_count == 0u64 || !enabled {
+                return Result.Ok(body.clone())
+            }
+            if mut_marker_count != 1u64 {
+                return Result.Err(scim_invalid("The Microsoft Entra Group compatibility schema must not be duplicated"))
+            }
+            let filtered: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for item in items {
+                if item is .Str { value } && value == SCIM_LEGACY_ENTRA_GROUP_SCHEMA {
+                    continue
+                }
+                filtered.push(item.clone())
+            }
+            Result.Ok(scim_obj_set(body, "schemas".clone(), std.json.Value.List { items: {
+                let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for entry in filtered {
+                    std.buf.push(mut out, entry.clone())
+                }
+                out
+            } }))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Case-insensitive attribute names
+// ---------------------------------------------------------------------------
+
+pub fn scim_canonical_attr_name(kind: str, key: str) -> Option<str> {
+    let lower: str = scim_ascii_lower(key.clone())
+    if kind == "User" {
+        if lower == "schemas" {
+            return Option.Some("schemas".clone())
+        }
+        if lower == "id" {
+            return Option.Some("id".clone())
+        }
+        if lower == "externalid" {
+            return Option.Some("externalId".clone())
+        }
+        if lower == "meta" {
+            return Option.Some("meta".clone())
+        }
+        if lower == "username" {
+            return Option.Some("userName".clone())
+        }
+        if lower == "displayname" {
+            return Option.Some("displayName".clone())
+        }
+        if lower == "active" {
+            return Option.Some("active".clone())
+        }
+        if lower == "name" {
+            return Option.Some("name".clone())
+        }
+        if lower == "emails" {
+            return Option.Some("emails".clone())
+        }
+        if lower == "title" {
+            return Option.Some("title".clone())
+        }
+        if lower == "usertype" {
+            return Option.Some("userType".clone())
+        }
+        if lower == "preferredlanguage" {
+            return Option.Some("preferredLanguage".clone())
+        }
+        if lower == "locale" {
+            return Option.Some("locale".clone())
+        }
+        if lower == "timezone" {
+            return Option.Some("timezone".clone())
+        }
+        if lower == "phonenumbers" {
+            return Option.Some("phoneNumbers".clone())
+        }
+        if lower == "addresses" {
+            return Option.Some("addresses".clone())
+        }
+        if lower == "roles" {
+            return Option.Some("roles".clone())
+        }
+        if lower == "entitlements" {
+            return Option.Some("entitlements".clone())
+        }
+        let lower_enterprise: str = scim_ascii_lower(SCIM_ENTERPRISE_USER_SCHEMA.clone())
+        if lower == lower_enterprise {
+            return Option.Some(SCIM_ENTERPRISE_USER_SCHEMA.clone())
+        }
+        return Option.None
+    }
+    if kind == "Enterprise" {
+        let names: [str; 6] = [
+            "employeeNumber".clone(),
+            "costCenter".clone(),
+            "organization".clone(),
+            "division".clone(),
+            "department".clone(),
+            "manager".clone(),
+        ]
+        for name in names {
+            if scim_ascii_lower(name.clone()) == lower {
+                return Option.Some(name.clone())
+            }
+        }
+        if lower == "value" {
+            return Option.Some("value".clone())
+        }
+        if lower == "$$ref" {
+            return Option.Some("$$ref".clone())
+        }
+        if lower == "displayname" {
+            return Option.Some("displayName".clone())
+        }
+        return Option.None
+    }
+    if kind == "Group" {
+        if lower == "schemas" {
+            return Option.Some("schemas".clone())
+        }
+        if lower == "id" {
+            return Option.Some("id".clone())
+        }
+        if lower == "externalid" {
+            return Option.Some("externalId".clone())
+        }
+        if lower == "meta" {
+            return Option.Some("meta".clone())
+        }
+        if lower == "displayname" {
+            return Option.Some("displayName".clone())
+        }
+        if lower == "members" {
+            return Option.Some("members".clone())
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+pub fn scim_canonical_sub_attr_name(kind: str, attribute: str, key: str) -> Option<str> {
+    let lower_attr: str = scim_ascii_lower(attribute.clone())
+    let lower_key: str = scim_ascii_lower(key.clone())
+    if kind == "User" || kind == "Group" {
+        if lower_attr == "name" {
+            let names: [str; 6] = [
+                "formatted".clone(),
+                "givenName".clone(),
+                "familyName".clone(),
+                "middleName".clone(),
+                "honorificPrefix".clone(),
+                "honorificSuffix".clone(),
+            ]
+            for name in names {
+                if scim_ascii_lower(name.clone()) == lower_key {
+                    return Option.Some(name.clone())
+                }
+            }
+        }
+        if lower_attr == "emails" || lower_attr == "phonenumbers" || lower_attr == "roles" || lower_attr == "entitlements" {
+            let names: [str; 4] = ["value".clone(), "type".clone(), "primary".clone(), "display".clone()]
+            for name in names {
+                if scim_ascii_lower(name.clone()) == lower_key {
+                    return Option.Some(name.clone())
+                }
+            }
+        }
+        if lower_attr == "addresses" {
+            let names: [str; 8] = [
+                "formatted".clone(),
+                "streetAddress".clone(),
+                "locality".clone(),
+                "region".clone(),
+                "postalCode".clone(),
+                "country".clone(),
+                "type".clone(),
+                "primary".clone(),
+            ]
+            for name in names {
+                if scim_ascii_lower(name.clone()) == lower_key {
+                    return Option.Some(name.clone())
+                }
+            }
+        }
+        if lower_attr == "members" {
+            let names: [str; 4] = ["value".clone(), "$$ref".clone(), "display".clone(), "type".clone()]
+            for name in names {
+                if scim_ascii_lower(name.clone()) == lower_key {
+                    return Option.Some(name.clone())
+                }
+            }
+        }
+    }
+    if kind == "Enterprise" || kind == "User" {
+        if lower_attr == "manager" {
+            let names: [str; 3] = ["value".clone(), "$$ref".clone(), "displayName".clone()]
+            for name in names {
+                if scim_ascii_lower(name.clone()) == lower_key {
+                    return Option.Some(name.clone())
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn scim_canonicalize_complex(
+    value: std.json.Value,
+    kind: str,
+    attribute: str,
+) -> Result<std.json.Value, ScimValidationError> {
+    match value {
+        .Object { .. } => scim_canonicalize_record(value, kind, attribute),
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Object { .. } => {
+                        let canonical: std.json.Value =
+                            scim_canonicalize_record(items[i].clone(), kind.clone(), attribute.clone())?
+                        std.buf.push(mut out, canonical)
+                    },
+                    other => std.buf.push(mut out, other),
+                }
+                i += 1u64
+            }
+            Result.Ok(std.json.Value.List { items: out })
+        },
+        other => Result.Ok(other.clone()),
+    }
+}
+
+pub fn scim_canonicalize_record(
+    record: std.json.Value,
+    kind: str,
+    attribute: str,
+) -> Result<std.json.Value, ScimValidationError> {
+    let entries: Vec<(str, std.json.Value)> = scim_obj_entries(record)
+    let mut_build: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+    let mut_seen: Vec<str> = Vec.new<str>()
+    for (key, entry_value) in entries {
+        let canonical_name: Option<str> = if attribute.is_empty() {
+            scim_canonical_attr_name(kind.clone(), key.clone())
+        } else {
+            scim_canonical_sub_attr_name(kind.clone(), attribute.clone(), key.clone())
+        };
+        let name: str = match canonical_name {
+            .Some(value) => value,
+            .None => key.clone(),
+        };
+        if mut_seen.contains(name.clone()) {
+            return Result.Err(scim_invalid_syntax(
+                "${name} appears more than once with different letter case".clone(),
+            ))
+        }
+        mut_seen.push(name.clone())
+        let lower_name: str = scim_ascii_lower(name.clone())
+        let mut_canonical_value: std.json.Value = entry_value.clone()
+        if attribute.is_empty() {
+            if kind == "User" && name == SCIM_ENTERPRISE_USER_SCHEMA {
+                mut_canonical_value = scim_canonicalize_complex(entry_value, "Enterprise".clone(), "".clone())?
+            } else if kind == "User"
+                && (lower_name == "name"
+                    || lower_name == "emails"
+                    || lower_name == "phonenumbers"
+                    || lower_name == "addresses"
+                    || lower_name == "roles"
+                    || lower_name == "entitlements")
+            {
+                mut_canonical_value = scim_canonicalize_complex(entry_value, "User".clone(), lower_name.clone())?
+            } else if kind == "Enterprise" && lower_name == "manager" {
+                mut_canonical_value = scim_canonicalize_complex(entry_value, "Enterprise".clone(), "manager".clone())?
+            } else if kind == "Group" && lower_name == "members" {
+                mut_canonical_value = scim_canonicalize_complex(entry_value, "Group".clone(), "members".clone())?
+            }
+        } else if lower_name == "manager" && (kind == "Enterprise" || kind == "User") {
+            mut_canonical_value = scim_canonicalize_complex(entry_value, "Enterprise".clone(), "manager".clone())?
+        }
+        mut_build = scim_obj_set(mut_build, name, mut_canonical_value)
+    }
+    Result.Ok(mut_build)
+}
+
+pub fn scim_canonicalize_resource_names(
+    resource_type: str,
+    value: std.json.Value,
+) -> Result<std.json.Value, ScimValidationError> {
+    if !scim_json_is_object(value.clone()) {
+        return Result.Ok(value.clone())
+    }
+    scim_canonicalize_record(value, resource_type, "".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Null stripping
+// ---------------------------------------------------------------------------
+
+pub fn scim_strip_nulls(value: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 32u64 {
+        return value.clone()
+    }
+    match value.clone() {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let mut_changed: bool = false
+            let i: u64 = 0u64
+            while i < items.len() {
+                let stripped: std.json.Value = scim_strip_nulls(items[i].clone(), depth + 1u64)
+                if stripped.encode() != items[i].clone().encode() {
+                    mut_changed = true
+                }
+                std.buf.push(mut out, stripped)
+                i += 1u64
+            }
+            if mut_changed {
+                .List { items: out }
+            } else {
+                .List { items: items }
+            }
+        },
+        .Object { keys, values } => {
+            let out: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+            let mut_result: std.json.Value = out
+            let mut_changed: bool = false
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let entry: std.json.Value = values[i].clone()
+                if entry is .Null {
+                    mut_changed = true
+                    i += 1u64
+                    continue
+                }
+                let stripped: std.json.Value = scim_strip_nulls(entry.clone(), depth + 1u64)
+                if stripped.encode() == entry.encode() {
+                    mut_result = scim_obj_set(mut_result, keys[i].clone(), entry)
+                    i += 1u64
+                    continue
+                }
+                mut_changed = true
+                if stripped is .Object { .. } && scim_obj_is_empty(stripped.clone()) {
+                    i += 1u64
+                    continue
+                }
+                mut_result = scim_obj_set(mut_result, keys[i].clone(), stripped)
+                i += 1u64
+            }
+            if mut_changed {
+                mut_result
+            } else {
+                .Object { keys: keys, values: values }
+            }
+        },
+        other => other,
+    }
+}
+
+pub fn scim_strip_resource_null_attributes(value: std.json.Value) -> std.json.Value {
+    if !scim_json_is_object(value.clone()) {
+        return value.clone()
+    }
+    let active_is_null: bool = match scim_json_field(value.clone(), "active".clone()) {
+        .Some(.Null) => true,
+        _ => false,
+    };
+    let stripped: std.json.Value = scim_strip_nulls(value, 0u64)
+    if active_is_null {
+        return scim_obj_set(stripped, "active".clone(), std.json.Value.Null)
+    }
+    stripped
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft Entra string Boolean ingress normalization
+// ---------------------------------------------------------------------------
+
+pub fn scim_normalize_string_boolean(value: std.json.Value) -> std.json.Value {
+    match value.clone() {
+        .Str { value: text } => {
+            let lower: str = scim_ascii_lower(text.clone())
+            if lower == "true" {
+                .Bool { value: true }
+            } else if lower == "false" {
+                .Bool { value: false }
+            } else {
+                .Str { value: text }
+            }
+        },
+        other => other,
+    }
+}
+
+pub fn scim_normalize_primary_entry(entry: std.json.Value) -> std.json.Value {
+    if !scim_json_is_object(entry.clone()) {
+        return entry.clone()
+    }
+    match scim_json_field(entry.clone(), "primary".clone()) {
+        .None => entry,
+        .Some(raw) => {
+            let normalized: std.json.Value = scim_normalize_string_boolean(raw.clone())
+            if normalized.encode() == raw.encode() {
+                entry
+            } else {
+                scim_obj_set(entry, "primary".clone(), normalized)
+            }
+        },
+    }
+}
+
+pub fn scim_normalize_primary_value(value: std.json.Value) -> std.json.Value {
+    match value.clone() {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let mut_changed: bool = false
+            let i: u64 = 0u64
+            while i < items.len() {
+                let normalized: std.json.Value = scim_normalize_primary_entry(items[i].clone())
+                if normalized.encode() != items[i].clone().encode() {
+                    mut_changed = true
+                }
+                std.buf.push(mut out, normalized)
+                i += 1u64
+            }
+            if mut_changed {
+                .List { items: out }
+            } else {
+                .List { items: items }
+            }
+        },
+        other => scim_normalize_primary_entry(other),
+    }
+}
+
+pub fn scim_normalize_user_resource_entra(value: std.json.Value) -> std.json.Value {
+    if !scim_json_is_object(value.clone()) {
+        return value.clone()
+    }
+    let mut_result: std.json.Value = value.clone()
+    match scim_json_field(value.clone(), "active".clone()) {
+        .Some(raw) => {
+            let normalized: std.json.Value = scim_normalize_string_boolean(raw.clone())
+            if normalized.encode() != raw.encode() {
+                mut_result = scim_obj_set(mut_result, "active".clone(), normalized)
+            }
+        },
+        .None => (),
+    }
+    for attribute in ["emails", "phoneNumbers", "addresses", "roles", "entitlements"] {
+        match scim_json_field(mut_result.clone(), attribute.clone()) {
+            .Some(raw) => {
+                let normalized: std.json.Value = scim_normalize_primary_value(raw.clone())
+                if normalized.encode() != raw.encode() {
+                    mut_result = scim_obj_set(mut_result, attribute.clone(), normalized)
+                }
+            },
+            .None => (),
+        }
+    }
+    mut_result
+}
+
+pub fn scim_match_primary_path(path: str) -> Option<bool> {
+    let trimmed: str = path.trim().clone()
+    let stripped: str = scim_strip_core_prefix("User".clone(), trimmed.clone())
+    let lower: str = scim_ascii_lower(stripped.clone())
+    let attributes: [str; 5] = [
+        "emails".clone(),
+        "phonenumbers".clone(),
+        "addresses".clone(),
+        "roles".clone(),
+        "entitlements".clone(),
+    ]
+    let mut_matched: str = "".clone()
+    for attr in attributes {
+        if lower.starts_with(attr.clone()) && attr.len > mut_matched.len {
+            mut_matched = attr.clone()
+        }
+    }
+    if mut_matched.is_empty() {
+        return Option.None
+    }
+    let mut_pos: u64 = mut_matched.len
+    while mut_pos < lower.len && scim_is_whitespace(lower.byte(mut_pos)) {
+        mut_pos += 1u64
+    }
+    if mut_pos < lower.len && lower.byte(mut_pos) == 91u8 {
+        let mut_scan: u64 = mut_pos + 1u64
+        let mut_found: bool = false
+        while mut_scan < lower.len {
+            if lower.byte(mut_scan) == 93u8 {
+                mut_found = true
+                mut_scan += 1u64
+                break
+            }
+            mut_scan += 1u64
+        }
+        if !mut_found {
+            return Option.None
+        }
+        mut_pos = mut_scan
+        while mut_pos < lower.len && scim_is_whitespace(lower.byte(mut_pos)) {
+            mut_pos += 1u64
+        }
+    }
+    if mut_pos == lower.len {
+        return Option.Some(false)
+    }
+    if lower.byte(mut_pos) == 46u8 {
+        mut_pos += 1u64
+        while mut_pos < lower.len && scim_is_whitespace(lower.byte(mut_pos)) {
+            mut_pos += 1u64
+        }
+        if lower[mut_pos..lower.len] == "primary".clone() {
+            return Option.Some(true)
+        }
+    }
+    Option.None
+}
+
+pub fn scim_find_substring(haystack: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return Option.Some(0u64)
+    }
+    if needle.len > haystack.len {
+        return Option.None
+    }
+    let mut_i: u64 = 0u64
+    while mut_i + needle.len <= haystack.len {
+        let mut_j: u64 = 0u64
+        let mut_matched: bool = true
+        while mut_j < needle.len {
+            if haystack.byte(mut_i + mut_j) != needle.byte(mut_j) {
+                mut_matched = false
+                break
+            }
+            mut_j += 1u64
+        }
+        if mut_matched {
+            return Option.Some(mut_i)
+        }
+        mut_i += 1u64
+    }
+    Option.None
+}
+
+pub fn scim_normalize_patch_operation_entra(operation: std.json.Value) -> std.json.Value {
+    if !scim_json_is_object(operation.clone()) {
+        return operation.clone()
+    }
+    let path: Option<str> = match scim_json_field(operation.clone(), "path".clone()) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    };
+    match path.clone() {
+        .Some(raw_path) => {
+            let trimmed: str = raw_path.trim().clone()
+            let stripped: str = scim_strip_core_prefix("User".clone(), trimmed.clone())
+            if scim_ascii_lower(stripped.clone()) == "active".clone() {
+                match scim_json_field(operation.clone(), "value".clone()) {
+                    .Some(raw) => {
+                        let normalized: std.json.Value = scim_normalize_string_boolean(raw.clone())
+                        if normalized.encode() != raw.encode() {
+                            return scim_obj_set(operation, "value".clone(), normalized)
+                        }
+                    },
+                    .None => (),
+                }
+                return operation.clone()
+            }
+            match scim_match_primary_path(raw_path) {
+                .Some(targets_primary) => {
+                    match scim_json_field(operation.clone(), "value".clone()) {
+                        .Some(raw) => {
+                            let normalized: std.json.Value = if targets_primary {
+                                scim_normalize_string_boolean(raw.clone())
+                            } else {
+                                scim_normalize_primary_value(raw.clone())
+                            };
+                            if normalized.encode() != raw.encode() {
+                                return scim_obj_set(operation, "value".clone(), normalized)
+                            }
+                        },
+                        .None => (),
+                    }
+                    return operation.clone()
+                },
+                .None => (),
+            }
+        },
+        .None => {
+            match scim_json_field(operation.clone(), "value".clone()) {
+                .Some(raw) if scim_json_is_object(raw.clone()) => {
+                    let normalized: std.json.Value = scim_normalize_user_resource_entra(raw.clone())
+                    if normalized.encode() != raw.encode() {
+                        return scim_obj_set(operation, "value".clone(), normalized)
+                    }
+                },
+                _ => (),
+            }
+        },
+    }
+    operation.clone()
+}
+
+pub fn scim_normalize_user_entra_request(
+    method: str,
+    body: std.json.Value,
+) -> std.json.Value {
+    if !scim_json_is_object(body.clone()) {
+        return body.clone()
+    }
+    if method == "POST" || method == "PUT" {
+        return scim_normalize_user_resource_entra(body)
+    }
+    if method != "PATCH" {
+        return body.clone()
+    }
+    let operations: Option<Vec<std.json.Value>> = scim_json_array(body.clone(), "Operations".clone())
+    match operations {
+        .None => body.clone(),
+        .Some(items) => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let mut_changed: bool = false
+            let i: u64 = 0u64
+            while i < items.len() {
+                let normalized: std.json.Value =
+                    scim_normalize_patch_operation_entra(items[i].clone())
+                if normalized.encode() != items[i].clone().encode() {
+                    mut_changed = true
+                }
+                std.buf.push(mut out, normalized)
+                i += 1u64
+            }
+            if mut_changed {
+                scim_obj_set(body, "Operations".clone(), std.json.Value.List { items: out })
+            } else {
+                body.clone()
+            }
+        },
+    }
+}

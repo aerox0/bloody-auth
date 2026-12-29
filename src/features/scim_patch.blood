@@ -1,0 +1,2470 @@
+namespace bloody_auth
+
+// SCIM 2.0 PATCH (PatchOp) parsing and application for Users and Groups,
+// including RFC 7644 null-value expansion and Microsoft Entra path shapes.
+
+@derive(Eq)
+pub struct ScimPatchOp {
+    pub op: str,
+    pub path: Option<str>,
+    pub value: Option<std.json.Value>,
+}
+
+pub fn scim_parse_patch_body(
+    body: std.json.Value,
+) -> Result<Vec<ScimPatchOp>, ScimValidationError> {
+    match body {
+        .Object { .. } => (),
+        _ => return Result.Err(scim_invalid("[body] Invalid input: expected object, received ${scim_value_kind(body)}")),
+    }
+    let schemas: Vec<std.json.Value> = match scim_json_array(body.clone(), "schemas".clone()) {
+        .Some(items) => items,
+        .None => return Result.Err(scim_invalid("schemas must contain only the PatchOp schema")),
+    };
+    if schemas.len() != 1u64 {
+        return Result.Err(scim_invalid("schemas must contain only the PatchOp schema"))
+    }
+    match schemas[0].clone() {
+        .Str { value } if value == SCIM_PATCH_SCHEMA => (),
+        _ => return Result.Err(scim_invalid("schemas must contain only the PatchOp schema")),
+    }
+    let operations_value: Option<Vec<std.json.Value>> =
+        scim_json_array(body.clone(), "Operations".clone())
+    let operations: Vec<std.json.Value> = match operations_value {
+        .Some(items) => items,
+        .None => return Result.Err(scim_invalid("Operations: Invalid input: expected array")),
+    };
+    let out: Vec<ScimPatchOp> = Vec.new<ScimPatchOp>()
+    for item in operations {
+        match item.clone() {
+            .Object { .. } => (),
+            _ => return Result.Err(scim_invalid("Operations entries must be objects")),
+        }
+        let mut_op: str = "replace".clone()
+        match scim_json_field(item.clone(), "op".clone()) {
+            .None => (),
+            .Some(.Null) => (),
+            .Some(.Str { value }) => {
+                let lower: str = scim_ascii_lower(value.trim().clone())
+                if lower != "replace" && lower != "add" && lower != "remove" {
+                    return Result.Err(scim_invalid("op must be replace, add or remove"))
+                }
+                mut_op = lower
+            },
+            .Some(_) => return Result.Err(scim_invalid("op must be a string")),
+        }
+        let mut_path: Option<str> = Option.None
+        match scim_json_field(item.clone(), "path".clone()) {
+            .None => (),
+            .Some(.Str { value }) => mut_path = Option.Some(value),
+            .Some(_) => return Result.Err(scim_invalid("path must be a string")),
+        }
+        let mut_value: Option<std.json.Value> = Option.None
+        match scim_json_field(item.clone(), "value".clone()) {
+            .None => (),
+            .Some(inner) => mut_value = Option.Some(inner),
+        }
+        out.push(ScimPatchOp {
+            op: mut_op,
+            path: mut_path,
+            value: mut_value,
+        })
+    }
+    Result.Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// User PATCH path resolution
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ScimUserPatchPath {
+    pub attribute_name: str,
+    pub attribute_type: str,
+    pub multi_valued: bool,
+    pub mutability: str,
+    pub sub_attribute_name: Option<str>,
+    pub sub_mutability: Option<str>,
+    pub enterprise: bool,
+    pub selector_type: Option<str>,
+    pub selector_primary: Option<bool>,
+    pub enterprise_root: bool,
+}
+
+pub fn scim_patch_attr_descriptor(kind: str, name: str) -> Option<(str, str, bool, str)> {
+    let lower: str = scim_ascii_lower(name.clone())
+    if kind == "User" {
+        let simple: [str; 9] = [
+            "userName".clone(),
+            "displayName".clone(),
+            "active".clone(),
+            "title".clone(),
+            "userType".clone(),
+            "preferredLanguage".clone(),
+            "locale".clone(),
+            "timezone".clone(),
+            "externalId".clone(),
+        ]
+        for candidate in simple {
+            if scim_ascii_lower(candidate.clone()) == lower {
+                return Option.Some((candidate.clone(), "string".clone(), false, "readWrite".clone()))
+            }
+        }
+        if lower == "name" {
+            return Option.Some(("name".clone(), "complex".clone(), false, "readWrite".clone()))
+        }
+        if lower == "emails" {
+            return Option.Some(("emails".clone(), "complex".clone(), true, "readWrite".clone()))
+        }
+        if lower == "phonenumbers" {
+            return Option.Some(("phoneNumbers".clone(), "complex".clone(), true, "readWrite".clone()))
+        }
+        if lower == "addresses" {
+            return Option.Some(("addresses".clone(), "complex".clone(), true, "readWrite".clone()))
+        }
+        if lower == "roles" {
+            return Option.Some(("roles".clone(), "complex".clone(), true, "readWrite".clone()))
+        }
+        if lower == "entitlements" {
+            return Option.Some(("entitlements".clone(), "complex".clone(), true, "readWrite".clone()))
+        }
+        return Option.None
+    }
+    if kind == "Enterprise" {
+        let simple: [str; 5] = [
+            "employeeNumber".clone(),
+            "costCenter".clone(),
+            "organization".clone(),
+            "division".clone(),
+            "department".clone(),
+        ]
+        for candidate in simple {
+            if scim_ascii_lower(candidate.clone()) == lower {
+                return Option.Some((candidate.clone(), "string".clone(), false, "readWrite".clone()))
+            }
+        }
+        if lower == "manager" {
+            return Option.Some(("manager".clone(), "complex".clone(), false, "readWrite".clone()))
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+pub fn scim_patch_sub_descriptor(
+    attribute: str,
+    sub: str,
+) -> Option<(str, str)> {
+    let lower_attr: str = scim_ascii_lower(attribute.clone())
+    let lower_sub: str = scim_ascii_lower(sub.clone())
+    if lower_attr == "name" {
+        let names: [str; 6] = [
+            "formatted".clone(),
+            "givenName".clone(),
+            "familyName".clone(),
+            "middleName".clone(),
+            "honorificPrefix".clone(),
+            "honorificSuffix".clone(),
+        ]
+        for name in names {
+            if scim_ascii_lower(name.clone()) == lower_sub {
+                return Option.Some((name.clone(), "readWrite".clone()))
+            }
+        }
+    }
+    if lower_attr == "emails" || lower_attr == "phonenumbers" || lower_attr == "roles" || lower_attr == "entitlements" {
+        let names: [str; 4] = ["value".clone(), "type".clone(), "primary".clone(), "display".clone()]
+        for name in names {
+            if scim_ascii_lower(name.clone()) == lower_sub {
+                return Option.Some((name.clone(), "readWrite".clone()))
+            }
+        }
+    }
+    if lower_attr == "addresses" {
+        let names: [str; 8] = [
+            "formatted".clone(),
+            "streetAddress".clone(),
+            "locality".clone(),
+            "region".clone(),
+            "postalCode".clone(),
+            "country".clone(),
+            "type".clone(),
+            "primary".clone(),
+        ]
+        for name in names {
+            if scim_ascii_lower(name.clone()) == lower_sub {
+                return Option.Some((name.clone(), "readWrite".clone()))
+            }
+        }
+    }
+    if lower_attr == "manager" {
+        let names: [str; 3] = ["value".clone(), "$$ref".clone(), "displayName".clone()]
+        for name in names {
+            if scim_ascii_lower(name.clone()) == lower_sub {
+                let mutability: str = if name == "displayName" {
+                    "readOnly".clone()
+                } else {
+                    "readWrite".clone()
+                };
+                return Option.Some((name.clone(), mutability.clone()))
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn scim_parse_bracket_selector(
+    relative: str,
+) -> Option<(str, Option<str>, Option<bool>, Option<str>)> {
+    let open: u64 = match scim_find_substring(relative.clone(), "[".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let close: u64 = match scim_find_substring(relative.clone(), "]".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if close <= open {
+        return Option.None
+    }
+    let attribute: str = relative[0u64..open].trim().clone()
+    if attribute.is_empty() {
+        return Option.None
+    }
+    let inside: str = relative[open + 1u64..close].trim().clone()
+    let lower_inside: str = scim_ascii_lower(inside.clone())
+    let eq_pos: Option<u64> = scim_find_substring(lower_inside.clone(), "eq".clone())
+    let pos: u64 = match eq_pos {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let left: str = lower_inside[0u64..pos].trim().clone()
+    let right_raw: str = inside[pos + 2u64..inside.len].trim().clone()
+    let mut_selector_type: Option<str> = Option.None
+    let mut_selector_primary: Option<bool> = Option.None
+    if left == "type" {
+        let mut_quoted: str = right_raw.clone()
+        if mut_quoted.starts_with("\"".clone()) && mut_quoted.ends_with("\"".clone()) && mut_quoted.len >= 2u64 {
+            mut_quoted = mut_quoted[1u64..mut_quoted.len - 1u64].clone()
+        }
+        let parsed: Option<std.json.Value> = scim_json_parse(right_raw.clone())
+        match parsed {
+            .Some(.Str { value }) => mut_selector_type = Option.Some(scim_ascii_lower(value.trim().clone())),
+            _ => return Option.None,
+        }
+    } else if left == "primary" {
+        let mut_text: str = scim_ascii_lower(right_raw.clone())
+        if mut_text.starts_with("\"".clone()) && mut_text.ends_with("\"".clone()) && mut_text.len >= 2u64 {
+            mut_text = mut_text[1u64..mut_text.len - 1u64].clone()
+        }
+        if mut_text == "true" {
+            mut_selector_primary = Option.Some(true)
+        } else if mut_text == "false" {
+            mut_selector_primary = Option.Some(false)
+        } else {
+            return Option.None
+        }
+    } else {
+        return Option.None
+    }
+    let after: str = relative[close + 1u64..relative.len].trim().clone()
+    let mut_sub: Option<str> = Option.None
+    if !after.is_empty() {
+        if !after.starts_with(".".clone()) {
+            return Option.None
+        }
+        let sub: str = after[1u64..after.len].trim().clone()
+        if sub.is_empty() {
+            return Option.None
+        }
+        mut_sub = Option.Some(sub)
+    }
+    Option.Some((attribute, mut_selector_type, mut_selector_primary, mut_sub))
+}
+
+pub fn scim_resolve_user_patch_path(
+    path: str,
+) -> Result<ScimUserPatchPath, ScimValidationError> {
+    let canonical: str = scim_resolve_canonical_path("User".clone(), path.trim().clone())
+    let lower_canonical: str = scim_ascii_lower(canonical.clone())
+    if lower_canonical == "enterprise".clone() {
+        return Result.Ok(ScimUserPatchPath {
+            attribute_name: "enterprise".clone(),
+            attribute_type: "complex".clone(),
+            multi_valued: false,
+            mutability: "readWrite".clone(),
+            sub_attribute_name: Option.None,
+            sub_mutability: Option.None,
+            enterprise: true,
+            selector_type: Option.None,
+            selector_primary: Option.None,
+            enterprise_root: true,
+        })
+    }
+    let mut_enterprise: bool = false
+    let mut_relative: str = canonical.clone()
+    if lower_canonical.starts_with("enterprise.".clone()) {
+        mut_enterprise = true
+        mut_relative = canonical["enterprise.".len..canonical.len].clone()
+    }
+    let mut_attribute_path: str = mut_relative.clone()
+    let mut_sub_path: Option<str> = Option.None
+    let mut_selector_type: Option<str> = Option.None
+    let mut_selector_primary: Option<bool> = Option.None
+    match scim_parse_bracket_selector(mut_relative.clone()) {
+        .Some(parsed) => {
+            mut_attribute_path = parsed.0.clone()
+            mut_selector_type = parsed.1.clone()
+            mut_selector_primary = parsed.2
+            mut_sub_path = parsed.3.clone()
+        },
+        .None => {
+            let segments: Vec<str> = mut_relative.split(".")
+            if segments.len() > 2u64 || segments.len() == 0u64 {
+                return Result.Err(scim_invalid_path("User PATCH path ${path} is not supported"))
+            }
+            for segment in segments.clone() {
+                if segment.is_empty() {
+                    return Result.Err(scim_invalid_path("User PATCH path ${path} is not supported"))
+                }
+            }
+            mut_attribute_path = segments[0u64].clone()
+            if segments.len() == 2u64 {
+                mut_sub_path = Option.Some(segments[1u64].clone())
+            }
+        },
+    }
+    let kind: str = if mut_enterprise { "Enterprise".clone() } else { "User".clone() }
+    let descriptor: (str, str, bool, str) = match scim_patch_attr_descriptor(kind.clone(), mut_attribute_path.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(scim_invalid_path("User PATCH path ${path} is not supported")),
+    }
+    let attribute_name: str = descriptor.0.clone()
+    let attribute_type: str = descriptor.1.clone()
+    let multi_valued: bool = descriptor.2
+    let mutability: str = descriptor.3.clone()
+    if mutability == "readOnly" {
+        return Result.Err(scim_mutability_error("${path} is read-only"))
+    }
+    let mut_sub_name: Option<str> = Option.None
+    let mut_sub_mutability: Option<str> = Option.None
+    match mut_sub_path.clone() {
+        .Some(sub) => match scim_patch_sub_descriptor(attribute_name.clone(), sub.clone()) {
+            .Some(sub_desc) => {
+                mut_sub_name = Option.Some(sub_desc.0.clone())
+                mut_sub_mutability = Option.Some(sub_desc.1.clone())
+                if sub_desc.1 == "readOnly" {
+                    return Result.Err(scim_mutability_error("${path} is read-only"))
+                }
+            },
+            .None => return Result.Err(scim_invalid_path("User PATCH path ${path} is not supported")),
+        },
+        .None => (),
+    }
+    if (mut_selector_type is Option.Some { .. } || mut_selector_primary is Option.Some { .. })
+        && !multi_valued
+    {
+        return Result.Err(scim_invalid_path("User PATCH path ${path} is not a multi-valued attribute"))
+    }
+    Result.Ok(ScimUserPatchPath {
+        attribute_name: attribute_name,
+        attribute_type: attribute_type,
+        multi_valued: multi_valued,
+        mutability: mutability,
+        sub_attribute_name: mut_sub_name,
+        sub_mutability: mut_sub_mutability,
+        enterprise: mut_enterprise,
+        selector_type: mut_selector_type,
+        selector_primary: mut_selector_primary,
+        enterprise_root: false,
+    })
+}
+
+pub fn scim_user_patch_target_kind(path: str) -> str {
+    let canonical: str = scim_resolve_canonical_path("User".clone(), path.trim().clone())
+    let lower: str = scim_ascii_lower(canonical.clone())
+    if lower == "active".clone() {
+        return "notNullable".clone()
+    }
+    if lower == "id".clone() || lower == "schemas".clone() || lower == "meta".clone()
+        || lower.starts_with("meta.".clone())
+    {
+        return "readOnly".clone()
+    }
+    if lower == "enterprise".clone() || lower.starts_with("enterprise.".clone()) {
+        if lower == "enterprise".clone() {
+            return "merge".clone()
+        }
+        let resolved: Result<ScimUserPatchPath, ScimValidationError> =
+            scim_resolve_user_patch_path(path.clone())
+        match resolved {
+            .Ok(value) => {
+                if value.mutability == "readOnly".clone()
+                    || value.sub_mutability == Option.Some("readOnly".clone())
+                {
+                    return "readOnly".clone()
+                }
+                if value.attribute_type == "complex".clone() && !value.multi_valued
+                    && value.sub_attribute_name is Option.None
+                {
+                    return "merge".clone()
+                }
+                if value.attribute_name == "manager".clone() && value.attribute_type == "complex".clone()
+                    && value.sub_attribute_name is Option.None
+                {
+                    return "merge".clone()
+                }
+                return "value".clone()
+            },
+            .Err(err) => if err.scim_type == "mutability".clone() {
+                return "readOnly".clone()
+            } else {
+                return "value".clone()
+            },
+        }
+    }
+    match scim_resolve_user_patch_path(path) {
+        .Ok(value) => {
+            if value.mutability == "readOnly".clone() || value.sub_mutability == Option.Some("readOnly".clone()) {
+                return "readOnly".clone()
+            }
+            let selects: bool = value.selector_type is Option.Some { .. } || value.selector_primary is Option.Some { .. }
+            if value.sub_attribute_name is Option.Some { .. }
+                || value.attribute_type != "complex".clone()
+                || selects
+            {
+                return "value".clone()
+            }
+            if value.multi_valued {
+                return "entries".clone()
+            }
+            return "merge".clone()
+        },
+        .Err(err) => if err.scim_type == "mutability".clone() {
+            "readOnly".clone()
+        } else {
+            "value".clone()
+        },
+    }
+}
+
+pub fn scim_user_patch_child_path(base_path: str, attribute: str) -> str {
+    if base_path.is_empty() {
+        return attribute.clone()
+    }
+    let lower_base: str = scim_ascii_lower(base_path.trim().clone())
+    let lower_urn: str = scim_ascii_lower(SCIM_ENTERPRISE_USER_SCHEMA.clone())
+    if lower_base == lower_urn {
+        return "${base_path}:${attribute}"
+    }
+    if lower_base == "enterprise".clone() {
+        return "${base_path}.${attribute}"
+    }
+    "${base_path}.${attribute}"
+}
+
+pub fn scim_patch_value_sets_primary(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if scim_patch_value_sets_primary(items[i].clone()) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        .Object { .. } => match scim_json_field(value, "primary".clone()) {
+            .Some(.Bool { value }) => value,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn scim_patch_matches_type(item: std.json.Value, selector: str) -> bool {
+    match scim_json_field(item, "type".clone()) {
+        .Some(.Str { value }) => scim_ascii_lower(value.trim().clone()) == selector,
+        _ => false,
+    }
+}
+
+pub fn scim_patch_matches_primary(item: std.json.Value, selector: bool) -> bool {
+    match scim_json_field(item, "primary".clone()) {
+        .Some(.Bool { value }) => value == selector,
+        _ => false,
+    }
+}
+
+pub fn scim_patch_without_nulls(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+            let mut_result: std.json.Value = out
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if !(values[i] is .Null) {
+                    mut_result = scim_obj_set(mut_result, keys[i].clone(), values[i].clone())
+                }
+                i += 1u64
+            }
+            mut_result
+        },
+        other => other.clone(),
+    }
+}
+
+pub fn scim_patch_single_record(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Object { .. } => Option.Some(value.clone()),
+        .List { items } if items.len() == 1u64 => match items[0].clone() {
+            .Object { .. } => Option.Some(items[0].clone()),
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+// Split null sub-attributes out of a merge-target record into remove ops.
+pub fn scim_split_user_null_record(
+    record: std.json.Value,
+    base_path: str,
+) -> Result<(std.json.Value, Vec<ScimPatchOp>), ScimValidationError> {
+    let mut_kept: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+    let mut_removals: Vec<ScimPatchOp> = Vec.new<ScimPatchOp>()
+    let entries: Vec<(str, std.json.Value)> = scim_obj_entries(record.clone())
+    for (attribute, entry) in entries {
+        let child_path: str = scim_user_patch_child_path(base_path.clone(), attribute.clone())
+        let target_kind: str = scim_user_patch_target_kind(child_path.clone())
+        if entry is .Null {
+            if target_kind == "readOnly".clone() {
+                continue
+            }
+            if target_kind == "notNullable".clone() {
+                return Result.Err(scim_invalid("${child_path} cannot be null"))
+            }
+            let removal: ScimPatchOp = ScimPatchOp {
+                op: "remove".clone(),
+                path: Option.Some(child_path),
+                value: Option.None,
+            }
+            mut_removals.push(removal.clone())
+            continue
+        }
+        if target_kind == "merge".clone() {
+            match scim_patch_single_record(entry.clone()) {
+                .Some(sub_record) => {
+                    let split: (std.json.Value, Vec<ScimPatchOp>) =
+                        scim_split_user_null_record(sub_record.clone(), child_path.clone())?
+                    for removal in split.1.clone() {
+                        mut_removals.push(removal.clone())
+                    }
+                    let kept_keys: u64 = scim_obj_keys(split.0.clone()).len()
+                    let original_keys: u64 = scim_obj_keys(sub_record.clone()).len()
+                    if kept_keys > 0u64 || original_keys == 0u64 {
+                        let kept_entry: std.json.Value = match entry {
+                            .List { .. } => {
+                                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                                std.buf.push(mut items, split.0.clone())
+                                .List { items: items }
+                            },
+                            _ => split.0.clone(),
+                        };
+                        mut_kept = scim_obj_set(mut_kept, attribute.clone(), kept_entry)
+                    }
+                    continue
+                },
+                .None => (),
+            }
+        }
+        if target_kind == "entries".clone() {
+            mut_kept = scim_obj_set(mut_kept, attribute.clone(), scim_strip_nulls(entry.clone(), 0u64))
+            continue
+        }
+        mut_kept = scim_obj_set(mut_kept, attribute.clone(), entry.clone())
+    }
+    Result.Ok((mut_kept, mut_removals))
+}
+
+pub fn scim_expand_user_patch_nulls(
+    operations: Vec<ScimPatchOp>,
+) -> Result<Vec<ScimPatchOp>, ScimValidationError> {
+    let out: Vec<ScimPatchOp> = Vec.new<ScimPatchOp>()
+    for operation in operations {
+        if operation.op == "remove".clone() {
+            out.push(operation.clone())
+            continue
+        }
+        let path_text: Option<str> = match operation.path.clone() {
+            .Some(value) => {
+                let trimmed: str = value.trim().clone()
+                if trimmed.is_empty() {
+                    Option.None
+                } else {
+                    Option.Some(trimmed)
+                }
+            },
+            .None => Option.None,
+        };
+        match path_text.clone() {
+            .Some(path) => {
+                let target_kind: str = scim_user_patch_target_kind(path.clone())
+                let value_opt: Option<std.json.Value> = operation.value.clone()
+                match value_opt {
+                    .Some(value) if value is .Null => {
+                        if target_kind == "readOnly".clone() {
+                            continue
+                        }
+                        if target_kind == "notNullable".clone() {
+                            return Result.Err(scim_invalid("${path} cannot be null"))
+                        }
+                        out.push(ScimPatchOp {
+                            op: "remove".clone(),
+                            path: Option.Some(path),
+                            value: Option.None,
+                        })
+                    },
+                    .Some(value) => {
+                        if target_kind == "entries".clone() {
+                            out.push(ScimPatchOp {
+                                op: operation.op.clone(),
+                                path: Option.Some(path),
+                                value: Option.Some(scim_strip_nulls(value.clone(), 0u64)),
+                            })
+                            continue
+                        }
+                        if target_kind == "merge".clone() {
+                            match scim_patch_single_record(value.clone()) {
+                                .Some(sub_record) => {
+                                    let split: (std.json.Value, Vec<ScimPatchOp>) =
+                                        scim_split_user_null_record(sub_record.clone(), path.clone())?
+                                    let kept_keys: u64 = scim_obj_keys(split.0.clone()).len()
+                                    let original_keys: u64 = scim_obj_keys(sub_record.clone()).len()
+                                    if kept_keys > 0u64 || original_keys == 0u64 {
+                                        let kept_value: std.json.Value = match value {
+                                            .List { .. } => {
+                                                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                                                std.buf.push(mut items, split.0.clone())
+                                                .List { items: items }
+                                            },
+                                            _ => split.0.clone(),
+                                        };
+                                        out.push(ScimPatchOp {
+                                            op: operation.op.clone(),
+                                            path: Option.Some(path),
+                                            value: Option.Some(kept_value),
+                                        })
+                                    }
+                                    for removal in split.1.clone() {
+                                        out.push(removal.clone())
+                                    }
+                                },
+                                .None => out.push(operation.clone()),
+                            }
+                            continue
+                        }
+                        out.push(operation.clone())
+                    },
+                    .None => out.push(operation.clone()),
+                }
+            },
+            .None => {
+                if operation.op == "remove".clone() {
+                    out.push(operation.clone())
+                    continue
+                }
+                match operation.value.clone() {
+                    .Some(value) if scim_json_is_object(value.clone()) => {
+                        let split: (std.json.Value, Vec<ScimPatchOp>) =
+                            scim_split_user_null_record(value.clone(), "".clone())?
+                        let kept_keys: u64 = scim_obj_keys(split.0.clone()).len()
+                        let original_keys: u64 = scim_obj_keys(value.clone()).len()
+                        if kept_keys > 0u64 || original_keys == 0u64 {
+                            out.push(ScimPatchOp {
+                                op: operation.op.clone(),
+                                path: Option.None,
+                                value: Option.Some(split.0.clone()),
+                            })
+                        }
+                        for removal in split.1.clone() {
+                            out.push(removal.clone())
+                        }
+                    },
+                    _ => out.push(operation.clone()),
+                }
+            },
+        }
+    }
+    Result.Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// User PATCH state and application
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ScimUserPatchState {
+    pub user_name: str,
+    pub primary_email: str,
+    pub display_name: str,
+    pub formatted_name: str,
+    pub given_name: Option<str>,
+    pub family_name: Option<str>,
+    pub middle_name: Option<str>,
+    pub honorific_prefix: Option<str>,
+    pub honorific_suffix: Option<str>,
+    pub external_id: Option<str>,
+    pub active: bool,
+    pub emails: Vec<ScimCanonicalEmail>,
+    pub document: std.json.Value,
+}
+
+pub fn scim_user_patch_read_string(value: std.json.Value, attribute: str) -> Result<str, ScimValidationError> {
+    match scim_read_scalar_string(value, 1024u64, true) {
+        .Some(text) => Result.Ok(text),
+        .None => Result.Err(scim_invalid("${attribute} must be a non-empty string")),
+    }
+}
+
+pub fn scim_user_patch_read_email(value: std.json.Value) -> Result<str, ScimValidationError> {
+    let scalar: std.json.Value = match value {
+        .List { items } if items.len() == 1u64 => items[0].clone(),
+        other => other,
+    };
+    match scalar {
+        .Str { value: text } => {
+            let trimmed: str = text.trim().clone()
+            if scim_is_email(trimmed.clone()) {
+                Result.Ok(scim_ascii_lower(trimmed))
+            } else {
+                Result.Err(scim_invalid("emails.value must be an email"))
+            }
+        },
+        _ => Result.Err(scim_invalid("emails.value must be an email")),
+    }
+}
+
+pub fn scim_user_patch_read_emails(value: std.json.Value) -> Result<Vec<ScimCanonicalEmail>, ScimValidationError> {
+    let items: Vec<std.json.Value> = match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        },
+        _ => return Result.Err(scim_invalid("emails must contain between 1 and 20 valid emails")),
+    };
+    if items.len() == 0u64 || items.len() > 20u64 {
+        return Result.Err(scim_invalid("emails must contain between 1 and 20 valid emails"))
+    }
+    let emails: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+    let seen_types: Vec<str> = Vec.new<str>()
+    let seen_tuples: Vec<str> = Vec.new<str>()
+    let mut_primary: u64 = 0u64
+    for item in items {
+        match item {
+            .Object { .. } => (),
+            _ => return Result.Err(scim_invalid("emails must contain between 1 and 20 valid emails")),
+        }
+        let value_text: str = match scim_json_field(item.clone(), "value".clone()) {
+            .Some(.Str { value }) => value.trim().clone(),
+            _ => return Result.Err(scim_invalid("emails.value must be an email")),
+        };
+        if !scim_is_email(value_text.clone()) {
+            return Result.Err(scim_invalid("emails.value must be an email"))
+        }
+        let primary: bool = match scim_json_field(item.clone(), "primary".clone()) {
+            .None => false,
+            .Some(.Bool { value }) => value,
+            .Some(_) => return Result.Err(scim_invalid("emails.primary must be a boolean")),
+        };
+        let email_type: Option<str> = match scim_json_field(item.clone(), "type".clone()) {
+            .None => Option.None,
+            .Some(.Str { value }) => {
+                let trimmed: str = value.trim().clone()
+                if trimmed.is_empty() {
+                    return Result.Err(scim_invalid("emails.type must be a non-empty string"))
+                }
+                Option.Some(scim_ascii_lower(trimmed))
+            },
+            .Some(_) => return Result.Err(scim_invalid("emails.type must be a string")),
+        };
+        if primary {
+            mut_primary += 1u64
+        }
+        let email: ScimCanonicalEmail = ScimCanonicalEmail {
+            value: value_text,
+            primary: primary,
+            email_type: email_type,
+        };
+        let tuple_key: str = scim_email_tuple_key(email.clone())
+        if seen_tuples.contains(tuple_key.clone()) {
+            return Result.Err(scim_invalid("emails cannot contain duplicate type and value pairs"))
+        }
+        seen_tuples.push(tuple_key)
+        match email.email_type.clone() {
+            .Some(kind) => if seen_types.contains(kind.clone()) {
+                return Result.Err(scim_invalid("emails cannot contain duplicate defined types"))
+            } else {
+                seen_types.push(kind)
+            },
+            .None => (),
+        }
+        emails.push(email)
+    }
+    if mut_primary > 1u64 {
+        return Result.Err(scim_invalid("emails cannot contain multiple primary values"))
+    }
+    Result.Ok(emails)
+}
+
+pub fn scim_user_patch_set_formatted_name(mut state: ScimUserPatchState, formatted: str) {
+    let display_was_derived: bool = state.display_name == state.formatted_name
+    state.formatted_name = formatted.clone()
+    if display_was_derived {
+        state.display_name = formatted.clone()
+    }
+}
+
+pub fn scim_user_patch_set_emails(
+    mut state: ScimUserPatchState,
+    emails: Vec<ScimCanonicalEmail>,
+) -> Result<(), ScimValidationError> {
+    let normalized: Vec<ScimCanonicalEmail> =
+        scim_normalize_emails(state.user_name.clone(), emails)
+    let mut_primary: str = "".clone()
+    for email in normalized.clone() {
+        if email.primary {
+            mut_primary = email.value.clone()
+        }
+    }
+    if mut_primary.is_empty() && normalized.len() > 0u64 {
+        mut_primary = normalized[0u64].value.clone()
+    }
+    if mut_primary.is_empty() {
+        return Result.Err(scim_invalid("emails must contain at least one value"))
+    }
+    state.emails = normalized
+    state.primary_email = mut_primary
+    Result.Ok(())
+}
+
+pub fn scim_user_patch_read_name(
+    value: std.json.Value,
+) -> Result<(Option<str>, Option<str>, Option<str>, Option<str>, Option<str>, Option<str>), ScimValidationError> {
+    match value {
+        .Object { .. } => (),
+        _ => return Result.Err(scim_invalid("name must be an object")),
+    }
+    let mut_formatted: Option<str> = Option.None
+    let mut_given: Option<str> = Option.None
+    let mut_family: Option<str> = Option.None
+    let mut_middle: Option<str> = Option.None
+    let mut_prefix: Option<str> = Option.None
+    let mut_suffix: Option<str> = Option.None
+    let entries: Vec<(str, std.json.Value)> = scim_obj_entries(value.clone())
+    for (attribute, raw) in entries {
+        let lower: str = scim_ascii_lower(attribute.clone())
+        if lower == "formatted" {
+            mut_formatted = Option.Some(scim_user_patch_read_string(raw, "name.formatted".clone())?)
+        } else if lower == "givenname" {
+            mut_given = Option.Some(scim_user_patch_read_string(raw, "name.givenName".clone())?)
+        } else if lower == "familyname" {
+            mut_family = Option.Some(scim_user_patch_read_string(raw, "name.familyName".clone())?)
+        } else if lower == "middlename" {
+            mut_middle = Option.Some(scim_user_patch_read_string(raw, "name.middleName".clone())?)
+        } else if lower == "honorificprefix" {
+            mut_prefix = Option.Some(scim_user_patch_read_string(raw, "name.honorificPrefix".clone())?)
+        } else if lower == "honorificsuffix" {
+            mut_suffix = Option.Some(scim_user_patch_read_string(raw, "name.honorificSuffix".clone())?)
+        } else {
+            return Result.Err(scim_invalid_path("User attribute name.${attribute} is not supported"))
+        }
+    }
+    Result.Ok((mut_formatted, mut_given, mut_family, mut_middle, mut_prefix, mut_suffix))
+}
+
+pub fn scim_user_patch_compose_name(state: ScimUserPatchState) -> str {
+    let out: str = ""
+    match state.given_name.clone() {
+        .Some(value) => out = value,
+        .None => (),
+    }
+    match state.family_name.clone() {
+        .Some(value) => {
+            if !out.is_empty() {
+                out.push(" ")
+            }
+            out.push(value)
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn scim_user_patch_parse_enterprise_object(
+    value: std.json.Value,
+    attribute: str,
+) -> Result<std.json.Value, ScimValidationError> {
+    match value {
+        .Object { .. } => (),
+        _ => return Result.Err(scim_invalid("${attribute} must be an object")),
+    }
+    // Validate keys are supported enterprise attributes.
+    let entries: Vec<(str, std.json.Value)> = scim_obj_entries(value.clone())
+    for (key, _) in entries.clone() {
+        let lower: str = scim_ascii_lower(key.clone())
+        let mut_known: bool = false
+        for candidate in [
+            "employeeNumber".clone(),
+            "costCenter".clone(),
+            "organization".clone(),
+            "division".clone(),
+            "department".clone(),
+            "manager".clone(),
+        ] {
+            if scim_ascii_lower(candidate) == lower {
+                mut_known = true
+            }
+        }
+        if !mut_known {
+            return Result.Err(scim_invalid_path(
+                "User PATCH path ${SCIM_ENTERPRISE_USER_SCHEMA}:${key} is not supported".clone(),
+            ))
+        }
+    }
+    // Reuse the input schema parser for field validation and normalization.
+    let mut_normalized: str = "{}".clone()
+    for (key, raw) in entries {
+        let lower: str = scim_ascii_lower(key.clone())
+        if lower == "manager" {
+            let parsed: Option<std.json.Value> = scim_parse_manager(raw.clone())?
+            match parsed {
+                .Some(manager) => {
+                    mut_normalized = scim_json_object_set(mut_normalized, "manager".clone(), manager.encode())
+                },
+                .None => return Result.Err(scim_invalid("${attribute}.manager must contain value or $$ref")),
+            }
+        } else {
+            let mut_canonical: str = key.clone()
+            for candidate in [
+                "employeeNumber".clone(),
+                "costCenter".clone(),
+                "organization".clone(),
+                "division".clone(),
+                "department".clone(),
+            ] {
+                if scim_ascii_lower(candidate.clone()) == lower {
+                    mut_canonical = candidate.clone()
+                }
+            }
+            let max_len: u64 = if mut_canonical == "employeeNumber".clone()
+                || mut_canonical == "costCenter".clone()
+            {
+                256u64
+            } else {
+                1024u64
+            };
+            match scim_read_scalar_string(raw, max_len, true) {
+                .Some(text) => mut_normalized = scim_json_object_set(mut_normalized, mut_canonical, json_quote(text)),
+                .None => return Result.Err(scim_invalid("${attribute}.${key} must be a non-empty string")),
+            }
+        }
+    }
+    Result.Ok(std.json.Value.parse(mut_normalized) ?? std.json.Value.Null)
+}
+
+pub fn scim_user_patch_merge_enterprise(
+    current: Option<std.json.Value>,
+    patch_value: std.json.Value,
+) -> Result<std.json.Value, ScimValidationError> {
+    let current_obj: std.json.Value = match current.clone() {
+        .Some(value) if scim_json_is_object(value.clone()) => value,
+        _ => std.json.Value.parse("{}".clone()) ?? std.json.Value.Null,
+    }
+    let patch: std.json.Value =
+        scim_user_patch_parse_enterprise_object(patch_value, SCIM_ENTERPRISE_USER_SCHEMA.clone())?
+    let mut_result: std.json.Value = current_obj.clone()
+    let entries: Vec<(str, std.json.Value)> = scim_obj_entries(patch.clone())
+    for (key, raw) in entries {
+        if key == "manager".clone() {
+            let current_manager: Option<std.json.Value> =
+                scim_json_field(current_obj.clone(), "manager".clone())
+            match raw {
+                .Object { .. } => {
+                    let mut_manager: std.json.Value = match current_manager.clone() {
+                        .Some(value) if scim_json_is_object(value.clone()) => value,
+                        _ => std.json.Value.parse("{}".clone()) ?? std.json.Value.Null,
+                    }
+                    let manager_entries: Vec<(str, std.json.Value)> = scim_obj_entries(raw.clone())
+                    for (mkey, mval) in manager_entries {
+                        mut_manager = scim_obj_set(mut_manager, mkey.clone(), mval.clone())
+                    }
+                    mut_result = scim_obj_set(mut_result, "manager".clone(), mut_manager)
+                },
+                other => mut_result = scim_obj_set(mut_result, "manager".clone(), other),
+            }
+        } else {
+            mut_result = scim_obj_set(mut_result, key.clone(), raw.clone())
+        }
+    }
+    Result.Ok(mut_result)
+}
+
+pub fn scim_user_patch_set_enterprise_schema(document: std.json.Value, declared: bool) -> std.json.Value {
+    let schemas: Vec<std.json.Value> = match scim_json_array(document.clone(), "schemas".clone()) {
+        .Some(items) => items,
+        .None => Vec.new<std.json.Value>(),
+    }
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for item in schemas {
+        match item {
+            .Str { value } if value == SCIM_ENTERPRISE_USER_SCHEMA => (),
+            other => out.push(other.clone()),
+        }
+    }
+    if declared {
+        out.push(std.json.Value.Str { value: SCIM_ENTERPRISE_USER_SCHEMA.clone() })
+    }
+    let mut_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in out {
+        std.buf.push(mut mut_items, item.clone())
+    }
+    scim_obj_set(document, "schemas".clone(), std.json.Value.List { items: mut_items })
+}
+
+pub fn scim_user_patch_remove_empty_enterprise(document: std.json.Value) -> std.json.Value {
+    match scim_json_field(document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone()) {
+        .Some(extension) if scim_json_is_object(extension.clone()) && scim_obj_is_empty(extension) => {
+            let removed: std.json.Value = scim_obj_remove(document, SCIM_ENTERPRISE_USER_SCHEMA.clone())
+            scim_user_patch_set_enterprise_schema(removed, false)
+        },
+        _ => document.clone(),
+    }
+}
+
+pub fn scim_user_patch_enforce_primary(
+    values: Vec<std.json.Value>,
+    preferred: Option<u64>,
+) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let mut_index: u64 = 0u64
+    for item in values {
+        let keep: bool = match preferred {
+            .Some(target) => mut_index == target,
+            .None => true,
+        }
+        if !keep && scim_json_is_object(item.clone())
+            && scim_json_field(item.clone(), "primary".clone()) == Option.Some(std.json.Value.Bool { value: true })
+        {
+            out.push(scim_obj_set(item, "primary".clone(), std.json.Value.Bool { value: false }))
+        } else {
+            out.push(item.clone())
+        }
+        mut_index += 1u64
+    }
+    out
+}
+
+pub fn scim_user_patch_values_from_value(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match value {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+        },
+        other => out.push(other.clone()),
+    }
+    out
+}
+
+pub fn scim_user_patch_apply_multi(
+    mut state: ScimUserPatchState,
+    resolved: ScimUserPatchPath,
+    op: str,
+    value: Option<std.json.Value>,
+    path: str,
+) -> Result<(), ScimValidationError> {
+    let container_opt: Option<std.json.Value> = if resolved.enterprise {
+        match scim_json_field(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone()) {
+            .Some(extension) if scim_json_is_object(extension.clone()) => Option.Some(extension),
+            _ => {
+                if op == "remove".clone() {
+                    Option.None
+                } else {
+                    Option.Some(std.json.Value.parse("{}".clone()) ?? std.json.Value.Null)
+                }
+            },
+        }
+    } else {
+        Option.Some(state.document.clone())
+    };
+    let container: std.json.Value = match container_opt {
+        .Some(value) => value,
+        .None => return Result.Ok(()),
+    };
+    let attribute_name: str = resolved.attribute_name.clone();
+    let current: Vec<std.json.Value> = match scim_json_field(container.clone(), attribute_name.clone()) {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        },
+        _ => Vec.new<std.json.Value>(),
+    };
+    let has_selector: bool =
+        resolved.selector_type is Option.Some { .. } || resolved.selector_primary is Option.Some { .. };
+    let mut_new_container: std.json.Value = container.clone()
+    if !has_selector && resolved.sub_attribute_name is Option.None {
+        if op == "remove".clone() {
+            mut_new_container = scim_obj_remove(container, attribute_name.clone())
+        } else {
+            let value_raw: std.json.Value = match value.clone() {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            };
+            let additions: Vec<std.json.Value> = scim_user_patch_values_from_value(value_raw)
+            let mut_next: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            if op == "add".clone() {
+                for item in current.clone() {
+                    mut_next.push(item.clone())
+                }
+            }
+            for item in additions.clone() {
+                mut_next.push(item.clone())
+            }
+            let mut_first_added_primary: Option<u64> = Option.None
+            let mut_i: u64 = 0u64
+            while mut_i < additions.len() {
+                if scim_patch_value_sets_primary(additions[mut_i].clone())
+                    && scim_json_field(additions[mut_i].clone(), "primary".clone())
+                        == Option.Some(std.json.Value.Bool { value: true })
+                {
+                    if mut_first_added_primary is Option.None {
+                        mut_first_added_primary = Option.Some(mut_i)
+                    }
+                }
+                mut_i += 1u64
+            }
+            let preferred: Option<u64> = match mut_first_added_primary {
+                .Some(index) => Option.Some(
+                    (if op == "add".clone() { current.len() } else { 0u64 }) + index,
+                ),
+                .None => Option.None,
+            };
+            let enforced: Vec<std.json.Value> = scim_user_patch_enforce_primary(mut_next, preferred)
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for item in enforced {
+                std.buf.push(mut items, item.clone())
+            }
+            mut_new_container = scim_obj_set(container, attribute_name.clone(), std.json.Value.List { items: items })
+        }
+    } else {
+        let matches: Vec<bool> = Vec.new<bool>()
+        for item in current.clone() {
+            if resolved.selector_primary is Option.Some { .. } {
+                match resolved.selector_primary {
+                    .Some(target) => matches.push(scim_patch_matches_primary(item.clone(), target)),
+                    .None => matches.push(false),
+                }
+            } else {
+                match resolved.selector_type.clone() {
+                    .Some(target) => matches.push(scim_patch_matches_type(item.clone(), target)),
+                    .None => matches.push(true),
+                }
+            }
+        }
+        let mut_has_target: bool = false
+        for matched in matches.clone() {
+            if matched {
+                mut_has_target = true
+            }
+        }
+        if !mut_has_target {
+            if op == "remove".clone() {
+                // no-op
+            } else if resolved.sub_attribute_name is Option.None {
+                let value_raw: std.json.Value = match value.clone() {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                };
+                let additions_raw: Vec<std.json.Value> = scim_user_patch_values_from_value(value_raw)
+                let mut_additions: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                for item in additions_raw {
+                    if scim_json_is_object(item.clone()) {
+                        let assigned: std.json.Value = scim_patch_without_nulls(item.clone())
+                        let assigned_keys: u64 = scim_obj_keys(assigned.clone()).len()
+                        let original_keys: u64 = scim_obj_keys(item.clone()).len()
+                        if assigned_keys == 0u64 && original_keys > 0u64 {
+                            continue
+                        }
+                        let mut_new_item: std.json.Value = assigned.clone()
+                        match resolved.selector_type.clone() {
+                            .Some(kind) => mut_new_item = scim_obj_set(mut_new_item, "type".clone(), json_value_str(kind)),
+                            .None => (),
+                        }
+                        match resolved.selector_primary {
+                            .Some(flag) => mut_new_item = scim_obj_set(mut_new_item, "primary".clone(), std.json.Value.Bool { value: flag }),
+                            .None => (),
+                        }
+                        mut_additions.push(mut_new_item)
+                    } else {
+                        mut_additions.push(item.clone())
+                    }
+                }
+                if mut_additions.len() > 0u64 {
+                    let mut_next: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                    for item in current.clone() {
+                        mut_next.push(item.clone())
+                    }
+                    let start: u64 = current.len()
+                    let mut_first_primary: Option<u64> = Option.None
+                    let mut_i: u64 = 0u64
+                    while mut_i < mut_additions.len() {
+                        let item: std.json.Value = mut_additions[mut_i].clone()
+                        if scim_json_is_object(item.clone())
+                            && scim_json_field(item.clone(), "primary".clone())
+                                == Option.Some(std.json.Value.Bool { value: true })
+                        {
+                            if mut_first_primary is Option.None {
+                                mut_first_primary = Option.Some(start + mut_i)
+                            }
+                        }
+                        mut_next.push(item.clone())
+                        mut_i += 1u64
+                    }
+                    let enforced: Vec<std.json.Value> =
+                        scim_user_patch_enforce_primary(mut_next, mut_first_primary)
+                    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for item in enforced {
+                        std.buf.push(mut items, item.clone())
+                    }
+                    mut_new_container = scim_obj_set(container, attribute_name.clone(), std.json.Value.List { items: items })
+                }
+            } else {
+                let sub_name: str = resolved.sub_attribute_name.clone().unwrap_or("value".clone())
+                let mut_next: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                for item in current.clone() {
+                    mut_next.push(item.clone())
+                }
+                let mut_new_item: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+                match resolved.selector_type.clone() {
+                    .Some(kind) => mut_new_item = scim_obj_set(mut_new_item, "type".clone(), json_value_str(kind)),
+                    .None => (),
+                }
+                match resolved.selector_primary {
+                    .Some(flag) => mut_new_item = scim_obj_set(mut_new_item, "primary".clone(), std.json.Value.Bool { value: flag }),
+                    .None => (),
+                }
+                let sub_value: std.json.Value = match value.clone() {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                }
+                mut_new_item = scim_obj_set(mut_new_item, sub_name.clone(), sub_value.clone())
+                mut_next.push(mut_new_item)
+                let preferred: Option<u64> = if scim_ascii_lower(sub_name.clone()) == "primary".clone()
+                    && sub_value is .Bool { value: true }
+                {
+                    Option.Some(mut_next.len() - 1u64)
+                } else {
+                    Option.None
+                }
+                let enforced: Vec<std.json.Value> =
+                    scim_user_patch_enforce_primary(mut_next, preferred)
+                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for item in enforced {
+                    std.buf.push(mut items, item.clone())
+                }
+                mut_new_container = scim_obj_set(container, attribute_name.clone(), std.json.Value.List { items: items })
+            }
+        } else if resolved.sub_attribute_name is Option.None {
+            if op == "remove".clone() {
+                let remaining: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                let mut_i: u64 = 0u64
+                while mut_i < current.len() {
+                    if !matches[mut_i] {
+                        remaining.push(current[mut_i].clone())
+                    }
+                    mut_i += 1u64
+                }
+                if remaining.len() == 0u64 {
+                    mut_new_container = scim_obj_remove(container, attribute_name.clone())
+                } else {
+                    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for item in remaining {
+                        std.buf.push(mut items, item.clone())
+                    }
+                    mut_new_container = scim_obj_set(container, attribute_name.clone(), std.json.Value.List { items: items })
+                }
+            } else {
+                let value_raw: std.json.Value = match value.clone() {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                };
+                let replacements: Vec<std.json.Value> = scim_user_patch_values_from_value(value_raw)
+                if replacements.len() != 1u64 || !scim_json_is_object(replacements[0u64].clone()) {
+                    return Result.Err(scim_invalid("User PATCH path ${path} requires one complex value"))
+                }
+                let replacement: std.json.Value = replacements[0u64].clone()
+                let mut_next: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                let mut_first_replaced: Option<u64> = Option.None
+                let mut_i: u64 = 0u64
+                while mut_i < current.len() {
+                    if !matches[mut_i] {
+                        mut_next.push(current[mut_i].clone())
+                    } else {
+                        if mut_first_replaced is Option.None {
+                            mut_first_replaced = Option.Some(mut_i)
+                        }
+                        if !scim_json_is_object(current[mut_i].clone()) {
+                            return Result.Err(scim_invalid("${attribute_name} must contain objects"))
+                        }
+                        let mut_merged: std.json.Value = current[mut_i].clone()
+                        let entries: Vec<(str, std.json.Value)> =
+                            scim_obj_entries(replacement.clone())
+                        for (key, val) in entries {
+                            if val is .Null {
+                                mut_merged = scim_obj_remove(mut_merged, key.clone())
+                            } else {
+                                mut_merged = scim_obj_set(mut_merged, key.clone(), val.clone())
+                            }
+                        }
+                        mut_next.push(mut_merged)
+                    }
+                    mut_i += 1u64
+                }
+                let preferred: Option<u64> = match scim_json_field(replacement.clone(), "primary".clone()) {
+                    .Some(.Bool { value: true }) => mut_first_replaced,
+                    _ => Option.None,
+                };
+                let enforced: Vec<std.json.Value> =
+                    scim_user_patch_enforce_primary(mut_next, preferred)
+                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for item in enforced {
+                    std.buf.push(mut items, item.clone())
+                }
+                mut_new_container = scim_obj_set(container, attribute_name.clone(), std.json.Value.List { items: items })
+            }
+        } else {
+            let sub_name: str = resolved.sub_attribute_name.clone().unwrap_or("value".clone())
+            let sub_value: std.json.Value = match value.clone() {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            }
+            let mut_next: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let mut_i: u64 = 0u64
+            while mut_i < current.len() {
+                if !matches[mut_i] {
+                    mut_next.push(current[mut_i].clone())
+                } else {
+                    if !scim_json_is_object(current[mut_i].clone()) {
+                        return Result.Err(scim_invalid("${attribute_name} must contain objects"))
+                    }
+                    if op == "remove".clone() {
+                        mut_next.push(scim_obj_remove(current[mut_i].clone(), sub_name.clone()))
+                    } else {
+                        mut_next.push(scim_obj_set(current[mut_i].clone(), sub_name.clone(), sub_value.clone()))
+                    }
+                }
+                mut_i += 1u64
+            }
+            let selected_index: Option<u64> = {
+                let mut_found: Option<u64> = Option.None
+                let mut_j: u64 = 0u64
+                while mut_j < matches.len() {
+                    if matches[mut_j] && mut_found is Option.None {
+                        mut_found = Option.Some(mut_j)
+                    }
+                    mut_j += 1u64
+                }
+                mut_found
+            };
+            let preferred: Option<u64> = if scim_ascii_lower(sub_name.clone()) == "primary".clone()
+                && sub_value is .Bool { value: true }
+            {
+                selected_index
+            } else if scim_patch_value_sets_primary(sub_value.clone()) {
+                selected_index
+            } else {
+                Option.None
+            };
+            let enforced: Vec<std.json.Value> =
+                scim_user_patch_enforce_primary(mut_next, preferred)
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for item in enforced {
+                std.buf.push(mut items, item.clone())
+            }
+            mut_new_container = scim_obj_set(container, attribute_name.clone(), std.json.Value.List { items: items })
+        }
+    }
+    if resolved.enterprise {
+        state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), mut_new_container)
+        if op != "remove".clone() {
+            state.document = scim_user_patch_set_enterprise_schema(state.document.clone(), true)
+        }
+        state.document = scim_user_patch_remove_empty_enterprise(state.document.clone())
+    } else {
+        state.document = mut_new_container
+    }
+    Result.Ok(())
+}
+
+pub fn json_value_str(text: str) -> std.json.Value {
+    std.json.Value.Str { value: text.clone() }
+}
+
+pub fn scim_user_patch_apply_generic(
+    mut state: ScimUserPatchState,
+    op: str,
+    path: str,
+    value: Option<std.json.Value>,
+) -> Result<(), ScimValidationError> {
+    let resolved: ScimUserPatchPath = scim_resolve_user_patch_path(path.clone())?
+    let value_raw: std.json.Value = match value.clone() {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    };
+    if resolved.enterprise_root {
+        if op == "remove".clone() {
+            state.document = scim_obj_remove(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone())
+            state.document = scim_user_patch_set_enterprise_schema(state.document.clone(), false)
+            return Result.Ok(())
+        }
+        let current: Option<std.json.Value> =
+            scim_json_field(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone())
+        let merged: std.json.Value = scim_user_patch_merge_enterprise(current, value_raw)?
+        state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), merged)
+        state.document = scim_user_patch_set_enterprise_schema(state.document.clone(), true)
+        return Result.Ok(())
+    }
+    if !resolved.enterprise
+        && (resolved.attribute_name == "emails".clone() || resolved.attribute_name == "name".clone())
+    {
+        return Result.Err(scim_invalid_path("User PATCH path ${path} is not supported"))
+    }
+    if resolved.multi_valued {
+        return scim_user_patch_apply_multi(mut state, resolved, op, value, path)
+    }
+    let container: std.json.Value = if resolved.enterprise {
+        match scim_json_field(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone()) {
+            .Some(extension) if scim_json_is_object(extension.clone()) => extension,
+            _ => {
+                if op == "remove".clone() {
+                    return Result.Ok(())
+                }
+                let fresh: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+                state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), fresh.clone())
+                state.document = scim_user_patch_set_enterprise_schema(state.document.clone(), true)
+                fresh
+            },
+        }
+    } else {
+        state.document.clone()
+    };
+    let attribute_name: str = resolved.attribute_name.clone();
+    match resolved.sub_attribute_name.clone() {
+        .Some(sub_name) => {
+            let mut_current: std.json.Value = match scim_json_field(container.clone(), attribute_name.clone()) {
+                .Some(inner) if scim_json_is_object(inner.clone()) => inner,
+                _ => {
+                    if op == "remove".clone() {
+                        return Result.Ok(())
+                    }
+                    let fresh: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+                    fresh
+                },
+            };
+            if op == "remove".clone() {
+                mut_current = scim_obj_remove(mut_current.clone(), sub_name.clone())
+                let mut_container: std.json.Value = container.clone()
+                if scim_obj_is_empty(mut_current.clone()) {
+                    mut_container = scim_obj_remove(mut_container, attribute_name.clone())
+                } else {
+                    mut_container = scim_obj_set(mut_container, attribute_name.clone(), mut_current.clone())
+                }
+                if resolved.enterprise {
+                    state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), mut_container)
+                    state.document = scim_user_patch_remove_empty_enterprise(state.document.clone())
+                } else {
+                    state.document = mut_container
+                }
+                return Result.Ok(())
+            }
+            mut_current = scim_obj_set(mut_current, sub_name.clone(), value_raw.clone())
+            let mut_container: std.json.Value = scim_obj_set(container.clone(), attribute_name.clone(), mut_current)
+            if resolved.enterprise {
+                state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), mut_container)
+                state.document = scim_user_patch_set_enterprise_schema(state.document.clone(), true)
+                state.document = scim_user_patch_remove_empty_enterprise(state.document.clone())
+            } else {
+                state.document = mut_container
+            }
+            Result.Ok(())
+        },
+        .None => {
+            if op == "remove".clone() {
+                let mut_container: std.json.Value = scim_obj_remove(container.clone(), attribute_name.clone())
+                if resolved.enterprise {
+                    state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), mut_container)
+                    state.document = scim_user_patch_remove_empty_enterprise(state.document.clone())
+                } else {
+                    state.document = mut_container
+                }
+                return Result.Ok(())
+            }
+            if resolved.enterprise && attribute_name == "manager".clone() && resolved.attribute_type == "complex".clone() {
+                if value_raw is .Str { value: "" } {
+                    let mut_container: std.json.Value = scim_obj_remove(container.clone(), "manager".clone())
+                    state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), mut_container)
+                    state.document = scim_user_patch_remove_empty_enterprise(state.document.clone())
+                    return Result.Ok(())
+                }
+                let current_manager: Option<std.json.Value> = scim_json_field(container.clone(), "manager".clone())
+                let patch: std.json.Value = scim_user_patch_parse_enterprise_object(
+                    {
+                        let obj: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+                        scim_obj_set(obj, "manager".clone(), value_raw.clone())
+                    },
+                    SCIM_ENTERPRISE_USER_SCHEMA.clone(),
+                )?
+                let patch_manager: std.json.Value = scim_json_field(patch.clone(), "manager".clone()) ?? std.json.Value.Null
+                let mut_manager: std.json.Value = match current_manager {
+                    .Some(existing) if scim_json_is_object(existing.clone()) => existing,
+                    _ => std.json.Value.parse("{}".clone()) ?? std.json.Value.Null,
+                }
+                let entries: Vec<(str, std.json.Value)> = scim_obj_entries(patch_manager.clone())
+                for (key, entry_value) in entries {
+                    mut_manager = scim_obj_set(mut_manager, key.clone(), entry_value.clone())
+                }
+                let mut_container: std.json.Value = scim_obj_set(container.clone(), "manager".clone(), mut_manager)
+                state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), mut_container)
+                state.document = scim_user_patch_set_enterprise_schema(state.document.clone(), true)
+                return Result.Ok(())
+            }
+            let mut_new_value: std.json.Value = value_raw.clone()
+            if resolved.attribute_type == "complex".clone() && scim_json_is_object(value_raw.clone()) {
+                let current: Option<std.json.Value> = scim_json_field(container.clone(), attribute_name.clone())
+                let mut_merged: std.json.Value = match current {
+                    .Some(existing) if scim_json_is_object(existing.clone()) => existing,
+                    _ => std.json.Value.parse("{}".clone()) ?? std.json.Value.Null,
+                }
+                let entries: Vec<(str, std.json.Value)> = scim_obj_entries(value_raw.clone())
+                for (key, entry_value) in entries {
+                    mut_merged = scim_obj_set(mut_merged, key.clone(), entry_value.clone())
+                }
+                mut_new_value = mut_merged
+            } else if resolved.attribute_type == "complex".clone() {
+                return Result.Err(scim_invalid("${attribute_name} must be an object"))
+            }
+            let mut_container: std.json.Value = scim_obj_set(container.clone(), attribute_name.clone(), mut_new_value)
+            if resolved.enterprise {
+                state.document = scim_obj_set(state.document.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone(), mut_container)
+                state.document = scim_user_patch_set_enterprise_schema(state.document.clone(), true)
+                state.document = scim_user_patch_remove_empty_enterprise(state.document.clone())
+            } else {
+                state.document = mut_container
+            }
+            Result.Ok(())
+        },
+    }
+}
+
+pub fn scim_user_patch_add_emails(
+    mut state: ScimUserPatchState,
+    value: std.json.Value,
+) -> Result<(), ScimValidationError> {
+    let raw_items: Vec<std.json.Value> = scim_user_patch_values_from_value(value)
+    let mut_additions: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+    let mut_seen_keys: Vec<str> = Vec.new<str>()
+    for item in raw_items {
+        match item {
+            .Object { .. } => (),
+            _ => return Result.Err(scim_invalid("emails must contain between 1 and 20 valid emails")),
+        }
+        let email: ScimCanonicalEmail = match scim_user_patch_read_emails(std.json.Value.List { items: {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            std.buf.push(mut out, item.clone())
+            out
+        } }) {
+            .Ok(values) => values[0u64].clone(),
+            .Err(err) => return Result.Err(err),
+        };
+        let normalized_email: ScimCanonicalEmail = ScimCanonicalEmail {
+            value: scim_ascii_lower(email.value.trim().clone()),
+            primary: email.primary,
+            email_type: scim_normalize_email_type(email.email_type),
+        };
+        let key: str = scim_email_tuple_key(normalized_email.clone())
+        let mut_existing_index: Option<u64> = Option.None
+        let mut_i: u64 = 0u64
+        while mut_i < mut_additions.len() {
+            if scim_email_tuple_key(mut_additions[mut_i].clone()) == key {
+                mut_existing_index = Option.Some(mut_i)
+            }
+            mut_i += 1u64
+        }
+        match mut_existing_index {
+            .Some(index) => {
+                if normalized_email.primary && !mut_additions[index].primary {
+                    mut_additions[index] = ScimCanonicalEmail {
+                        value: mut_additions[index].value.clone(),
+                        primary: true,
+                        email_type: mut_additions[index].email_type.clone(),
+                    }
+                }
+            },
+            .None => {
+                if !mut_seen_keys.contains(key.clone()) {
+                    mut_seen_keys.push(key)
+                    mut_additions.push(normalized_email)
+                }
+            },
+        }
+    }
+    let mut_primary_count: u64 = 0u64
+    for email in mut_additions.clone() {
+        if email.primary {
+            mut_primary_count += 1u64
+        }
+    }
+    if mut_primary_count > 1u64 {
+        return Result.Err(scim_invalid("emails cannot contain multiple primary values"))
+    }
+    let existing_keys: Vec<str> = Vec.new<str>()
+    for email in state.emails.clone() {
+        existing_keys.push(scim_email_tuple_key(email))
+    }
+    let new_emails: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+    for email in mut_additions.clone() {
+        if !existing_keys.contains(scim_email_tuple_key(email.clone())) {
+            new_emails.push(email.clone())
+        }
+    }
+    if new_emails.len() == 0u64 {
+        return Result.Ok(())
+    }
+    let mut_has_primary: bool = false
+    for email in new_emails.clone() {
+        if email.primary {
+            mut_has_primary = true
+        }
+    }
+    let mut_next: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+    for email in state.emails.clone() {
+        mut_next.push(ScimCanonicalEmail {
+            value: email.value.clone(),
+            primary: if mut_has_primary { false } else { email.primary },
+            email_type: email.email_type.clone(),
+        })
+    }
+    for email in new_emails {
+        mut_next.push(email.clone())
+    }
+    scim_user_patch_set_emails(mut state, mut_next)
+}
+
+pub fn scim_user_patch_apply_attribute(
+    mut state: ScimUserPatchState,
+    op: str,
+    path: str,
+    value: Option<std.json.Value>,
+) -> Result<(), ScimValidationError> {
+    let schema_relative: str = scim_strip_core_prefix("User".clone(), path.trim().clone())
+    let canonical_path: str = scim_resolve_canonical_path("User".clone(), path.trim().clone())
+    let lower_path: str = scim_ascii_lower(canonical_path.clone())
+    if lower_path == "id".clone() || lower_path == "schemas".clone() || lower_path == "meta".clone()
+        || lower_path.starts_with("meta.".clone())
+    {
+        return Result.Err(scim_mutability_error("${path} is read-only"))
+    }
+    let value_raw: std.json.Value = match value.clone() {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    };
+    if lower_path == "username".clone() {
+        if op == "remove".clone() {
+            return Result.Err(scim_mutability_error("userName is read-only"))
+        }
+        state.user_name = scim_user_patch_read_string(value_raw, "userName".clone())?
+        return Result.Ok(())
+    }
+    if lower_path == "externalid".clone() {
+        if op == "remove".clone() {
+            state.external_id = Option.None
+            return Result.Ok(())
+        }
+        state.external_id = Option.Some(scim_user_patch_read_string(value_raw, "externalId".clone())?)
+        return Result.Ok(())
+    }
+    if lower_path == "active".clone() {
+        if op == "remove".clone() {
+            state.active = true
+            return Result.Ok(())
+        }
+        let scalar: std.json.Value = match value_raw {
+            .List { items } if items.len() == 1u64 => items[0u64].clone(),
+            other => other,
+        };
+        match scalar {
+            .Bool { value: flag } => {
+                state.active = flag
+                return Result.Ok(())
+            },
+            _ => return Result.Err(scim_invalid("active must be a boolean")),
+        }
+    }
+    if lower_path == "displayname".clone() {
+        if op == "remove".clone() {
+            state.display_name = state.formatted_name.clone()
+        } else {
+            state.display_name = scim_user_patch_read_string(value_raw, "displayName".clone())?
+        }
+        return Result.Ok(())
+    }
+    if lower_path == "name".clone() {
+        if op == "remove".clone() {
+            state.given_name = Option.None
+            state.family_name = Option.None
+            state.middle_name = Option.None
+            state.honorific_prefix = Option.None
+            state.honorific_suffix = Option.None
+            let fallback: str = if !state.display_name.is_empty() {
+                state.display_name.clone()
+            } else {
+                state.primary_email.clone()
+            };
+            scim_user_patch_set_formatted_name(mut state, fallback)
+            return Result.Ok(())
+        }
+        let parsed: (Option<str>, Option<str>, Option<str>, Option<str>, Option<str>, Option<str>) =
+            scim_user_patch_read_name(value_raw)?
+        if parsed.1 is Option.Some { .. } {
+            state.given_name = parsed.1.clone()
+        }
+        if parsed.2 is Option.Some { .. } {
+            state.family_name = parsed.2.clone()
+        }
+        if parsed.3 is Option.Some { .. } {
+            state.middle_name = parsed.3.clone()
+        }
+        if parsed.4 is Option.Some { .. } {
+            state.honorific_prefix = parsed.4.clone()
+        }
+        if parsed.5 is Option.Some { .. } {
+            state.honorific_suffix = parsed.5.clone()
+        }
+        match parsed.0.clone() {
+            .Some(formatted) => scim_user_patch_set_formatted_name(mut state, formatted),
+            .None => (),
+        }
+        return Result.Ok(())
+    }
+    if lower_path == "name.formatted".clone() {
+        if op == "remove".clone() {
+            let composed: str = scim_user_patch_compose_name(state.clone())
+            let fallback: str = if !composed.is_empty() {
+                composed
+            } else if !state.display_name.is_empty() {
+                state.display_name.clone()
+            } else {
+                state.primary_email.clone()
+            };
+            scim_user_patch_set_formatted_name(mut state, fallback)
+        } else {
+            let text: str = scim_user_patch_read_string(value_raw, "name.formatted".clone())?
+            scim_user_patch_set_formatted_name(mut state, text)
+        }
+        return Result.Ok(())
+    }
+    if lower_path == "name.givenname".clone() {
+        state.given_name = if op == "remove".clone() {
+            Option.None
+        } else {
+            Option.Some(scim_user_patch_read_string(value_raw, "name.givenName".clone())?)
+        };
+        return Result.Ok(())
+    }
+    if lower_path == "name.familyname".clone() {
+        state.family_name = if op == "remove".clone() {
+            Option.None
+        } else {
+            Option.Some(scim_user_patch_read_string(value_raw, "name.familyName".clone())?)
+        };
+        return Result.Ok(())
+    }
+    if lower_path == "name.middlename".clone() {
+        state.middle_name = if op == "remove".clone() {
+            Option.None
+        } else {
+            Option.Some(scim_user_patch_read_string(value_raw, "name.middleName".clone())?)
+        };
+        return Result.Ok(())
+    }
+    if lower_path == "name.honorificprefix".clone() {
+        state.honorific_prefix = if op == "remove".clone() {
+            Option.None
+        } else {
+            Option.Some(scim_user_patch_read_string(value_raw, "name.honorificPrefix".clone())?)
+        };
+        return Result.Ok(())
+    }
+    if lower_path == "name.honorificsuffix".clone() {
+        state.honorific_suffix = if op == "remove".clone() {
+            Option.None
+        } else {
+            Option.Some(scim_user_patch_read_string(value_raw, "name.honorificSuffix".clone())?)
+        };
+        return Result.Ok(())
+    }
+    if lower_path == "emails".clone() {
+        if op == "remove".clone() {
+            return Result.Err(scim_invalid("emails cannot be removed"))
+        }
+        if op == "add".clone() {
+            return scim_user_patch_add_emails(mut state, value_raw)
+        }
+        let emails: Vec<ScimCanonicalEmail> = scim_user_patch_read_emails(value_raw)?
+        return scim_user_patch_set_emails(mut state, emails)
+    }
+    if lower_path == "emails.value".clone() {
+        if op == "remove".clone() {
+            return Result.Err(scim_invalid("emails.value cannot be removed"))
+        }
+        let replacement: str = scim_user_patch_read_email(value_raw)?
+        let mut_next: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+        for email in state.emails.clone() {
+            mut_next.push(ScimCanonicalEmail {
+                value: replacement.clone(),
+                primary: email.primary,
+                email_type: email.email_type.clone(),
+            })
+        }
+        return scim_user_patch_set_emails(mut state, mut_next)
+    }
+    let lower_relative: str = scim_ascii_lower(schema_relative.clone())
+    // emails[type eq "..."](.value) and emails[primary eq true].value
+    let mut_email_type: Option<str> = Option.None
+    let mut_email_primary: bool = false
+    let mut_is_email_type_path: bool = false
+    let mut_is_email_primary_path: bool = false
+    match scim_parse_bracket_selector(schema_relative.clone()) {
+        .Some(parsed) => {
+            let attr: str = scim_ascii_lower(parsed.0.clone())
+            if attr == "emails".clone() {
+                match parsed.1.clone() {
+                    .Some(kind) => {
+                        if parsed.3 is Option.None {
+                            mut_is_email_type_path = true
+                            mut_email_type = Option.Some(kind)
+                        } else if parsed.3 == Option.Some("value".clone()) {
+                            mut_is_email_type_path = true
+                            mut_email_type = Option.Some(kind)
+                        }
+                    },
+                    .None => match parsed.2 {
+                        .Some(true) => {
+                            if parsed.3 == Option.Some("value".clone()) {
+                                mut_is_email_primary_path = true
+                            }
+                        },
+                        _ => (),
+                    },
+                }
+            }
+        },
+        .None => (),
+    }
+    let _ = lower_relative
+    if mut_is_email_type_path {
+        let selector: str = mut_email_type.unwrap_or("".clone())
+        if op == "remove".clone() {
+            let remaining: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+            for email in state.emails.clone() {
+                if email.email_type != Option.Some(selector.clone()) {
+                    remaining.push(email.clone())
+                }
+            }
+            if remaining.len() == state.emails.len() {
+                return Result.Ok(())
+            }
+            return scim_user_patch_set_emails(mut state, remaining)
+        }
+        let replacement: str = scim_user_patch_read_email(value_raw)?
+        let mut_has_selection: bool = false
+        for email in state.emails.clone() {
+            if email.email_type == Option.Some(selector.clone()) {
+                mut_has_selection = true
+            }
+        }
+        let mut_next: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+        if !mut_has_selection {
+            for email in state.emails.clone() {
+                mut_next.push(email.clone())
+            }
+            mut_next.push(ScimCanonicalEmail {
+                value: replacement,
+                primary: false,
+                email_type: Option.Some(selector),
+            })
+            return scim_user_patch_set_emails(mut state, mut_next)
+        }
+        for email in state.emails.clone() {
+            if email.email_type == Option.Some(selector.clone()) {
+                mut_next.push(ScimCanonicalEmail {
+                    value: replacement.clone(),
+                    primary: email.primary,
+                    email_type: email.email_type.clone(),
+                })
+            } else {
+                mut_next.push(email.clone())
+            }
+        }
+        return scim_user_patch_set_emails(mut state, mut_next)
+    }
+    if mut_is_email_primary_path {
+        if op == "remove".clone() {
+            return Result.Err(scim_invalid("emails.value cannot be removed"))
+        }
+        let replacement: str = scim_user_patch_read_email(value_raw)?
+        let mut_has_primary: bool = false
+        for email in state.emails.clone() {
+            if email.primary {
+                mut_has_primary = true
+            }
+        }
+        if !mut_has_primary {
+            return Result.Err(scim_no_target_error("No primary email matches the PATCH path"))
+        }
+        let mut_next: Vec<ScimCanonicalEmail> = Vec.new<ScimCanonicalEmail>()
+        for email in state.emails.clone() {
+            mut_next.push(ScimCanonicalEmail {
+                value: if email.primary { replacement.clone() } else { email.value.clone() },
+                primary: email.primary,
+                email_type: email.email_type.clone(),
+            })
+        }
+        return scim_user_patch_set_emails(mut state, mut_next)
+    }
+    scim_user_patch_apply_generic(mut state, op, path, value)
+}
+
+pub fn scim_apply_user_patch(
+    profile: ScimUserProfile,
+    operations: Vec<ScimPatchOp>,
+) -> Result<ScimUserProfile, ScimValidationError> {
+    let mut_document: std.json.Value =
+        scim_json_parse(profile.attributes_json.clone()) ?? std.json.Value.Null
+    mut_document = scim_obj_set(mut_document, "userName".clone(), json_value_str(profile.user_name.clone()))
+    match profile.external_id.clone() {
+        .Some(value) => mut_document = scim_obj_set(mut_document, "externalId".clone(), json_value_str(value)),
+        .None => mut_document = scim_obj_remove(mut_document, "externalId".clone()),
+    }
+    mut_document = scim_obj_set(mut_document, "displayName".clone(), json_value_str(profile.display_name.clone()))
+    mut_document = scim_obj_set(mut_document, "active".clone(), std.json.Value.Bool { value: profile.active })
+    let mut_state: ScimUserPatchState = ScimUserPatchState {
+        user_name: profile.user_name.clone(),
+        primary_email: profile.primary_email.clone(),
+        display_name: profile.display_name.clone(),
+        formatted_name: profile.formatted_name.clone(),
+        given_name: profile.given_name.clone(),
+        family_name: profile.family_name.clone(),
+        middle_name: Option.None,
+        honorific_prefix: Option.None,
+        honorific_suffix: Option.None,
+        external_id: profile.external_id.clone(),
+        active: profile.active,
+        emails: profile.emails.clone(),
+        document: mut_document.clone(),
+    };
+    // Preserve any additional name components present in stored attributes.
+    match scim_json_field(mut_document.clone(), "name".clone()) {
+        .Some(name_value) => {
+            match scim_json_field(name_value.clone(), "middleName".clone()) {
+                .Some(.Str { value }) => mut_state.middle_name = Option.Some(value),
+                _ => (),
+            }
+            match scim_json_field(name_value.clone(), "honorificPrefix".clone()) {
+                .Some(.Str { value }) => mut_state.honorific_prefix = Option.Some(value),
+                _ => (),
+            }
+            match scim_json_field(name_value, "honorificSuffix".clone()) {
+                .Some(.Str { value }) => mut_state.honorific_suffix = Option.Some(value),
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    let expanded: Vec<ScimPatchOp> = scim_expand_user_patch_nulls(operations)?
+    for operation in expanded {
+        let path_text: Option<str> = match operation.path.clone() {
+            .Some(value) => {
+                let trimmed: str = value.trim().clone()
+                if trimmed.is_empty() { Option.None } else { Option.Some(trimmed) }
+            },
+            .None => Option.None,
+        };
+        match path_text {
+            .Some(path) => {
+                scim_user_patch_apply_attribute(
+                    mut mut_state,
+                    operation.op.clone(),
+                    path,
+                    operation.value.clone(),
+                )?
+            },
+            .None => {
+                if operation.op == "remove".clone() {
+                    return Result.Err(scim_no_target_error("A remove User PATCH operation requires a path"))
+                }
+                let value_raw: std.json.Value = match operation.value.clone() {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                };
+                if !scim_json_is_object(value_raw.clone()) {
+                    return Result.Err(scim_invalid("A pathless User PATCH value must be an object"))
+                }
+                let entries: Vec<(str, std.json.Value)> = scim_obj_entries(value_raw.clone())
+                for (attribute, entry) in entries {
+                    scim_user_patch_apply_attribute(
+                        mut mut_state,
+                        operation.op.clone(),
+                        attribute.clone(),
+                        Option.Some(entry.clone()),
+                    )?
+                }
+            },
+        }
+    }
+    // Finalize document from state and validate.
+    mut_state.document = scim_obj_set(mut_state.document.clone(), "userName".clone(), json_value_str(mut_state.user_name.clone()))
+    match mut_state.external_id.clone() {
+        .Some(value) => mut_state.document = scim_obj_set(mut_state.document.clone(), "externalId".clone(), json_value_str(value)),
+        .None => mut_state.document = scim_obj_remove(mut_state.document.clone(), "externalId".clone()),
+    }
+    mut_state.document = scim_obj_set(mut_state.document.clone(), "displayName".clone(), json_value_str(mut_state.display_name.clone()))
+    mut_state.document = scim_obj_set(mut_state.document.clone(), "active".clone(), std.json.Value.Bool { value: mut_state.active })
+    let mut_name: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+    mut_name = scim_obj_set(mut_name, "formatted".clone(), json_value_str(mut_state.formatted_name.clone()))
+    match mut_state.given_name.clone() {
+        .Some(value) => mut_name = scim_obj_set(mut_name, "givenName".clone(), json_value_str(value)),
+        .None => (),
+    }
+    match mut_state.family_name.clone() {
+        .Some(value) => mut_name = scim_obj_set(mut_name, "familyName".clone(), json_value_str(value)),
+        .None => (),
+    }
+    match mut_state.middle_name.clone() {
+        .Some(value) => mut_name = scim_obj_set(mut_name, "middleName".clone(), json_value_str(value)),
+        .None => (),
+    }
+    match mut_state.honorific_prefix.clone() {
+        .Some(value) => mut_name = scim_obj_set(mut_name, "honorificPrefix".clone(), json_value_str(value)),
+        .None => (),
+    }
+    match mut_state.honorific_suffix.clone() {
+        .Some(value) => mut_name = scim_obj_set(mut_name, "honorificSuffix".clone(), json_value_str(value)),
+        .None => (),
+    }
+    mut_state.document = scim_obj_set(mut_state.document.clone(), "name".clone(), mut_name)
+    mut_state.document = scim_obj_set(
+        mut_state.document.clone(),
+        "emails".clone(),
+        scim_json_parse(scim_emails_serialized(mut_state.emails.clone())) ?? std.json.Value.Null,
+    )
+    match scim_normalize_user_input(mut_state.document.clone()) {
+        .Ok(normalized) => Result.Ok(normalized),
+        .Err(err) => Result.Err(scim_invalid("User: ${err.detail}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group PATCH
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ScimGroupPatchResult {
+    pub display_name: str,
+    pub external_id: Option<str>,
+    pub member_ids: Vec<str>,
+}
+
+pub fn scim_group_patch_path_target(path: str) -> str {
+    let normalized: str = scim_ascii_lower(scim_strip_core_prefix("Group".clone(), path.trim().clone()))
+    if normalized == "members".clone() {
+        return "entries".clone()
+    }
+    if normalized == "schemas".clone() || normalized == "meta".clone() {
+        return "readOnly".clone()
+    }
+    "value".clone()
+}
+
+pub fn scim_split_group_null_record(
+    record: std.json.Value,
+) -> Result<(std.json.Value, Vec<ScimPatchOp>), ScimValidationError> {
+    let mut_kept: std.json.Value = std.json.Value.parse("{}".clone()) ?? std.json.Value.Null
+    let mut_removals: Vec<ScimPatchOp> = Vec.new<ScimPatchOp>()
+    let entries: Vec<(str, std.json.Value)> = scim_obj_entries(record.clone())
+    for (attribute, entry) in entries {
+        let target_kind: str = scim_group_patch_path_target(attribute.clone())
+        if entry is .Null {
+            if target_kind == "readOnly".clone() {
+                continue
+            }
+            mut_removals.push(ScimPatchOp {
+                op: "remove".clone(),
+                path: Option.Some(attribute.clone()),
+                value: Option.None,
+            })
+            continue
+        }
+        if target_kind == "entries".clone() {
+            mut_kept = scim_obj_set(mut_kept, attribute, scim_strip_nulls(entry.clone(), 0u64))
+        } else {
+            mut_kept = scim_obj_set(mut_kept, attribute, entry.clone())
+        }
+    }
+    Result.Ok((mut_kept, mut_removals))
+}
+
+pub fn scim_expand_group_patch_nulls(
+    operations: Vec<ScimPatchOp>,
+) -> Result<Vec<ScimPatchOp>, ScimValidationError> {
+    let out: Vec<ScimPatchOp> = Vec.new<ScimPatchOp>()
+    for operation in operations {
+        if operation.op == "remove".clone() {
+            out.push(operation.clone())
+            continue
+        }
+        let path_text: Option<str> = match operation.path.clone() {
+            .Some(value) => {
+                let trimmed: str = value.trim().clone()
+                if trimmed.is_empty() { Option.None } else { Option.Some(trimmed) }
+            },
+            .None => Option.None,
+        };
+        match path_text {
+            .Some(path) => match operation.value.clone() {
+                .Some(value) if value is .Null => {
+                    let kind: str = scim_group_patch_path_target(path.clone())
+                    if kind == "readOnly".clone() {
+                        continue
+                    }
+                    out.push(ScimPatchOp {
+                        op: "remove".clone(),
+                        path: Option.Some(path),
+                        value: Option.None,
+                    })
+                },
+                _ => out.push(operation.clone()),
+            },
+            .None => match operation.value.clone() {
+                .Some(value) if scim_json_is_object(value.clone()) => {
+                    let split: (std.json.Value, Vec<ScimPatchOp>) = scim_split_group_null_record(value.clone())?
+                    let kept_keys: u64 = scim_obj_keys(split.0.clone()).len()
+                    let original_keys: u64 = scim_obj_keys(value.clone()).len()
+                    if kept_keys > 0u64 || original_keys == 0u64 {
+                        out.push(ScimPatchOp {
+                            op: operation.op.clone(),
+                            path: Option.None,
+                            value: Option.Some(split.0.clone()),
+                        })
+                    }
+                    for removal in split.1.clone() {
+                        out.push(removal.clone())
+                    }
+                },
+                _ => out.push(operation.clone()),
+            },
+        }
+    }
+    Result.Ok(out)
+}
+
+pub fn scim_group_patch_read_member_ids(
+    value: std.json.Value,
+) -> Result<Vec<str>, ScimValidationError> {
+    let items: Vec<std.json.Value> = match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        },
+        _ => return Result.Err(scim_invalid("members must be an array")),
+    };
+    if items.len() > SCIM_MAX_GROUP_MEMBERS {
+        return Result.Err(scim_invalid("Groups cannot contain more than ${SCIM_MAX_GROUP_MEMBERS} direct members"))
+    }
+    let ids: Vec<str> = Vec.new<str>()
+    for item in items {
+        match item {
+            .Object { .. } => (),
+            _ => return Result.Err(scim_invalid("Group members must reference a SCIM User")),
+        }
+        let member_value: str = match scim_json_field(item.clone(), "value".clone()) {
+            .Some(.Str { value }) => value,
+            _ => return Result.Err(scim_invalid("Group members must reference a SCIM User")),
+        };
+        if member_value.trim().is_empty() {
+            return Result.Err(scim_invalid("Group members must reference a SCIM User"))
+        }
+        match scim_json_field(item.clone(), "type".clone()) {
+            .None => (),
+            .Some(.Str { value }) => if scim_ascii_lower(value.trim().clone()) != "user" {
+                return Result.Err(scim_invalid("Group members must reference a SCIM User"))
+            },
+            .Some(_) => return Result.Err(scim_invalid("Group members must reference a SCIM User")),
+        }
+        if !ids.contains(member_value.clone()) {
+            ids.push(member_value)
+        }
+    }
+    Result.Ok(ids)
+}
+
+pub fn scim_group_patch_read_member_id_from_path(path: str) -> Option<str> {
+    let normalized: str = scim_strip_core_prefix("Group".clone(), path.trim().clone())
+    let lower: str = scim_ascii_lower(normalized.clone())
+    if !lower.starts_with("members".clone()) {
+        return Option.None
+    }
+    let open: u64 = match scim_find_substring(lower.clone(), "[".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let close: u64 = match scim_find_substring(lower.clone(), "]".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if close <= open {
+        return Option.None
+    }
+    let inside: str = normalized[open + 1u64..close].trim().clone()
+    let lower_inside: str = scim_ascii_lower(inside.clone())
+    if !lower_inside.starts_with("value".clone()) {
+        return Option.None
+    }
+    let after_value: str = inside["value".len..inside.len].trim().clone()
+    let lower_after: str = scim_ascii_lower(after_value.clone())
+    if !lower_after.starts_with("eq".clone()) {
+        return Option.None
+    }
+    let raw: str = after_value[2u64..after_value.len].trim().clone()
+    let parsed: Option<std.json.Value> = scim_json_parse(raw)
+    match parsed {
+        .Some(.Str { value }) if !value.is_empty() => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn scim_group_patch_read_string(value: std.json.Value, attribute: str) -> Result<str, ScimValidationError> {
+    let scalar: std.json.Value = match value {
+        .List { items } if items.len() == 1u64 => items[0u64].clone(),
+        other => other,
+    };
+    match scalar {
+        .Str { value } => {
+            let trimmed: str = value.trim().clone()
+            if trimmed.is_empty() {
+                Result.Err(scim_invalid("${attribute} must be a non-empty string"))
+            } else {
+                Result.Ok(trimmed)
+            }
+        },
+        _ => Result.Err(scim_invalid("${attribute} must be a non-empty string")),
+    }
+}
+
+pub fn scim_group_patch_apply_attribute(
+    display_name: str,
+    external_id: Option<str>,
+    op: str,
+    path: str,
+    value: Option<std.json.Value>,
+) -> Result<(str, Option<str>), ScimValidationError> {
+    let mut_display: str = display_name.clone()
+    let mut_external: Option<str> = external_id.clone()
+    let normalized: str = scim_ascii_lower(scim_strip_core_prefix("Group".clone(), path.trim().clone()))
+    if normalized == "id".clone() || normalized == "schemas".clone() || normalized == "meta".clone()
+        || normalized.starts_with("meta.".clone())
+    {
+        return Result.Err(scim_mutability_error("${path} is read-only"))
+    }
+    if normalized == "displayname".clone() {
+        if op == "remove".clone() {
+            return Result.Err(scim_mutability_error("displayName is required and cannot be removed"))
+        }
+        let raw: std.json.Value = match value {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        };
+        mut_display = scim_group_patch_read_string(raw, "displayName".clone())?
+        return Result.Ok((mut_display, mut_external))
+    }
+    if normalized == "externalid".clone() {
+        if op == "remove".clone() {
+            mut_external = Option.None
+        } else {
+            let raw: std.json.Value = match value {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            };
+            mut_external = Option.Some(scim_group_patch_read_string(raw, "externalId".clone())?)
+        }
+        return Result.Ok((mut_display, mut_external))
+    }
+    Result.Err(scim_invalid_path("Unsupported Group PATCH path"))
+}
+
+pub fn scim_apply_group_patch(
+    group_id: str,
+    current_display_name: str,
+    current_external_id: Option<str>,
+    current_member_ids: Vec<str>,
+    operations: Vec<ScimPatchOp>,
+) -> Result<ScimGroupPatchResult, ScimValidationError> {
+    let mut_display_name: str = current_display_name.clone()
+    let mut_external_id: Option<str> = current_external_id.clone()
+    let mut_member_ids: Vec<str> = Vec.new<str>()
+    for member_id in current_member_ids.clone() {
+        mut_member_ids.push(member_id.clone())
+    }
+    let expanded: Vec<ScimPatchOp> = scim_expand_group_patch_nulls(operations)?
+    for operation in expanded {
+        let path_text: Option<str> = match operation.path.clone() {
+            .Some(value) => {
+                let trimmed: str = value.trim().clone()
+                if trimmed.is_empty() { Option.None } else { Option.Some(trimmed) }
+            },
+            .None => Option.None,
+        };
+        match path_text {
+            .Some(path) => {
+                let normalized: str =
+                    scim_ascii_lower(scim_strip_core_prefix("Group".clone(), path.trim().clone()))
+                if normalized == "members".clone() {
+                    if operation.op == "add".clone() {
+                        let raw: std.json.Value = operation.value.clone().unwrap_or(std.json.Value.Null)
+                        for member_id in scim_group_patch_read_member_ids(raw)? {
+                            if !mut_member_ids.contains(member_id.clone()) {
+                                mut_member_ids.push(member_id.clone())
+                            }
+                        }
+                    } else if operation.op == "replace".clone() {
+                        mut_member_ids = Vec.new<str>()
+                        let raw: std.json.Value = operation.value.clone().unwrap_or(std.json.Value.Null)
+                        for member_id in scim_group_patch_read_member_ids(raw)? {
+                            if !mut_member_ids.contains(member_id.clone()) {
+                                mut_member_ids.push(member_id.clone())
+                            }
+                        }
+                    } else if operation.value is Option.None {
+                        mut_member_ids = Vec.new<str>()
+                    } else {
+                        let raw: std.json.Value = operation.value.clone().unwrap_or(std.json.Value.Null)
+                        let remove_ids: Vec<str> = scim_group_patch_read_member_ids(raw)?
+                        let remaining: Vec<str> = Vec.new<str>()
+                        for member_id in mut_member_ids.clone() {
+                            if !remove_ids.contains(member_id.clone()) {
+                                remaining.push(member_id.clone())
+                            }
+                        }
+                        mut_member_ids = remaining
+                    }
+                    continue
+                }
+                let value_member_id: Option<str> = scim_group_patch_read_member_id_from_path(path.clone())
+                if operation.op == "remove".clone() && value_member_id is Option.Some { .. } {
+                    let target_id: str = value_member_id.unwrap_or("".clone())
+                    let remaining: Vec<str> = Vec.new<str>()
+                    for member_id in mut_member_ids.clone() {
+                        if member_id != target_id {
+                            remaining.push(member_id.clone())
+                        }
+                    }
+                    mut_member_ids = remaining
+                    continue
+                }
+                let updated: (str, Option<str>) = scim_group_patch_apply_attribute(
+                    mut_display_name.clone(),
+                    mut_external_id.clone(),
+                    operation.op.clone(),
+                    path.clone(),
+                    operation.value.clone(),
+                )?
+                mut_display_name = updated.0
+                mut_external_id = updated.1
+            },
+            .None => {
+                if operation.op == "remove".clone() {
+                    return Result.Err(scim_no_target_error("A pathless remove operation has no target"))
+                }
+                let value_raw: std.json.Value = match operation.value.clone() {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                };
+                if !scim_json_is_object(value_raw.clone()) {
+                    return Result.Err(scim_invalid("A pathless Group PATCH value must be an object"))
+                }
+                let entries: Vec<(str, std.json.Value)> = scim_obj_entries(value_raw.clone())
+                for (attribute, entry) in entries {
+                    let normalized: str = scim_ascii_lower(attribute.clone())
+                    if normalized == "id".clone() {
+                        match entry {
+                            .Str { value } if value == group_id => (),
+                            _ => return Result.Err(scim_mutability_error("A Group PATCH cannot change id")),
+                        }
+                        continue
+                    }
+                    if normalized == "schemas".clone() || normalized == "meta".clone() {
+                        continue
+                    }
+                    if normalized == "members".clone() {
+                        let ids: Vec<str> = scim_group_patch_read_member_ids(entry.clone())?
+                        if operation.op == "replace".clone() {
+                            mut_member_ids = Vec.new<str>()
+                        }
+                        for member_id in ids {
+                            if !mut_member_ids.contains(member_id.clone()) {
+                                mut_member_ids.push(member_id.clone())
+                            }
+                        }
+                        continue
+                    }
+                    let updated: (str, Option<str>) = scim_group_patch_apply_attribute(
+                        mut_display_name.clone(),
+                        mut_external_id.clone(),
+                        operation.op.clone(),
+                        attribute.clone(),
+                        Option.Some(entry.clone()),
+                    )?
+                    mut_display_name = updated.0
+                    mut_external_id = updated.1
+                }
+            },
+        }
+    }
+    if mut_member_ids.len() > SCIM_MAX_GROUP_MEMBERS {
+        return Result.Err(scim_invalid("Groups cannot contain more than ${SCIM_MAX_GROUP_MEMBERS} direct members"))
+    }
+    Result.Ok(ScimGroupPatchResult {
+        display_name: mut_display_name,
+        external_id: mut_external_id,
+        member_ids: mut_member_ids,
+    })
+}

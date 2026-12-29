@@ -532,10 +532,14 @@ it("exercises native boundaries", { timeout: 120_000 }, async () => {
     // Reviewed Task 3.7 HTTP revision raises Blood's explicit head ceiling to
     // 16384 bytes (matching Node's default 16384 header budget). Blood accepts
     // 16384 and rejects 16385 with 431; Node's total-head boundary also depends
-    // on request-line length (observed 16417 for this fixture), so the Blood
-    // bound is intentionally conservative and documented.
+    // on request-line length (observed 16417 for this fixture), while Bun's
+    // HTTP server enforces the 16384 head ceiling strictly (431 at 16385).
     expect(peerUnder).toEqual({ status: 200, body: "ok" });
-    expect(peerOver).toEqual({ status: 200, body: "ok" });
+    expect(peerOver).toEqual(
+      typeof process.versions.bun === "string"
+        ? { status: 431, body: "" }
+        : { status: 200, body: "ok" },
+    );
   } finally {
     if (nodePeer) {
       await nodePeer.close().catch(() => {});

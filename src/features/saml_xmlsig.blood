@@ -1,0 +1,1016 @@
+namespace bloody_auth
+
+// Pure Blood X.509 certificate parsing/validation and XMLDSig verification
+// for SAML 2.0. Verifies enveloped signatures (RSA-SHA1/256/384/512 and
+// ECDSA-SHA256/384/512 over SHA1/256/384/512 digests) against explicitly
+// configured trust anchors; embedded KeyInfo certificates are never trusted.
+// Functional interoperability only; crypto remains unaudited.
+
+pub const SAML_DSIG_NS: str = "http://www.w3.org/2000/09/xmldsig#"
+pub const SAML_DSIG_ENVELOPED_TRANSFORM: str =
+    "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
+pub const SAML_DSIG_EXC_C14N: str = "http://www.w3.org/2001/10/xml-exc-c14n#"
+pub const SAML_DSIG_SIG_RSA_SHA1: str =
+    "http://www.w3.org/2000/09/xmldsig#rsa-sha1"
+pub const SAML_DSIG_SIG_RSA_SHA256: str =
+    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+pub const SAML_DSIG_SIG_RSA_SHA384: str =
+    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"
+pub const SAML_DSIG_SIG_RSA_SHA512: str =
+    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"
+pub const SAML_DSIG_SIG_ECDSA_SHA256: str =
+    "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+pub const SAML_DSIG_SIG_ECDSA_SHA384: str =
+    "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384"
+pub const SAML_DSIG_SIG_ECDSA_SHA512: str =
+    "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512"
+pub const SAML_DSIG_DIGEST_SHA1: str =
+    "http://www.w3.org/2000/09/xmldsig#sha1"
+pub const SAML_DSIG_DIGEST_SHA256: str =
+    "http://www.w3.org/2001/04/xmlenc#sha256"
+pub const SAML_DSIG_DIGEST_SHA384: str =
+    "http://www.w3.org/2001/04/xmldsig-more#sha384"
+pub const SAML_DSIG_DIGEST_SHA512: str =
+    "http://www.w3.org/2001/04/xmlenc#sha512"
+
+@derive(Eq)
+pub struct SamlX509Cert {
+    pub der: Vec<u8>,
+    pub serial_hex: str,
+    pub sig_alg_oid: str,
+    pub issuer_der: Vec<u8>,
+    pub subject_der: Vec<u8>,
+    pub not_before_s: i64,
+    pub not_after_s: i64,
+    pub key_usage_present: bool,
+    pub key_usage_digital_signature: bool,
+    pub key_kind: str,
+    pub key_curve: str,
+    pub n: Vec<u8>,
+    pub e: Vec<u8>,
+    pub x: Vec<u8>,
+    pub y: Vec<u8>,
+}
+
+priv fn saml_x509_strip_ws(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn saml_b64_decode(text: str) -> Option<Vec<u8>> {
+    let cleaned: str = saml_x509_strip_ws(text)
+    if cleaned.is_empty() || cleaned.len > 2_000_000u64 {
+        return Option.None
+    }
+    let raw: Vec<u8> = std.bytes.of_str(cleaned)
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+pub fn saml_b64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+pub fn saml_cert_der_from_pem(cert: str) -> Option<Vec<u8>> {
+    if cert.is_empty() || cert.len > 1_048_576u64 {
+        return Option.None
+    }
+    let mut_body: str = cert.clone()
+    if cert.contains("-----BEGIN".clone()) {
+        let begin: Option<u64> = saml_find_substring(cert.clone(), "-----BEGIN CERTIFICATE-----".clone())
+        let end: Option<u64> = saml_find_substring(cert.clone(), "-----END CERTIFICATE-----".clone())
+        match begin {
+            .Some(start) => match end {
+                .Some(finish) => if finish > start + 27u64 {
+                    mut_body = cert[start + 27u64..finish].clone()
+                } else {
+                    return Option.None
+                },
+                .None => return Option.None,
+            },
+            .None => return Option.None,
+        }
+    }
+    saml_b64_decode(mut_body)
+}
+
+priv fn saml_find_substring(text: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len > text.len {
+        return Option.None
+    }
+    let mut_pos: u64 = 0u64
+    while mut_pos + needle.len <= text.len {
+        let mut_i: u64 = 0u64
+        let mut_match: bool = true
+        while mut_i < needle.len {
+            if text.byte(mut_pos + mut_i) != needle.byte(mut_i) {
+                mut_match = false
+                break
+            }
+            mut_i += 1u64
+        }
+        if mut_match {
+            return Option.Some(mut_pos)
+        }
+        mut_pos += 1u64
+    }
+    Option.None
+}
+
+priv fn saml_der_tlv(data: [u8], pos: u64) -> Option<(u8, u64, u64, u64)> {
+    if pos >= data.len {
+        return Option.None
+    }
+    let tag: u8 = data[pos]
+    if (tag & 0x1fu8) == 0x1fu8 {
+        return Option.None
+    }
+    if pos + 1u64 >= data.len {
+        return Option.None
+    }
+    let len_byte: u8 = data[pos + 1u64]
+    let mut_len: u64 = 0u64
+    let mut_content: u64 = pos + 2u64
+    if len_byte < 0x80u8 {
+        mut_len = len_byte.to_u64()
+    } else {
+        let count: u64 = (len_byte & 0x7fu8).to_u64()
+        if count == 0u64 || count > 4u64 || pos + 2u64 + count > data.len {
+            return Option.None
+        }
+        let mut_i: u64 = 0u64
+        while mut_i < count {
+            mut_len = (mut_len << 8u8) | data[pos + 2u64 + mut_i].to_u64()
+            mut_i += 1u64
+        }
+        if mut_len < 128u64 {
+            return Option.None
+        }
+        mut_content = pos + 2u64 + count
+    }
+    let mut_end: u64 = mut_content + mut_len
+    if mut_end > data.len {
+        return Option.None
+    }
+    Option.Some((tag, mut_content, mut_len, mut_end))
+}
+
+priv fn saml_der_oid(data: [u8]) -> Option<str> {
+    if data.len == 0u64 || data.len > 64u64 {
+        return Option.None
+    }
+    let first: u64 = data[0u64].to_u64()
+    let arc1: u64 = if first < 40u64 {
+        0u64
+    } else if first < 80u64 {
+        1u64
+    } else {
+        2u64
+    };
+    let arc2: u64 = if first < 40u64 {
+        first
+    } else if first < 80u64 {
+        first - 40u64
+    } else {
+        first - 80u64
+    };
+    let out: str = "${std.text.show(arc1)}.${std.text.show(arc2)}".clone()
+    let mut_i: u64 = 1u64
+    while mut_i < data.len {
+        let mut_value: u64 = 0u64
+        let mut_count: u64 = 0u64
+        let mut_done: bool = false
+        while mut_i < data.len && !mut_done {
+            let b: u8 = data[mut_i]
+            mut_i += 1u64
+            mut_count += 1u64
+            if mut_count > 10u64 {
+                return Option.None
+            }
+            mut_value = (mut_value << 7u8) | (b & 0x7fu8).to_u64()
+            if (b & 0x80u8) == 0u8 {
+                mut_done = true
+            }
+        }
+        if !mut_done {
+            return Option.None
+        }
+        out.push(".")
+        out.push(std.text.show(mut_value))
+    }
+    Option.Some(out)
+}
+
+priv fn saml_der_positive_bytes(data: [u8]) -> Option<Vec<u8>> {
+    if data.len == 0u64 || data.len > 2048u64 {
+        return Option.None
+    }
+    if (data[0u64] & 0x80u8) != 0u8 {
+        return Option.None
+    }
+    let mut_start: u64 = 0u64
+    while mut_start + 1u64 < data.len && data[mut_start] == 0u8 {
+        mut_start += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len - mut_start)
+    let mut_i: u64 = mut_start
+    while mut_i < data.len {
+        out.push(data[mut_i])
+        mut_i += 1u64
+    }
+    if out.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+priv fn saml_der_integer_bytes(data: [u8]) -> Option<Vec<u8>> {
+    if data.len == 0u64 {
+        return Option.None
+    }
+    saml_der_positive_bytes(data)
+}
+
+priv fn saml_der_small_int(data: [u8]) -> Option<i64> {
+    if data.len == 0u64 || data.len > 8u64 {
+        return Option.None
+    }
+    let mut_value: i64 = 0i64
+    let mut_i: u64 = 0u64
+    while mut_i < data.len {
+        mut_value = (mut_value << 8i64) | data[mut_i].to_i64()
+        mut_i += 1u64
+    }
+    Option.Some(mut_value)
+}
+
+priv fn saml_parse_fixed_digits(text: str, start: u64, len: u64) -> Option<i64> {
+    if start + len > text.len {
+        return Option.None
+    }
+    let mut_value: i64 = 0i64
+    let mut_i: u64 = 0u64
+    while mut_i < len {
+        let b: u8 = text.byte(start + mut_i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        mut_value = mut_value * 10i64 + (b - 48u8).to_i64()
+        mut_i += 1u64
+    }
+    Option.Some(mut_value)
+}
+
+pub fn saml_x509_time_to_epoch(text: str) -> Option<i64> {
+    let trimmed: str = text.trim().clone()
+    let len: u64 = trimmed.len
+    let mut_year: i64 = 0i64
+    let mut_month: i64 = 0i64
+    let mut_day: i64 = 0i64
+    let mut_hour: i64 = 0i64
+    let mut_minute: i64 = 0i64
+    let mut_second: i64 = 0i64
+    if len == 13u64 && trimmed.byte(12u64) == 90u8 {
+        let yy: i64 = saml_parse_fixed_digits(trimmed.clone(), 0u64, 2u64)?
+        mut_year = if yy >= 50i64 { 1900i64 + yy } else { 2000i64 + yy }
+        mut_month = saml_parse_fixed_digits(trimmed.clone(), 2u64, 2u64)?
+        mut_day = saml_parse_fixed_digits(trimmed.clone(), 4u64, 2u64)?
+        mut_hour = saml_parse_fixed_digits(trimmed.clone(), 6u64, 2u64)?
+        mut_minute = saml_parse_fixed_digits(trimmed.clone(), 8u64, 2u64)?
+        mut_second = saml_parse_fixed_digits(trimmed.clone(), 10u64, 2u64)?
+    } else if len == 15u64 && trimmed.byte(14u64) == 90u8 {
+        mut_year = saml_parse_fixed_digits(trimmed.clone(), 0u64, 4u64)?
+        mut_month = saml_parse_fixed_digits(trimmed.clone(), 4u64, 2u64)?
+        mut_day = saml_parse_fixed_digits(trimmed.clone(), 6u64, 2u64)?
+        mut_hour = saml_parse_fixed_digits(trimmed.clone(), 8u64, 2u64)?
+        mut_minute = saml_parse_fixed_digits(trimmed.clone(), 10u64, 2u64)?
+        mut_second = saml_parse_fixed_digits(trimmed.clone(), 12u64, 2u64)?
+    } else {
+        return Option.None
+    }
+    if mut_month < 1i64 || mut_month > 12i64 || mut_day < 1i64 || mut_day > 31i64
+        || mut_hour > 23i64 || mut_minute > 59i64 || mut_second > 60i64
+    {
+        return Option.None
+    }
+    let y: i64 = mut_year - (if mut_month <= 2i64 { 1i64 } else { 0i64 })
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = mut_month + (if mut_month > 2i64 { -3i64 } else { 9i64 })
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + mut_day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    Option.Some(days * 86400i64 + mut_hour * 3600i64 + mut_minute * 60i64 + mut_second)
+}
+
+pub fn saml_x509_parse_pem(cert_pem: str) -> Option<SamlX509Cert> {
+    let der: Vec<u8> = saml_cert_der_from_pem(cert_pem.clone())?
+    let outer: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), 0u64)?
+    if outer.0 != 0x30u8 || outer.3 != der.len() {
+        return Option.None
+    }
+    let tbs: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), outer.1)?
+    if tbs.0 != 0x30u8 {
+        return Option.None
+    }
+    let tbs_der: Vec<u8> = Vec.with_capacity<u8>(tbs.2 + 8u64)
+    let mut_t: u64 = tbs.1
+    let tbs_start_tag: u64 = tbs.1 - 2u64
+    // Re-encode exact TLV slice: locate the tag start.
+    let mut_tag_pos: u64 = tbs.1
+    while mut_tag_pos > 0u64 && der[mut_tag_pos - 1u64] != 0x30u8 {
+        mut_tag_pos -= 1u64
+    }
+    if mut_tag_pos == 0u64 {
+        return Option.None
+    }
+    mut_tag_pos -= 1u64
+    let mut_s: u64 = mut_tag_pos
+    while mut_s < tbs.3 {
+        tbs_der.push(der[mut_s])
+        mut_s += 1u64
+    }
+    let _ = mut_t;
+    let _ = tbs_start_tag;
+    // Outer signature algorithm and signature value.
+    let outer_sig_alg: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), tbs.3)?
+    if outer_sig_alg.0 != 0x30u8 {
+        return Option.None
+    }
+    let outer_sig_oid_tlv: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), outer_sig_alg.1)?
+    if outer_sig_oid_tlv.0 != 0x06u8 {
+        return Option.None
+    }
+    let outer_sig_oid: str = saml_der_oid(der[outer_sig_oid_tlv.1..outer_sig_oid_tlv.1 + outer_sig_oid_tlv.2])?
+    let outer_sig_value: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), outer_sig_alg.3)?
+    if outer_sig_value.0 != 0x03u8 || outer_sig_value.2 < 1u64 {
+        return Option.None
+    }
+    let _ = outer_sig_value;
+    // TBS fields.
+    let mut_pos: u64 = tbs.1
+    let tbs_end: u64 = tbs.1 + tbs.2
+    let first: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_pos)?
+    if first.0 == 0xa0u8 {
+        let inner: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), first.1)?
+        if inner.0 != 0x02u8 {
+            return Option.None
+        }
+        mut_pos = first.3
+    }
+    let serial: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_pos)?
+    if serial.0 != 0x02u8 {
+        return Option.None
+    }
+    let serial_hex: str = std.enc.hex_str(der[serial.1..serial.1 + serial.2])
+    mut_pos = serial.3
+    let tbs_sig_alg: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_pos)?
+    if tbs_sig_alg.0 != 0x30u8 {
+        return Option.None
+    }
+    let tbs_sig_oid_tlv: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), tbs_sig_alg.1)?
+    if tbs_sig_oid_tlv.0 != 0x06u8 {
+        return Option.None
+    }
+    let tbs_sig_oid: str = saml_der_oid(der[tbs_sig_oid_tlv.1..tbs_sig_oid_tlv.1 + tbs_sig_oid_tlv.2])?
+    mut_pos = tbs_sig_alg.3
+    let issuer: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_pos)?
+    if issuer.0 != 0x30u8 {
+        return Option.None
+    }
+    let issuer_der: Vec<u8> = der[issuer.1..issuer.3].to_vec()
+    mut_pos = issuer.3
+    let validity: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_pos)?
+    if validity.0 != 0x30u8 {
+        return Option.None
+    }
+    let nb: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), validity.1)?
+    let na: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), nb.3)?
+    if na.3 > validity.3 {
+        return Option.None
+    }
+    let nb_text: str = try { std.bytes.to_str(der[nb.1..nb.1 + nb.2])? } catch { _ => return Option.None };
+    let na_text: str = try { std.bytes.to_str(der[na.1..na.1 + na.2])? } catch { _ => return Option.None };
+    let not_before_s: i64 = saml_x509_time_to_epoch(nb_text)?
+    let not_after_s: i64 = saml_x509_time_to_epoch(na_text)?
+    mut_pos = validity.3
+    let subject: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_pos)?
+    if subject.0 != 0x30u8 {
+        return Option.None
+    }
+    let subject_der: Vec<u8> = der[subject.1..subject.3].to_vec()
+    mut_pos = subject.3
+    let spki: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_pos)?
+    if spki.0 != 0x30u8 {
+        return Option.None
+    }
+    let spki_alg: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), spki.1)?
+    if spki_alg.0 != 0x30u8 {
+        return Option.None
+    }
+    let spki_oid_tlv: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), spki_alg.1)?
+    if spki_oid_tlv.0 != 0x06u8 {
+        return Option.None
+    }
+    let spki_oid: str = saml_der_oid(der[spki_oid_tlv.1..spki_oid_tlv.1 + spki_oid_tlv.2])?
+    let bitstr: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), spki_alg.3)?
+    if bitstr.0 != 0x03u8 || bitstr.2 < 1u64 || der[bitstr.1] != 0u8 {
+        return Option.None
+    }
+    let pub_start: u64 = bitstr.1 + 1u64
+    let pub_len: u64 = bitstr.2 - 1u64
+    let mut_key_kind: str = ""
+    let mut_key_curve: str = ""
+    let mut_n: Vec<u8> = Vec.new<u8>()
+    let mut_e: Vec<u8> = Vec.new<u8>()
+    let mut_x: Vec<u8> = Vec.new<u8>()
+    let mut_y: Vec<u8> = Vec.new<u8>()
+    if spki_oid == "1.2.840.113549.1.1.1".clone() {
+        let seq: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), pub_start)?
+        if seq.0 != 0x30u8 || seq.3 > pub_start + pub_len {
+            return Option.None
+        }
+        let n_tlv: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), seq.1)?
+        if n_tlv.0 != 0x02u8 {
+            return Option.None
+        }
+        mut_n = saml_der_integer_bytes(der[n_tlv.1..n_tlv.1 + n_tlv.2])?
+        let e_tlv: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), n_tlv.3)?
+        if e_tlv.0 != 0x02u8 {
+            return Option.None
+        }
+        mut_e = saml_der_integer_bytes(der[e_tlv.1..e_tlv.1 + e_tlv.2])?
+        mut_key_kind = "RSA".clone()
+    } else if spki_oid == "1.2.840.10045.2.1".clone() {
+        let params: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), spki_oid_tlv.3)?
+        if params.0 != 0x06u8 || params.3 > spki_alg.3 {
+            return Option.None
+        }
+        let curve_oid: str = saml_der_oid(der[params.1..params.1 + params.2])?
+        let coord_len: u64 = if curve_oid == "1.2.840.10045.3.1.7".clone() {
+            mut_key_curve = "P-256".clone()
+            32u64
+        } else if curve_oid == "1.3.132.0.34".clone() {
+            mut_key_curve = "P-384".clone()
+            48u64
+        } else if curve_oid == "1.3.132.0.35".clone() {
+            mut_key_curve = "P-521".clone()
+            66u64
+        } else {
+            return Option.None
+        };
+        if pub_len != 1u64 + 2u64 * coord_len || der[pub_start] != 0x04u8 {
+            return Option.None
+        }
+        let mut_i: u64 = 0u64
+        while mut_i < coord_len {
+            mut_x.push(der[pub_start + 1u64 + mut_i])
+            mut_y.push(der[pub_start + 1u64 + coord_len + mut_i])
+            mut_i += 1u64
+        }
+        mut_key_kind = "EC".clone()
+    } else {
+        return Option.None
+    }
+    // Optional extensions [3].
+    let mut_key_usage_present: bool = false
+    let mut_key_usage_ds: bool = false
+    mut_pos = spki.3
+    while mut_pos < tbs_end {
+        let field: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_pos)?
+        if field.0 == 0xa3u8 {
+            let ext_seq: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), field.1)?
+            if ext_seq.0 != 0x30u8 || ext_seq.3 > field.3 {
+                return Option.None
+            }
+            let mut_ext_pos: u64 = ext_seq.1
+            let ext_end: u64 = ext_seq.1 + ext_seq.2
+            while mut_ext_pos < ext_end {
+                let ext: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_ext_pos)?
+                if ext.0 != 0x30u8 || ext.3 > ext_end {
+                    return Option.None
+                }
+                let oid_tlv: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), ext.1)?
+                if oid_tlv.0 != 0x06u8 {
+                    return Option.None
+                }
+                let ext_oid: str = saml_der_oid(der[oid_tlv.1..oid_tlv.1 + oid_tlv.2])?
+                let mut_val_pos: u64 = oid_tlv.3
+                let maybe_crit: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_val_pos)?
+                if maybe_crit.0 == 0x01u8 {
+                    mut_val_pos = maybe_crit.3
+                }
+                let val_tlv: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), mut_val_pos)?
+                if val_tlv.0 != 0x04u8 || val_tlv.3 > ext.3 {
+                    return Option.None
+                }
+                if ext_oid == "2.5.29.15".clone() {
+                    mut_key_usage_present = true
+                    let inner: (u8, u64, u64, u64) = saml_der_tlv(der.view_of(), val_tlv.1)?
+                    if inner.0 == 0x03u8 && inner.2 >= 2u64 {
+                        mut_key_usage_ds = (der[inner.1 + 1u64] & 0x80u8) != 0u8
+                    }
+                }
+                mut_ext_pos = ext.3
+            }
+        }
+        mut_pos = field.3
+    }
+    Option.Some(SamlX509Cert {
+        der: der,
+        serial_hex: serial_hex,
+        sig_alg_oid: outer_sig_oid,
+        issuer_der: issuer_der,
+        subject_der: subject_der,
+        not_before_s: not_before_s,
+        not_after_s: not_after_s,
+        key_usage_present: mut_key_usage_present,
+        key_usage_digital_signature: mut_key_usage_ds,
+        key_kind: mut_key_kind,
+        key_curve: mut_key_curve,
+        n: mut_n,
+        e: mut_e,
+        x: mut_x,
+        y: mut_y,
+    })
+}
+
+pub fn saml_x509_valid_at(cert: SamlX509Cert, now_s: i64) -> bool {
+    if now_s < cert.not_before_s || now_s > cert.not_after_s {
+        return false
+    }
+    if cert.key_usage_present && !cert.key_usage_digital_signature {
+        return false
+    }
+    true
+}
+
+pub fn saml_x509_fingerprint_sha256(cert: SamlX509Cert) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(cert.der.view_of())
+    let hex: str = std.enc.hex_str(digest)
+    let out: str = ""
+    let mut_i: u64 = 0u64
+    while mut_i < 32u64 {
+        if mut_i > 0u64 {
+            out.push(":")
+        }
+        let hi: u8 = hex.byte(mut_i * 2u64)
+        let lo: u8 = hex.byte(mut_i * 2u64 + 1u64)
+        std.text.push_byte(mut out, if hi >= 97u8 { hi - 32u8 } else { hi })
+        std.text.push_byte(mut out, if lo >= 97u8 { lo - 32u8 } else { lo })
+        mut_i += 1u64
+    }
+    out
+}
+
+pub fn saml_x509_not_before_iso(cert: SamlX509Cert) -> str {
+    oauthp_iso_from_ms(cert.not_before_s * 1000i64)
+}
+
+pub fn saml_x509_not_after_iso(cert: SamlX509Cert) -> str {
+    oauthp_iso_from_ms(cert.not_after_s * 1000i64)
+}
+
+pub fn saml_x509_public_key_algorithm(cert: SamlX509Cert) -> str {
+    if cert.key_kind == "RSA".clone() {
+        return "RSA".clone()
+    }
+    if cert.key_kind == "EC".clone() {
+        return "EC".clone()
+    }
+    "UNKNOWN".clone()
+}
+
+priv fn saml_dsig_alg_hash(sig_alg: str) -> Option<(str, str)> {
+    // Returns (hash_name, key_kind).
+    if sig_alg == SAML_DSIG_SIG_RSA_SHA1 {
+        return Option.Some(("sha1".clone(), "RSA".clone()))
+    }
+    if sig_alg == SAML_DSIG_SIG_RSA_SHA256 {
+        return Option.Some(("sha256".clone(), "RSA".clone()))
+    }
+    if sig_alg == SAML_DSIG_SIG_RSA_SHA384 {
+        return Option.Some(("sha384".clone(), "RSA".clone()))
+    }
+    if sig_alg == SAML_DSIG_SIG_RSA_SHA512 {
+        return Option.Some(("sha512".clone(), "RSA".clone()))
+    }
+    if sig_alg == SAML_DSIG_SIG_ECDSA_SHA256 {
+        return Option.Some(("sha256".clone(), "EC".clone()))
+    }
+    if sig_alg == SAML_DSIG_SIG_ECDSA_SHA384 {
+        return Option.Some(("sha384".clone(), "EC".clone()))
+    }
+    if sig_alg == SAML_DSIG_SIG_ECDSA_SHA512 {
+        return Option.Some(("sha512".clone(), "EC".clone()))
+    }
+    Option.None
+}
+
+priv fn saml_dsig_digest_hash(digest_alg: str) -> Option<str> {
+    if digest_alg == SAML_DSIG_DIGEST_SHA1 {
+        return Option.Some("sha1".clone())
+    }
+    if digest_alg == SAML_DSIG_DIGEST_SHA256 {
+        return Option.Some("sha256".clone())
+    }
+    if digest_alg == SAML_DSIG_DIGEST_SHA384 {
+        return Option.Some("sha384".clone())
+    }
+    if digest_alg == SAML_DSIG_DIGEST_SHA512 {
+        return Option.Some("sha512".clone())
+    }
+    Option.None
+}
+
+pub fn saml_dsig_verify_with_cert(
+    sig_alg: str,
+    signed_info: str,
+    signature: [u8],
+    cert: SamlX509Cert,
+) -> bool {
+    let alg: (str, str) = match saml_dsig_alg_hash(sig_alg.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let hash_name: str = alg.0
+    let key_kind: str = alg.1
+    if key_kind != cert.key_kind {
+        return false
+    }
+    let message: Vec<u8> = std.bytes.of_str(signed_info)
+    if key_kind == "RSA".clone() {
+        return jose_verify_rsa_raw(
+            "pkcs1".clone(),
+            hash_name,
+            cert.n.view_of(),
+            cert.e.view_of(),
+            message.view_of(),
+            signature,
+        )
+    }
+    if key_kind == "EC".clone() {
+        let curve: str = cert.key_curve.clone()
+        if curve == "P-256".clone() && hash_name != "sha256".clone() {
+            return false
+        }
+        if curve == "P-384".clone() && hash_name != "sha384".clone() {
+            return false
+        }
+        if curve == "P-521".clone() && hash_name != "sha512".clone() {
+            return false
+        }
+        return jose_verify_ec_raw(
+            curve,
+            hash_name,
+            cert.x.view_of(),
+            cert.y.view_of(),
+            message.view_of(),
+            signature,
+        )
+    }
+    false
+}
+
+/// Verify the XMLDSig enveloped signature that is a direct child of
+/// `signed_node`, requiring its Reference URI to point at that exact element.
+pub fn saml_dsig_verify_node(
+    doc: SamlXmlDoc,
+    signed_node: u64,
+    trusted_certs: Vec<SamlX509Cert>,
+    now_s: i64,
+) -> bool {
+    let signed: SamlXmlNode = doc.nodes[signed_node].clone()
+    if signed.kind != 1u8 {
+        return false
+    }
+    let signed_id: str = match saml_xml_attr(signed.clone(), "ID".clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let (found, count): (Option<u64>, u64) = saml_xml_find_by_id(doc.clone(), signed_id.clone())
+    if count != 1u64 {
+        return false
+    }
+    let found_idx: u64 = match found {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if found_idx != signed_node {
+        return false
+    }
+    let signatures: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        signed_node,
+        "Signature".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    if signatures.len() != 1u64 {
+        return false
+    }
+    let sig_idx: u64 = signatures[0u64].clone()
+    let sig_node: SamlXmlNode = doc.nodes[sig_idx].clone()
+    let signed_info_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        sig_idx,
+        "SignedInfo".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    if signed_info_nodes.len() != 1u64 {
+        return false
+    }
+    let signed_info_idx: u64 = signed_info_nodes[0u64].clone()
+    let signed_info_node: SamlXmlNode = doc.nodes[signed_info_idx].clone()
+    let c14n_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        signed_info_idx,
+        "CanonicalizationMethod".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    if c14n_nodes.len() != 1u64 {
+        return false
+    }
+    let c14n_alg: str = match saml_xml_attr(doc.nodes[c14n_nodes[0u64].clone()].clone(), "Algorithm".clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if c14n_alg != SAML_DSIG_EXC_C14N.clone() {
+        return false
+    }
+    let sig_method_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        signed_info_idx,
+        "SignatureMethod".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    if sig_method_nodes.len() != 1u64 {
+        return false
+    }
+    let sig_alg: str = match saml_xml_attr(doc.nodes[sig_method_nodes[0u64].clone()].clone(), "Algorithm".clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if saml_dsig_alg_hash(sig_alg.clone()) is Option.None {
+        return false
+    }
+    let references: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        signed_info_idx,
+        "Reference".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    if references.len() != 1u64 {
+        return false
+    }
+    let reference_idx: u64 = references[0u64].clone()
+    let reference: SamlXmlNode = doc.nodes[reference_idx].clone()
+    let uri: str = match saml_xml_attr(reference.clone(), "URI".clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let expected_uri: str = "#${signed_id}".clone()
+    if uri != expected_uri {
+        return false
+    }
+    // Transforms: accept enveloped-signature and exclusive c14n only.
+    let transforms_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        reference_idx,
+        "Transforms".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    let mut_enveloped: bool = false
+    if transforms_nodes.len() == 1u64 {
+        let transform_nodes: Vec<u64> = saml_xml_child_elements(
+            doc.clone(),
+            transforms_nodes[0u64].clone(),
+            "Transform".clone(),
+            SAML_DSIG_NS.clone(),
+        );
+        if transform_nodes.len() == 0u64 || transform_nodes.len() > 4u64 {
+            return false
+        }
+        for transform_idx in transform_nodes {
+            let transform: SamlXmlNode = doc.nodes[transform_idx].clone()
+            let alg: str = match saml_xml_attr(transform, "Algorithm".clone()) {
+                .Some(value) => value,
+                .None => return false,
+            };
+            if alg == SAML_DSIG_ENVELOPED_TRANSFORM.clone() {
+                mut_enveloped = true
+            } else if alg == SAML_DSIG_EXC_C14N.clone() {
+                ()
+            } else {
+                return false
+            }
+        }
+    } else if transforms_nodes.len() > 1u64 {
+        return false
+    }
+    if !mut_enveloped {
+        return false
+    }
+    let digest_method_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        reference_idx,
+        "DigestMethod".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    if digest_method_nodes.len() != 1u64 {
+        return false
+    }
+    let digest_alg: str = match saml_xml_attr(doc.nodes[digest_method_nodes[0u64].clone()].clone(), "Algorithm".clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let digest_hash: str = match saml_dsig_digest_hash(digest_alg) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let digest_value_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        reference_idx,
+        "DigestValue".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    if digest_value_nodes.len() != 1u64 {
+        return false
+    }
+    let expected_digest: Vec<u8> = match saml_b64_decode(saml_xml_text(doc.clone(), digest_value_nodes[0u64].clone())) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let canonical_ref: str = saml_xml_c14n_node_excluding(
+        doc.clone(),
+        signed_node,
+        sig_idx.to_i64(),
+    );
+    let ref_bytes: Vec<u8> = std.bytes.of_str(canonical_ref)
+    let actual_digest: Vec<u8> = match jose_hash_bytes(digest_hash, ref_bytes.view_of()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if actual_digest.len() != expected_digest.len()
+        || !std.crypto.ct_eq(actual_digest.view_of(), expected_digest.view_of())
+    {
+        return false
+    }
+    // SignatureValue.
+    let sig_value_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        sig_idx,
+        "SignatureValue".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    if sig_value_nodes.len() != 1u64 {
+        return false
+    }
+    let signature: Vec<u8> = match saml_b64_decode(saml_xml_text(doc.clone(), sig_value_nodes[0u64].clone())) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let canonical_signed_info: str = saml_xml_c14n_node_excluding(
+        doc.clone(),
+        signed_info_idx,
+        -1i64,
+    );
+    // KeyInfo, if present, must not introduce an untrusted embedded cert.
+    let key_info_nodes: Vec<u64> = saml_xml_child_elements(
+        doc.clone(),
+        sig_idx,
+        "KeyInfo".clone(),
+        SAML_DSIG_NS.clone(),
+    );
+    let mut_embedded: Option<Vec<u8>> = Option.None
+    if key_info_nodes.len() > 1u64 {
+        return false
+    }
+    if key_info_nodes.len() == 1u64 {
+        let cert_nodes: Vec<u64> = saml_xml_find_descendants(
+            doc.clone(),
+            key_info_nodes[0u64].clone(),
+            "X509Certificate".clone(),
+            SAML_DSIG_NS.clone(),
+        );
+        if cert_nodes.len() > 1u64 {
+            return false
+        }
+        if cert_nodes.len() == 1u64 {
+            match saml_b64_decode(saml_xml_text(doc.clone(), cert_nodes[0u64].clone())) {
+                .Some(value) => mut_embedded = Option.Some(value),
+                .None => return false,
+            }
+        }
+    }
+    for cert in trusted_certs {
+        if !saml_x509_valid_at(cert.clone(), now_s) {
+            continue
+        }
+        if mut_embedded is Option.Some { .. } {
+            let embedded: Vec<u8> = mut_embedded.clone() ?? Vec.new<u8>()
+            if embedded.len() != cert.der.len()
+                || !std.crypto.ct_eq(embedded.view_of(), cert.der.view_of())
+            {
+                continue
+            }
+        }
+        if saml_dsig_verify_with_cert(
+            sig_alg.clone(),
+            canonical_signed_info.clone(),
+            signature.view_of(),
+            cert,
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn saml_xml_find_descendants(
+    doc: SamlXmlDoc,
+    node_idx: u64,
+    local: str,
+    ns: str,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let node: SamlXmlNode = doc.nodes[node_idx].clone()
+    for child in node.children {
+        let child_node: SamlXmlNode = doc.nodes[child].clone()
+        if child_node.kind == 1u8 && child_node.local == local && child_node.ns == ns {
+            out.push(child)
+        }
+        let nested: Vec<u64> = saml_xml_find_descendants(doc.clone(), child, local.clone(), ns.clone())
+        for entry in nested {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+/// Verify an XMLDSig HTTP-Redirect binding signature over the raw signed
+/// query string (SAMLRequest/Response + RelayState + SigAlg) using configured
+/// trusted IdP certificates.
+pub fn saml_verify_redirect_signature(
+    sig_alg: str,
+    signed_input: str,
+    signature_b64: str,
+    trusted_certs: Vec<SamlX509Cert>,
+    now_s: i64,
+) -> bool {
+    let alg: (str, str) = match saml_dsig_alg_hash(sig_alg) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let signature: Vec<u8> = match saml_b64_decode(signature_b64) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let message: Vec<u8> = std.bytes.of_str(signed_input)
+    for cert in trusted_certs {
+        if !saml_x509_valid_at(cert.clone(), now_s) {
+            continue
+        }
+        if alg.1 != cert.key_kind {
+            continue
+        }
+        if alg.1 == "RSA".clone() {
+            if jose_verify_rsa_raw(
+                "pkcs1".clone(),
+                alg.0.clone(),
+                cert.n.view_of(),
+                cert.e.view_of(),
+                message.view_of(),
+                signature.view_of(),
+            ) {
+                return true
+            }
+        } else if alg.1 == "EC".clone() {
+            if alg.0 != "sha256".clone() && alg.0 != "sha384".clone() && alg.0 != "sha512".clone() {
+                continue
+            }
+            if jose_verify_ec_raw(
+                cert.key_curve.clone(),
+                alg.0.clone(),
+                cert.x.view_of(),
+                cert.y.view_of(),
+                message.view_of(),
+                signature.view_of(),
+            ) {
+                return true
+            }
+        }
+    }
+    false
+}

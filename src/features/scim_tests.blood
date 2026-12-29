@@ -1,0 +1,186 @@
+namespace bloody_auth
+
+// Local Blood unit tests for SCIM 2.0 discovery, query/filter/projection,
+// schema normalization, PATCH delta codecs, and managed token helpers.
+
+test "scim_discovery_documents_and_lookup" {
+    let config: Config = Config {
+        origin: "https://auth.example.test".clone(),
+        base_path: "/api/auth".clone(),
+        ..Config.default()
+    }
+    let spc: str = scim_service_provider_config_json(auth_base_url(config.clone()))
+    assert spc.contains("\"patch\":{\"supported\":true}")
+    assert spc.contains("\"filter\":{\"supported\":true,\"maxResults\":100}")
+    assert spc.contains("https://auth.example.test/api/auth/scim/v2/ServiceProviderConfig")
+
+    assert scim_discovery_schema_by_id(config.clone(), SCIM_USER_SCHEMA.clone()).is_some()
+    assert scim_discovery_schema_by_id(config.clone(), SCIM_ENTERPRISE_USER_SCHEMA.clone()).is_some()
+    assert scim_discovery_schema_by_id(config.clone(), SCIM_GROUP_SCHEMA.clone()).is_some()
+    assert scim_discovery_schema_by_id(config.clone(), "urn:unknown".clone()).is_none()
+
+    assert scim_discovery_resource_type_by_id(config.clone(), "User".clone()).is_some()
+    assert scim_discovery_resource_type_by_id(config.clone(), "Group".clone()).is_some()
+    assert scim_discovery_resource_type_by_id(config, "Unknown".clone()).is_none()
+}
+
+test "scim_query_filter_pagination_and_projection" {
+    match scim_parse_collection_query(
+        "User".clone(),
+        Option.Some("emails[type eq \"work\"].value eq \"ada@example.com\"".clone()),
+        Option.Some("2".clone()),
+        Option.Some("25".clone()),
+        Option.Some("userName,name.givenName".clone()),
+        Option.None,
+    ) {
+        .Ok(query) => {
+            assert query.pagination.start_index == 2u64
+            assert query.pagination.count == 25u64
+            assert query.filters.len() == 1u64
+            assert query.projection.mode == "include".clone()
+        },
+        .Err(_) => assert false,
+    }
+
+    // attributes and excludedAttributes together must be rejected.
+    match scim_parse_projection(
+        "User".clone(),
+        Option.Some("userName".clone()),
+        Option.Some("emails".clone()),
+    ) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.scim_type == "invalidValue".clone(),
+    }
+
+    // Projection keeps requested attributes plus always-returned id/schemas.
+    let sample: str = r#"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"u1","userName":"ada@example.com","title":"Lead","name":{"givenName":"Ada","familyName":"Lovelace"}}"#.clone()
+    let proj: ScimProjection = match scim_parse_projection(
+        "User".clone(),
+        Option.Some("userName,name.givenName".clone()),
+        Option.None,
+    ) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            scim_projection_default()
+        },
+    };
+    let projected: str = scim_project_resource_json(sample, proj)
+    assert projected.contains("\"userName\":\"ada@example.com\"")
+    assert projected.contains("\"givenName\":\"Ada\"")
+    assert !projected.contains("\"title\"")
+    assert !projected.contains("\"familyName\"")
+}
+
+test "scim_schema_normalization_entra_and_multi_valued_guards" {
+    // Missing required value on phoneNumbers must fail.
+    let bad_phone: std.json.Value = std.json.Value.parse(
+        r#"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"userName":"ada@example.com","phoneNumbers":[{"type":"work"}]}"#.clone(),
+    ) ?? std.json.Value.Null
+    match scim_normalize_user_input(bad_phone) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.scim_type == "invalidValue".clone(),
+    }
+
+    // Address-only sub-attributes on phoneNumbers without value must fail.
+    let bad_phone_addr: std.json.Value = std.json.Value.parse(
+        r#"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"userName":"ada@example.com","phoneNumbers":[{"streetAddress":"1 Main St"}]}"#.clone(),
+    ) ?? std.json.Value.Null
+    match scim_normalize_user_input(bad_phone_addr) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.scim_type == "invalidValue".clone(),
+    }
+
+    // Entra string boolean normalization, canonical attribute names, and null stripping.
+    let entra_raw: std.json.Value = std.json.Value.parse(
+        r#"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"UserName":"ada@example.com","Active":"False","Title":null,"Emails":[{"Value":"ada@example.com","Type":"Work","Primary":"True"}]}"#.clone(),
+    ) ?? std.json.Value.Null
+    let canonical_req: std.json.Value = match scim_canonicalize_resource_names(
+        "User".clone(),
+        entra_raw,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        },
+    };
+    let normalized_req: std.json.Value = scim_normalize_user_entra_request(
+        "POST".clone(),
+        scim_strip_resource_null_attributes(canonical_req),
+    )
+    match scim_normalize_user_input(normalized_req) {
+        .Ok(profile) => {
+            assert profile.user_name == "ada@example.com".clone()
+            assert !profile.active
+            assert profile.emails.len() == 1u64
+            assert profile.emails[0].primary
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "scim_patch_missing_parent_and_group_deltas" {
+    let base_raw: std.json.Value = std.json.Value.parse(
+        r#"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User","urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"],"userName":"ada@example.com","urn:ietf:params:scim:schemas:extension:enterprise:2.0:User":{"department":"Security"}}"#.clone(),
+    ) ?? std.json.Value.Null
+    let base_profile: ScimUserProfile = match scim_normalize_user_input(base_raw) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        },
+    };
+    let patch_body: std.json.Value = std.json.Value.parse(
+        r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"Add","path":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager.value","value":"mgr-42"}]}"#.clone(),
+    ) ?? std.json.Value.Null
+    let ops: Vec<ScimPatchOp> = match scim_parse_patch_body(patch_body) {
+        .Ok(list) => list,
+        .Err(_) => {
+            assert false
+            return
+        },
+    };
+    match scim_apply_user_patch(base_profile, ops) {
+        .Ok(patched) => {
+            assert patched.attributes_json.contains("\"department\":\"Security\"")
+            assert patched.attributes_json.contains("\"manager\":{\"value\":\"mgr-42\"}")
+            assert !patched.attributes_json.contains("\"manager\":{\"department\"")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Group PATCH remove without path/value rejects with noTarget.
+    let no_target_body: std.json.Value = std.json.Value.parse(
+        r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"remove"}]}"#.clone(),
+    ) ?? std.json.Value.Null
+    let no_target_ops: Vec<ScimPatchOp> = match scim_parse_patch_body(no_target_body) {
+        .Ok(list) => list,
+        .Err(_) => {
+            assert false
+            return
+        },
+    };
+    match scim_apply_group_patch(
+        "grp-1".clone(),
+        "Engineering".clone(),
+        Option.None,
+        Vec.new<str>(),
+        no_target_ops,
+    ) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.scim_type == "noTarget".clone(),
+    }
+}
+
+test "scim_managed_token_parse_and_digest" {
+    assert scim_parse_managed_credential_id("ba_scim_credential_abc123.secretpart".clone())
+        == Option.Some("ba_scim_credential_abc123".clone())
+    assert scim_parse_managed_credential_id("not-a-managed-token".clone()).is_none()
+    let d1: str = scim_managed_token_digest("secret-key-at-least-32-characters-long".clone(), "ba_scim_credential_abc.xyz".clone())
+    let d2: str = scim_managed_token_digest("secret-key-at-least-32-characters-long".clone(), "ba_scim_credential_abc.xyz".clone())
+    let d3: str = scim_managed_token_digest("secret-key-at-least-32-characters-long".clone(), "ba_scim_credential_abc.other".clone())
+    assert d1 == d2
+    assert d1 != d3
+    assert d1.len == 43u64
+}

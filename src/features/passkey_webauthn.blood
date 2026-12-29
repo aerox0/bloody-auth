@@ -1,0 +1,2008 @@
+namespace bloody_auth
+
+/// Pure Blood WebAuthn verification: bounded CBOR/COSE decoding, client data
+/// and authenticator data validation, COSE key parsing, ECDSA/EdDSA/RSA
+/// signature checks and packed/fido-u2f/none attestation validation. All
+/// inputs are bounded; unsupported or malformed structures fail closed.
+pub const PASSKEY_MAX_WEBAUTHN_FIELD_BYTES: u64 = 65_536u64
+
+@derive(Eq)
+pub struct PasskeyRegistrationResult {
+    pub aaguid: str,
+    pub credential_id: str,
+    pub public_key: Vec<u8>,
+    pub counter: i64,
+    pub device_type: str,
+    pub backed_up: bool,
+    pub fmt: str,
+}
+
+pub enum PasskeyAuthVerification {
+    Verified {
+        new_counter: i64,
+        user_verified: bool,
+        device_type: str,
+        backed_up: bool,
+    },
+    SignatureInvalid,
+    Invalid,
+}
+
+@derive(Copy, Eq)
+priv enum SignatureCheck {
+    Valid,
+    Mismatch,
+    Error,
+}
+
+@derive(Eq)
+priv struct ParsedAuthData {
+    pub rp_id_hash: Vec<u8>,
+    pub up: bool,
+    pub uv: bool,
+    pub be: bool,
+    pub bs: bool,
+    pub at: bool,
+    pub ed: bool,
+    pub counter: i64,
+    pub aaguid: Vec<u8>,
+    pub credential_id: Vec<u8>,
+    pub credential_public_key: Vec<u8>,
+    pub has_credential: bool,
+}
+
+priv enum CoseKey {
+    Ec2 {
+        alg: i64,
+        crv: str,
+        x: Vec<u8>,
+        y: Vec<u8>,
+    },
+    Okp {
+        alg: i64,
+        crv: str,
+        x: Vec<u8>,
+    },
+    Rsa {
+        alg: i64,
+        n: Vec<u8>,
+        e: Vec<u8>,
+    },
+}
+
+@derive(Eq)
+priv struct ParsedCertificate {
+    pub version: i64,
+    pub sig_alg: str,
+    pub subject_c: str,
+    pub subject_o: str,
+    pub subject_ou: str,
+    pub subject_cn: str,
+    pub not_before_ns: i64,
+    pub not_after_ns: i64,
+    pub basic_constraints_ca: bool,
+    pub has_fido_aaguid: bool,
+    pub fido_aaguid: Vec<u8>,
+    pub key_alg: i64,
+    pub key_kind: str,
+    pub key_crv: str,
+    pub key_x: Vec<u8>,
+    pub key_y: Vec<u8>,
+    pub key_n: Vec<u8>,
+    pub key_e: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// JSON / base64 helpers
+// ---------------------------------------------------------------------------
+
+priv fn pwa_json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn pwa_json_str(value: std.json.Value, key: str) -> Option<str> {
+    match pwa_json_field(value, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn pwa_json_object(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Object { .. } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn pwa_json_bool_field(value: std.json.Value, key: str) -> Option<Option<bool>> {
+    match value.get_view(key) {
+        .None => Option.Some(Option.None),
+        .Some(view) => match view.to_owned() {
+            .Bool { value } => Option.Some(Option.Some(value)),
+            .Null => Option.Some(Option.None),
+            _ => Option.None,
+        },
+    }
+}
+
+priv fn pwa_b64url_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() > PASSKEY_MAX_WEBAUTHN_FIELD_BYTES * 2u64 {
+        return Option.None
+    }
+    let trimmed: str = text.replace("=".clone(), "".clone())
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let raw: Vec<u8> = std.bytes.of_str(trimmed)
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+priv fn pwa_b64url_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn pwa_b64_standard_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() > PASSKEY_MAX_WEBAUTHN_FIELD_BYTES * 2u64 {
+        return Option.None
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text.clone())
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+priv fn pwa_sha256(data: [u8]) -> Vec<u8> {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(digest[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn pwa_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn pwa_bytes_all_zero(bytes: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// COSE algorithm / key handling
+// ---------------------------------------------------------------------------
+
+priv fn pwa_cose_alg_known(alg: i64) -> bool {
+    alg == -7i64 || alg == -8i64 || alg == -35i64 || alg == -36i64
+        || alg == -37i64 || alg == -38i64 || alg == -39i64 || alg == -47i64
+        || alg == -257i64 || alg == -258i64 || alg == -259i64
+        || alg == -65535i64
+}
+
+priv fn pwa_cose_alg_hash(alg: i64) -> Option<str> {
+    if alg == -7i64 || alg == -37i64 || alg == -257i64 {
+        return Option.Some("sha256".clone())
+    }
+    if alg == -35i64 || alg == -38i64 || alg == -258i64 {
+        return Option.Some("sha384".clone())
+    }
+    if alg == -36i64 || alg == -39i64 || alg == -259i64 || alg == -8i64 {
+        return Option.Some("sha512".clone())
+    }
+    if alg == -65535i64 {
+        return Option.Some("sha1".clone())
+    }
+    Option.None
+}
+
+priv fn pwa_cose_curve_name(crv: i64) -> Option<str> {
+    if crv == 1i64 {
+        return Option.Some("P-256".clone())
+    }
+    if crv == 2i64 {
+        return Option.Some("P-384".clone())
+    }
+    if crv == 3i64 {
+        return Option.Some("P-521".clone())
+    }
+    Option.None
+}
+
+priv fn pwa_cose_curve_len(curve_name: str) -> Option<u64> {
+    if curve_name == "P-256" {
+        return Option.Some(32u64)
+    }
+    if curve_name == "P-384" {
+        return Option.Some(48u64)
+    }
+    if curve_name == "P-521" {
+        return Option.Some(66u64)
+    }
+    Option.None
+}
+
+priv fn pwa_parse_cose_key(bytes: [u8]) -> Option<CoseKey> {
+    let decoded: CborValue = match cbor_decode(bytes) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let map: CborValue = match decoded {
+        .Map { .. } => decoded.clone(),
+        _ => return Option.None,
+    };
+    let kty: i64 = match cbor_as_i64(cbor_map_get_int(map.clone(), 1i64) ?? CborValue.Null) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let alg: i64 = match cbor_as_i64(cbor_map_get_int(map.clone(), 3i64) ?? CborValue.Null) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if kty == 1i64 {
+        let crv_value: i64 =
+            match cbor_as_i64(cbor_map_get_int(map.clone(), -1i64) ?? CborValue.Null) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+        let x: Vec<u8> = match cbor_as_bytes(
+            cbor_map_get_int(map, -2i64) ?? CborValue.Null,
+        ) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if crv_value != 6i64 {
+            return Option.None
+        }
+        return Option.Some(CoseKey.Okp {
+            alg: alg,
+            crv: "Ed25519".clone(),
+            x: x,
+        })
+    }
+    if kty == 2i64 {
+        let crv_value: i64 =
+            match cbor_as_i64(cbor_map_get_int(map.clone(), -1i64) ?? CborValue.Null) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+        let crv: str = match pwa_cose_curve_name(crv_value) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let x: Vec<u8> = match cbor_as_bytes(
+            cbor_map_get_int(map.clone(), -2i64) ?? CborValue.Null,
+        ) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let y: Vec<u8> = match cbor_as_bytes(
+            cbor_map_get_int(map, -3i64) ?? CborValue.Null,
+        ) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        return Option.Some(CoseKey.Ec2 {
+            alg: alg,
+            crv: crv,
+            x: x,
+            y: y,
+        })
+    }
+    if kty == 3i64 {
+        let n: Vec<u8> = match cbor_as_bytes(
+            cbor_map_get_int(map.clone(), -1i64) ?? CborValue.Null,
+        ) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let e: Vec<u8> = match cbor_as_bytes(
+            cbor_map_get_int(map, -2i64) ?? CborValue.Null,
+        ) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        return Option.Some(CoseKey.Rsa { alg: alg, n: n, e: e })
+    }
+    Option.None
+}
+
+priv fn pwa_convert_cose_to_pkcs(bytes: [u8]) -> Option<Vec<u8>> {
+    let decoded: CborValue = match cbor_decode(bytes) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let map: CborValue = match decoded {
+        .Map { .. } => decoded.clone(),
+        _ => return Option.None,
+    };
+    let x: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_int(map.clone(), -2i64) ?? CborValue.Null,
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let y_value: Option<CborValue> = cbor_map_get_int(map, -3i64)
+    match y_value {
+        .Some(value) => match cbor_as_bytes(value) {
+            .Some(y) => {
+                let out: Vec<u8> = Vec.with_capacity<u8>(1u64 + x.len() + y.len())
+                out.push(0x04u8)
+                for b in x {
+                    out.push(b)
+                }
+                for b in y {
+                    out.push(b)
+                }
+                Option.Some(out)
+            },
+            .None => Option.None,
+        },
+        .None => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(1u64 + x.len())
+            out.push(0x04u8)
+            for b in x {
+                out.push(b)
+            }
+            Option.Some(out)
+        },
+    }
+}
+
+// ECDSA DER signature unwrapping matching simplewebauthn's ECDSASigValue
+// normalization: strip one leading 0x00 when DER positive padding extends a
+// component to componentLength+1, left-pad shorter components, reject others.
+priv fn pwa_der_integer_normalize(
+    data: [u8],
+    start: u64,
+    length: u64,
+    component_len: u64,
+) -> Option<Vec<u8>> {
+    if length == 0u64 || start + length > data.len() {
+        return Option.None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(component_len)
+    if length < component_len {
+        let pad: u64 = component_len - length
+        let i: u64 = 0u64
+        while i < pad {
+            out.push(0u8)
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < length {
+            out.push(data[start + j])
+            j += 1u64
+        }
+        return Option.Some(out)
+    }
+    if length == component_len {
+        let j: u64 = 0u64
+        while j < length {
+            out.push(data[start + j])
+            j += 1u64
+        }
+        return Option.Some(out)
+    }
+    if length == component_len + 1u64
+        && data[start] == 0u8
+        && (data[start + 1u64] & 0x80u8) == 0x80u8
+    {
+        let j: u64 = 0u64
+        while j < component_len {
+            out.push(data[start + 1u64 + j])
+            j += 1u64
+        }
+        return Option.Some(out)
+    }
+    Option.None
+}
+
+priv fn pwa_der_len_at(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos >= data.len() {
+        return Option.None
+    }
+    let first: u8 = data[pos]
+    if first < 0x80u8 {
+        return Option.Some((first.to_u64(), pos + 1u64))
+    }
+    if first == 0x80u8 || first == 0xffu8 {
+        return Option.None
+    }
+    let count: u64 = (first & 0x7fu8).to_u64()
+    if count == 0u64 || count > 2u64 || pos + 1u64 + count > data.len() {
+        return Option.None
+    }
+    let mut_len: u64 = 0u64
+    let mut_i: u64 = 0u64
+    while mut_i < count {
+        mut_len = (mut_len << 8u64) | data[pos + 1u64 + mut_i].to_u64()
+        mut_i += 1u64
+    }
+    Option.Some((mut_len, pos + 1u64 + count))
+}
+
+priv fn pwa_unwrap_ecdsa_signature(
+    signature: [u8],
+    component_len: u64,
+) -> Option<Vec<u8>> {
+    if signature.len() < 8u64 || signature[0u64] != 0x30u8 {
+        return Option.None
+    }
+    let seq_head: (u64, u64) = match pwa_der_len_at(signature, 1u64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let seq_len: u64 = seq_head.0
+    let mut_pos: u64 = seq_head.1
+    if mut_pos + seq_len != signature.len() {
+        return Option.None
+    }
+    if mut_pos + 2u64 > signature.len() || signature[mut_pos] != 0x02u8 {
+        return Option.None
+    }
+    let r_head: (u64, u64) = match pwa_der_len_at(signature, mut_pos + 1u64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let r_len: u64 = r_head.0
+    mut_pos = r_head.1
+    if mut_pos + r_len > signature.len() {
+        return Option.None
+    }
+    let r_norm: Vec<u8> = match pwa_der_integer_normalize(
+        signature,
+        mut_pos,
+        r_len,
+        component_len,
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    mut_pos += r_len
+    if mut_pos + 2u64 > signature.len() || signature[mut_pos] != 0x02u8 {
+        return Option.None
+    }
+    let s_head: (u64, u64) = match pwa_der_len_at(signature, mut_pos + 1u64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let s_len: u64 = s_head.0
+    mut_pos = s_head.1
+    if mut_pos + s_len != signature.len() {
+        return Option.None
+    }
+    let s_norm: Vec<u8> = match pwa_der_integer_normalize(
+        signature,
+        mut_pos,
+        s_len,
+        component_len,
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let out: Vec<u8> = Vec.with_capacity<u8>(component_len * 2u64)
+    for b in r_norm {
+        out.push(b)
+    }
+    for b in s_norm {
+        out.push(b)
+    }
+    Option.Some(out)
+}
+
+priv fn pwa_verify_key_signature(
+    key: CoseKey,
+    message: [u8],
+    signature: [u8],
+    hash_override_alg: Option<i64>,
+) -> SignatureCheck {
+    match key {
+        .Ec2 { alg, crv, x, y } => {
+            let component_len: u64 = match pwa_cose_curve_len(crv.clone()) {
+                .Some(value) => value,
+                .None => return .Error,
+            };
+            if x.len() != component_len || y.len() != component_len {
+                return .Error
+            }
+            let hash_alg_code: i64 = match hash_override_alg {
+                .Some(value) => value,
+                .None => alg,
+            };
+            let hash_name: str = match pwa_cose_alg_hash(hash_alg_code) {
+                .Some(value) => value,
+                .None => return .Error,
+            };
+            let raw: Vec<u8> = match pwa_unwrap_ecdsa_signature(signature, component_len) {
+                .Some(value) => value,
+                .None => return .Error,
+            };
+            if jose_verify_ec_raw(
+                crv,
+                hash_name,
+                x.view_of(),
+                y.view_of(),
+                message,
+                raw.view_of(),
+            ) {
+                .Valid
+            } else {
+                .Mismatch
+            }
+        },
+        .Okp { alg, crv, x } => {
+            if crv != "Ed25519" || !pwa_cose_alg_known(alg) {
+                return .Error
+            }
+            if x.len() != 32u64 {
+                return .Error
+            }
+            if jose_verify_ed25519_raw(x.view_of(), message, signature) {
+                .Valid
+            } else {
+                .Mismatch
+            }
+        },
+        .Rsa { alg, n, e } => {
+            let mode: str = if alg == -37i64 || alg == -38i64 || alg == -39i64 {
+                "pss".clone()
+            } else if alg == -257i64 || alg == -258i64 || alg == -259i64
+                || alg == -65535i64
+            {
+                "pkcs1".clone()
+            } else {
+                return .Error
+            };
+            let hash_alg_code: i64 = match hash_override_alg {
+                .Some(value) => value,
+                .None => alg,
+            };
+            let hash_name: str = match pwa_cose_alg_hash(hash_alg_code) {
+                .Some(value) => value,
+                .None => return .Error,
+            };
+            if jose_verify_rsa_raw(
+                mode,
+                hash_name,
+                n.view_of(),
+                e.view_of(),
+                message,
+                signature,
+            ) {
+                .Valid
+            } else {
+                .Mismatch
+            }
+        },
+    }
+}
+
+priv fn pwa_verify_cose_signature(
+    cose_bytes: [u8],
+    message: [u8],
+    signature: [u8],
+    hash_override_alg: Option<i64>,
+) -> SignatureCheck {
+    let key: CoseKey = match pwa_parse_cose_key(cose_bytes) {
+        .Some(value) => value,
+        .None => return .Error,
+    };
+    pwa_verify_key_signature(key, message, signature, hash_override_alg)
+}
+
+// ---------------------------------------------------------------------------
+// WebAuthn structures
+// ---------------------------------------------------------------------------
+
+priv fn pwa_parse_auth_data(auth_data: [u8]) -> Option<ParsedAuthData> {
+    if auth_data.len() < 37u64 {
+        return Option.None
+    }
+    let rp_hash: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        rp_hash.push(auth_data[i])
+        i += 1u64
+    }
+    let flags: u8 = auth_data[32u64]
+    let up: bool = (flags & 0x01u8) != 0u8
+    let uv: bool = (flags & 0x04u8) != 0u8
+    let be: bool = (flags & 0x08u8) != 0u8
+    let bs: bool = (flags & 0x10u8) != 0u8
+    let at: bool = (flags & 0x40u8) != 0u8
+    let ed: bool = (flags & 0x80u8) != 0u8
+    let counter: i64 = ((auth_data[33u64].to_u64() << 24u64)
+        | (auth_data[34u64].to_u64() << 16u64)
+        | (auth_data[35u64].to_u64() << 8u64)
+        | auth_data[36u64].to_u64()).to_i64()
+    let mut_pointer: u64 = 37u64
+    let aaguid: Vec<u8> = Vec.new<u8>()
+    let credential_id: Vec<u8> = Vec.new<u8>()
+    let credential_public_key: Vec<u8> = Vec.new<u8>()
+    let mut_has_credential: bool = false
+    if at {
+        mut_has_credential = true
+        if mut_pointer + 18u64 > auth_data.len() {
+            return Option.None
+        }
+        let mut_i: u64 = 0u64
+        while mut_i < 16u64 {
+            aaguid.push(auth_data[mut_pointer + mut_i])
+            mut_i += 1u64
+        }
+        mut_pointer += 16u64
+        let cred_len: u64 = (auth_data[mut_pointer].to_u64() << 8u64)
+            | auth_data[mut_pointer + 1u64].to_u64()
+        mut_pointer += 2u64
+        if mut_pointer + cred_len > auth_data.len() {
+            return Option.None
+        }
+        let mut_c: u64 = 0u64
+        while mut_c < cred_len {
+            credential_id.push(auth_data[mut_pointer + mut_c])
+            mut_c += 1u64
+        }
+        mut_pointer += cred_len
+        let rest: [u8] = auth_data[mut_pointer..auth_data.len()]
+        let decoded: (CborValue, u64) = match cbor_decode_with_len(rest) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if !(decoded.0 is .Map { .. }) {
+            return Option.None
+        }
+        let consumed: u64 = decoded.1
+        let mut_k: u64 = 0u64
+        while mut_k < consumed {
+            credential_public_key.push(auth_data[mut_pointer + mut_k])
+            mut_k += 1u64
+        }
+        mut_pointer += consumed
+    }
+    if ed {
+        if mut_pointer >= auth_data.len() {
+            return Option.None
+        }
+        let rest: [u8] = auth_data[mut_pointer..auth_data.len()]
+        let decoded: (CborValue, u64) = match cbor_decode_with_len(rest) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if !(decoded.0 is .Map { .. }) {
+            return Option.None
+        }
+        mut_pointer += decoded.1
+    }
+    if mut_pointer != auth_data.len() {
+        return Option.None
+    }
+    Option.Some(ParsedAuthData {
+        rp_id_hash: rp_hash,
+        up: up,
+        uv: uv,
+        be: be,
+        bs: bs,
+        at: at,
+        ed: ed,
+        counter: counter,
+        aaguid: aaguid,
+        credential_id: credential_id,
+        credential_public_key: credential_public_key,
+        has_credential: mut_has_credential,
+    })
+}
+
+priv fn pwa_parse_backup_flags(
+    be: bool,
+    bs: bool,
+) -> Option<(str, bool)> {
+    let device_type: str = if be { "multiDevice".clone() } else { "singleDevice".clone() }
+    let backed_up: bool = bs
+    if device_type == "singleDevice" && backed_up {
+        return Option.None
+    }
+    Option.Some((device_type, backed_up))
+}
+
+priv fn pwa_convert_aaguid(aaguid: [u8]) -> Option<str> {
+    if aaguid.len() != 16u64 {
+        return Option.None
+    }
+    let hex: str = std.enc.hex_str(aaguid)
+    Option.Some(
+        "${hex[0u64..8u64]}-${hex[8u64..12u64]}-${hex[12u64..16u64]}-${hex[16u64..20u64]}-${hex[20u64..32u64]}".clone(),
+    )
+}
+
+priv fn pwa_rp_hash_matches(rp_id: str, rp_hash: [u8]) -> bool {
+    let expected: Vec<u8> = pwa_sha256(std.bytes.of_str(rp_id.clone()).view_of())
+    pwa_bytes_equal(expected.view_of(), rp_hash)
+}
+
+priv fn pwa_origin_allowed(origin: str, expected_origins: Vec<str>) -> bool {
+    for allowed in expected_origins {
+        if origin == allowed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pwa_token_binding_valid(
+    client_data: std.json.Value,
+    authentication: bool,
+) -> bool {
+    match pwa_json_field(client_data, "tokenBinding".clone()) {
+        .None => true,
+        .Some(.Null) => true,
+        .Some(.Str { value }) => value.is_empty(),
+        .Some(.Bool { value }) => !value,
+        .Some(.Number { .. }) => false,
+        .Some(.Object { .. }) => {
+            let status: str = match pwa_json_str(
+                pwa_json_field(client_data, "tokenBinding".clone()) ?? .Null,
+                "status".clone(),
+            ) {
+                .Some(value) => value,
+                .None => return false,
+            };
+            if authentication {
+                status == "present" || status == "supported"
+                    || status == "notSupported"
+            } else {
+                status == "present" || status == "supported"
+                    || status == "not-supported"
+            }
+        },
+        .Some(_) => false,
+    }
+}
+
+priv fn pwa_parse_client_data(
+    encoded: str,
+) -> Option<std.json.Value> {
+    let bytes: Vec<u8> = match pwa_b64url_decode(encoded) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if bytes.len() > PASSKEY_MAX_WEBAUTHN_FIELD_BYTES {
+        return Option.None
+    }
+    let text: str = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        _ => return Option.None,
+    };
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => pwa_json_object(value),
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal bounded X.509 DER parsing for attestation certificates
+// ---------------------------------------------------------------------------
+
+priv fn pwa_der_tlv(
+    data: [u8],
+    pos: u64,
+) -> Option<(u8, u64, u64, u64)> {
+    if pos + 2u64 > data.len() {
+        return Option.None
+    }
+    let tag: u8 = data[pos]
+    let len_byte: u8 = data[pos + 1u64]
+    let mut_len: u64 = 0u64
+    let mut_cursor: u64 = 0u64
+    if len_byte < 0x80u8 {
+        mut_len = len_byte.to_u64()
+        mut_cursor = pos + 2u64
+    } else if len_byte == 0x80u8 {
+        return Option.None
+    } else {
+        let count: u64 = (len_byte & 0x7fu8).to_u64()
+        if count == 0u64 || count > 4u64 || pos + 2u64 + count > data.len() {
+            return Option.None
+        }
+        let mut_i: u64 = 0u64
+        while mut_i < count {
+            mut_len = (mut_len << 8u64) | data[pos + 2u64 + mut_i].to_u64()
+            mut_i += 1u64
+        }
+        mut_cursor = pos + 2u64 + count
+    }
+    if mut_len > data.len() || mut_cursor + mut_len > data.len() {
+        return Option.None
+    }
+    Option.Some((tag, mut_cursor, mut_len, mut_cursor + mut_len))
+}
+
+priv fn pwa_der_oid(content: [u8]) -> Option<str> {
+    if content.len() == 0u64 {
+        return Option.None
+    }
+    let out: str = ""
+    let first: u64 = content[0u64].to_u64()
+    let a: u64 = if first < 40u64 {
+        0u64
+    } else if first < 80u64 {
+        1u64
+    } else {
+        2u64
+    };
+    let b: u64 = if first < 80u64 { first - a * 40u64 } else { first - 80u64 }
+    std.text.push_u64(mut out, a)
+    out.push(".")
+    std.text.push_u64(mut out, b)
+    let mut_pos: u64 = 1u64
+    while mut_pos < content.len() {
+        let mut_value: u64 = 0u64
+        let mut_guard: u64 = 0u64
+        let mut_done: bool = false
+        while mut_pos < content.len() && mut_guard < 16u64 {
+            let byte: u8 = content[mut_pos]
+            mut_pos += 1u64
+            mut_guard += 1u64
+            mut_value = (mut_value << 7u64) | (byte & 0x7fu8).to_u64()
+            if (byte & 0x80u8) == 0u8 {
+                mut_done = true
+                break
+            }
+        }
+        if !mut_done {
+            return Option.None
+        }
+        out.push(".")
+        std.text.push_u64(mut out, mut_value)
+    }
+    Option.Some(out)
+}
+
+priv fn pwa_der_integer_bytes(content: [u8]) -> Option<Vec<u8>> {
+    if content.len() == 0u64 {
+        return Option.None
+    }
+    let mut_start: u64 = 0u64
+    while mut_start + 1u64 < content.len() && content[mut_start] == 0u8 {
+        mut_start += 1u64
+    }
+    if content[mut_start] >= 0x80u8 {
+        return Option.None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(content.len() - mut_start)
+    let mut_i: u64 = mut_start
+    while mut_i < content.len() {
+        out.push(content[mut_i])
+        mut_i += 1u64
+    }
+    Option.Some(out)
+}
+
+priv fn pwa_der_integer_i64(content: [u8]) -> Option<i64> {
+    if content.len() == 0u64 || content.len() > 8u64 {
+        return Option.None
+    }
+    let mut_value: i64 = 0i64
+    let mut_i: u64 = 0u64
+    while mut_i < content.len() {
+        mut_value = (mut_value << 8i64) | content[mut_i].to_i64()
+        mut_i += 1u64
+    }
+    Option.Some(mut_value)
+}
+
+priv fn pwa_parse_time_ns(tag: u8, content: [u8]) -> Option<i64> {
+    let text: str = try {
+        std.bytes.to_str(content)?
+    } catch {
+        _ => return Option.None,
+    };
+    let mut_year: u64 = 0u64
+    let mut_month: u64 = 0u64
+    let mut_day: u64 = 0u64
+    let mut_hour: u64 = 0u64
+    let mut_minute: u64 = 0u64
+    let mut_second: u64 = 0u64
+    if tag == 0x17u8 {
+        if text.len() != 13u64 || !text.ends_with("Z") {
+            return Option.None
+        }
+        let yy: Option<u64> = pwa_digits(text, 0u64, 2u64)
+        mut_year = match yy {
+            .Some(value) => if value >= 50u64 { 1900u64 + value } else { 2000u64 + value },
+            .None => return Option.None,
+        };
+        mut_month = pwa_digits(text, 2u64, 2u64) ?? 0u64
+        mut_day = pwa_digits(text, 4u64, 2u64) ?? 0u64
+        mut_hour = pwa_digits(text, 6u64, 2u64) ?? 0u64
+        mut_minute = pwa_digits(text, 8u64, 2u64) ?? 0u64
+        mut_second = pwa_digits(text, 10u64, 2u64) ?? 0u64
+    } else if tag == 0x18u8 {
+        if text.len() != 15u64 || !text.ends_with("Z") {
+            return Option.None
+        }
+        mut_year = pwa_digits(text, 0u64, 4u64) ?? 0u64
+        mut_month = pwa_digits(text, 4u64, 2u64) ?? 0u64
+        mut_day = pwa_digits(text, 6u64, 2u64) ?? 0u64
+        mut_hour = pwa_digits(text, 8u64, 2u64) ?? 0u64
+        mut_minute = pwa_digits(text, 10u64, 2u64) ?? 0u64
+        mut_second = pwa_digits(text, 12u64, 2u64) ?? 0u64
+    } else {
+        return Option.None
+    }
+    if mut_month < 1u64 || mut_month > 12u64 || mut_day < 1u64 || mut_day > 31u64
+        || mut_hour > 23u64 || mut_minute > 59u64 || mut_second > 60u64
+    {
+        return Option.None
+    }
+    let iso: str = "${mut_year}-${pwa_pad2(mut_month)}-${pwa_pad2(mut_day)}T${pwa_pad2(mut_hour)}:${pwa_pad2(mut_minute)}:${pwa_pad2(mut_second)}Z"
+    let parsed: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.parse_rfc3339(iso)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(ts) => Option.Some(ts.ns),
+        .None => Option.None,
+    }
+}
+
+priv fn pwa_pad2(value: u64) -> str {
+    if value < 10u64 {
+        "0${value}".clone()
+    } else {
+        std.text.show(value)
+    }
+}
+
+priv fn pwa_digits(text: str, start: u64, len: u64) -> Option<u64> {
+    if start + len > text.len() {
+        return Option.None
+    }
+    let mut_value: u64 = 0u64
+    let mut_i: u64 = 0u64
+    while mut_i < len {
+        let b: u8 = text.byte(start + mut_i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        mut_value = mut_value * 10u64 + (b - 48u8).to_u64()
+        mut_i += 1u64
+    }
+    Option.Some(mut_value)
+}
+
+priv fn pwa_parse_name_fields(
+    data: [u8],
+    start: u64,
+    length: u64,
+) -> Option<(str, str, str, str)> {
+    let mut_c: str = ""
+    let mut_o: str = ""
+    let mut_ou: str = ""
+    let mut_cn: str = ""
+    let end: u64 = start + length
+    let mut_pos: u64 = start
+    while mut_pos < end {
+        let set: (u8, u64, u64, u64) = match pwa_der_tlv(data, mut_pos) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if set.0 != 0x31u8 || set.3 > end {
+            return Option.None
+        }
+        let mut_set_pos: u64 = set.1
+        while mut_set_pos < set.1 + set.2 {
+            let atv: (u8, u64, u64, u64) = match pwa_der_tlv(data, mut_set_pos) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            if atv.0 != 0x30u8 || atv.3 > set.1 + set.2 {
+                return Option.None
+            }
+            let oid_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(data, atv.1) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            if oid_tlv.0 != 0x06u8 || oid_tlv.3 > atv.1 + atv.2 {
+                return Option.None
+            }
+            let oid: str = match pwa_der_oid(data[oid_tlv.1..oid_tlv.1 + oid_tlv.2]) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            let val_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(data, oid_tlv.3) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            if val_tlv.3 > atv.1 + atv.2 {
+                return Option.None
+            }
+            let val: str = try {
+                std.bytes.to_str(data[val_tlv.1..val_tlv.1 + val_tlv.2])?
+            } catch {
+                _ => return Option.None,
+            };
+            if oid == "2.5.4.6" {
+                mut_c = val
+            } else if oid == "2.5.4.10" {
+                mut_o = val
+            } else if oid == "2.5.4.11" {
+                mut_ou = val
+            } else if oid == "2.5.4.3" {
+                mut_cn = val
+            }
+            mut_set_pos = atv.3
+        }
+        mut_pos = set.3
+    }
+    Option.Some((mut_c, mut_o, mut_ou, mut_cn))
+}
+
+priv fn pwa_x509_alg_to_cose(oid: str) -> Option<i64> {
+    if oid == "1.2.840.10045.4.3.2" {
+        return Option.Some(-7i64)
+    }
+    if oid == "1.2.840.10045.4.3.3" {
+        return Option.Some(-35i64)
+    }
+    if oid == "1.2.840.10045.4.3.4" {
+        return Option.Some(-36i64)
+    }
+    if oid == "1.2.840.113549.1.1.11" {
+        return Option.Some(-257i64)
+    }
+    if oid == "1.2.840.113549.1.1.12" {
+        return Option.Some(-258i64)
+    }
+    if oid == "1.2.840.113549.1.1.13" {
+        return Option.Some(-259i64)
+    }
+    if oid == "1.2.840.113549.1.1.5" {
+        return Option.Some(-65535i64)
+    }
+    Option.None
+}
+
+priv fn pwa_parse_certificate(cert_der: [u8]) -> Option<ParsedCertificate> {
+    if cert_der.len() == 0u64 || cert_der.len() > PASSKEY_MAX_WEBAUTHN_FIELD_BYTES {
+        return Option.None
+    }
+    let outer: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, 0u64) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if outer.0 != 0x30u8 {
+        return Option.None
+    }
+    let tbs: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, outer.1) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if tbs.0 != 0x30u8 {
+        return Option.None
+    }
+    let mut_pos: u64 = tbs.1
+    let tbs_end: u64 = tbs.1 + tbs.2
+    let mut_version: i64 = 0i64
+    let first: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_pos) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if first.0 == 0xa0u8 {
+        let inner: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, first.1) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if inner.0 != 0x02u8 || inner.3 > first.3 {
+            return Option.None
+        }
+        mut_version = match pwa_der_integer_i64(cert_der[inner.1..inner.1 + inner.2]) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        mut_pos = first.3
+    }
+    // serialNumber
+    let serial: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_pos) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if serial.0 != 0x02u8 {
+        return Option.None
+    }
+    mut_pos = serial.3
+    // tbs signature AlgorithmIdentifier
+    let sig_alg_seq: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_pos) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if sig_alg_seq.0 != 0x30u8 {
+        return Option.None
+    }
+    let sig_oid_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, sig_alg_seq.1) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if sig_oid_tlv.0 != 0x06u8 {
+        return Option.None
+    }
+    let sig_alg: str = match pwa_der_oid(cert_der[sig_oid_tlv.1..sig_oid_tlv.1 + sig_oid_tlv.2]) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let key_alg: i64 = match pwa_x509_alg_to_cose(sig_alg.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    mut_pos = sig_alg_seq.3
+    // issuer
+    let issuer: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_pos) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if issuer.0 != 0x30u8 {
+        return Option.None
+    }
+    mut_pos = issuer.3
+    // validity
+    let validity: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_pos) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if validity.0 != 0x30u8 {
+        return Option.None
+    }
+    let nb: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, validity.1) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let na: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, nb.3) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if na.3 > validity.3 {
+        return Option.None
+    }
+    let not_before_ns: i64 = match pwa_parse_time_ns(
+        nb.0,
+        cert_der[nb.1..nb.1 + nb.2],
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let not_after_ns: i64 = match pwa_parse_time_ns(
+        na.0,
+        cert_der[na.1..na.1 + na.2],
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    mut_pos = validity.3
+    // subject
+    let subject: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_pos) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if subject.0 != 0x30u8 {
+        return Option.None
+    }
+    let names: (str, str, str, str) = match pwa_parse_name_fields(
+        cert_der,
+        subject.1,
+        subject.2,
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    mut_pos = subject.3
+    // subjectPublicKeyInfo
+    let spki: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_pos) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if spki.0 != 0x30u8 {
+        return Option.None
+    }
+    let spki_alg: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, spki.1) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if spki_alg.0 != 0x30u8 {
+        return Option.None
+    }
+    let spki_oid_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, spki_alg.1) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if spki_oid_tlv.0 != 0x06u8 {
+        return Option.None
+    }
+    let spki_oid: str = match pwa_der_oid(
+        cert_der[spki_oid_tlv.1..spki_oid_tlv.1 + spki_oid_tlv.2],
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let bitstr: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, spki_alg.3) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if bitstr.0 != 0x03u8 || bitstr.2 < 1u64 {
+        return Option.None
+    }
+    if cert_der[bitstr.1] != 0u8 {
+        return Option.None
+    }
+    let pub_start: u64 = bitstr.1 + 1u64
+    let pub_len: u64 = bitstr.2 - 1u64
+    let mut_key_kind: str = ""
+    let mut_key_crv: str = ""
+    let mut_key_x: Vec<u8> = Vec.new<u8>()
+    let mut_key_y: Vec<u8> = Vec.new<u8>()
+    let mut_key_n: Vec<u8> = Vec.new<u8>()
+    let mut_key_e: Vec<u8> = Vec.new<u8>()
+    if spki_oid == "1.2.840.10045.2.1" {
+        let params: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, spki_oid_tlv.3) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if params.0 != 0x06u8 || params.3 > spki_alg.3 {
+            return Option.None
+        }
+        let curve_oid: str = match pwa_der_oid(cert_der[params.1..params.1 + params.2]) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if curve_oid == "1.2.840.10045.3.1.7" {
+            mut_key_crv = "P-256".clone()
+        } else if curve_oid == "1.3.132.0.34" {
+            mut_key_crv = "P-384".clone()
+        } else {
+            return Option.None
+        }
+        if pub_len < 3u64 || cert_der[pub_start] != 0x04u8 {
+            return Option.None
+        }
+        let coord_len: u64 = (pub_len - 1u64) / 2u64
+        if coord_len * 2u64 + 1u64 != pub_len {
+            return Option.None
+        }
+        let mut_i: u64 = 0u64
+        while mut_i < coord_len {
+            mut_key_x.push(cert_der[pub_start + 1u64 + mut_i])
+            mut_key_y.push(cert_der[pub_start + 1u64 + coord_len + mut_i])
+            mut_i += 1u64
+        }
+        mut_key_kind = "ec2".clone()
+    } else if spki_oid == "1.2.840.113549.1.1.1" {
+        let seq: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, pub_start) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if seq.0 != 0x30u8 || seq.3 > pub_start + pub_len {
+            return Option.None
+        }
+        let n_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, seq.1) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if n_tlv.0 != 0x02u8 {
+            return Option.None
+        }
+        mut_key_n = match pwa_der_integer_bytes(cert_der[n_tlv.1..n_tlv.1 + n_tlv.2]) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        let e_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, n_tlv.3) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if e_tlv.0 != 0x02u8 {
+            return Option.None
+        }
+        mut_key_e = match pwa_der_integer_bytes(cert_der[e_tlv.1..e_tlv.1 + e_tlv.2]) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        mut_key_kind = "rsa".clone()
+    } else {
+        return Option.None
+    }
+    // Optional fields after SPKI: issuerUniqueID [1], subjectUniqueID [2],
+    // extensions [3] EXPLICIT SEQUENCE OF Extension.
+    let mut_basic_ca: bool = false
+    let mut_has_fido: bool = false
+    let mut_fido_aaguid: Vec<u8> = Vec.new<u8>()
+    mut_pos = spki.3
+    while mut_pos < tbs_end {
+        let field: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_pos) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+        if field.0 == 0xa3u8 {
+            let ext_seq: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, field.1) {
+                .Some(value) => value,
+                .None => return Option.None,
+            };
+            if ext_seq.0 != 0x30u8 || ext_seq.3 > field.3 {
+                return Option.None
+            }
+            let mut_ext_pos: u64 = ext_seq.1
+            let ext_end: u64 = ext_seq.1 + ext_seq.2
+            while mut_ext_pos < ext_end {
+                let ext: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_ext_pos) {
+                    .Some(value) => value,
+                    .None => return Option.None,
+                };
+                if ext.0 != 0x30u8 || ext.3 > ext_end {
+                    return Option.None
+                }
+                let oid_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, ext.1) {
+                    .Some(value) => value,
+                    .None => return Option.None,
+                };
+                if oid_tlv.0 != 0x06u8 {
+                    return Option.None
+                }
+                let ext_oid: str = match pwa_der_oid(
+                    cert_der[oid_tlv.1..oid_tlv.1 + oid_tlv.2],
+                ) {
+                    .Some(value) => value,
+                    .None => return Option.None,
+                };
+                let mut_val_pos: u64 = oid_tlv.3
+                let maybe_crit: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_val_pos) {
+                    .Some(value) => value,
+                    .None => return Option.None,
+                };
+                if maybe_crit.0 == 0x01u8 {
+                    mut_val_pos = maybe_crit.3
+                }
+                let val_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, mut_val_pos) {
+                    .Some(value) => value,
+                    .None => return Option.None,
+                };
+                if val_tlv.0 != 0x04u8 || val_tlv.3 > ext.3 {
+                    return Option.None
+                }
+                if ext_oid == "2.5.29.19" {
+                    let bc: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, val_tlv.1) {
+                        .Some(value) => value,
+                        .None => return Option.None,
+                    };
+                    if bc.0 != 0x30u8 || bc.3 > val_tlv.1 + val_tlv.2 {
+                        return Option.None
+                    }
+                    if bc.2 > 0u64 {
+                        let flag: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, bc.1) {
+                            .Some(value) => value,
+                            .None => return Option.None,
+                        };
+                        if flag.0 == 0x01u8 && flag.2 == 1u64 {
+                            mut_basic_ca = cert_der[flag.1] != 0u8
+                        } else if flag.0 != 0x02u8 {
+                            return Option.None
+                        }
+                    }
+                } else if ext_oid == "1.3.6.1.4.1.45724.1.1.4" {
+                    mut_has_fido = true
+                    let inner: (u8, u64, u64, u64) = match pwa_der_tlv(cert_der, val_tlv.1) {
+                        .Some(value) => value,
+                        .None => return Option.None,
+                    };
+                    if inner.0 != 0x04u8 || inner.3 > val_tlv.1 + val_tlv.2 {
+                        return Option.None
+                    }
+                    let mut_i: u64 = 0u64
+                    while mut_i < inner.2 {
+                        mut_fido_aaguid.push(cert_der[inner.1 + mut_i])
+                        mut_i += 1u64
+                    }
+                }
+                mut_ext_pos = ext.3
+            }
+        }
+        mut_pos = field.3
+    }
+    Option.Some(ParsedCertificate {
+        version: mut_version,
+        sig_alg: sig_alg,
+        subject_c: names.0,
+        subject_o: names.1,
+        subject_ou: names.2,
+        subject_cn: names.3,
+        not_before_ns: not_before_ns,
+        not_after_ns: not_after_ns,
+        basic_constraints_ca: mut_basic_ca,
+        has_fido_aaguid: mut_has_fido,
+        fido_aaguid: mut_fido_aaguid,
+        key_alg: key_alg,
+        key_kind: mut_key_kind,
+        key_crv: mut_key_crv,
+        key_x: mut_key_x,
+        key_y: mut_key_y,
+        key_n: mut_key_n,
+        key_e: mut_key_e,
+    })
+}
+
+priv fn pwa_cert_key(cert: ParsedCertificate) -> Option<CoseKey> {
+    if cert.key_kind == "ec2" {
+        return Option.Some(CoseKey.Ec2 {
+            alg: cert.key_alg,
+            crv: cert.key_crv.clone(),
+            x: cert.key_x.clone(),
+            y: cert.key_y.clone(),
+        })
+    }
+    if cert.key_kind == "rsa" {
+        return Option.Some(CoseKey.Rsa {
+            alg: cert.key_alg,
+            n: cert.key_n.clone(),
+            e: cert.key_e.clone(),
+        })
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Attestation verification
+// ---------------------------------------------------------------------------
+
+priv fn pwa_verify_packed_attestation(
+    att_stmt: CborValue,
+    auth_data: [u8],
+    client_data_hash: [u8],
+    credential_public_key: [u8],
+    aaguid: [u8],
+) -> bool needs { std.sys.Clock } {
+    let sig: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_text(att_stmt.clone(), "sig".clone()) ?? CborValue.Null,
+    ) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let alg: i64 = match cbor_as_i64(
+        cbor_map_get_text(att_stmt.clone(), "alg".clone()) ?? CborValue.Null,
+    ) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if !pwa_cose_alg_known(alg) {
+        return false
+    }
+    let signature_base: Vec<u8> = Vec.with_capacity<u8>(auth_data.len() + client_data_hash.len())
+    for b in auth_data {
+        signature_base.push(b)
+    }
+    for b in client_data_hash {
+        signature_base.push(b)
+    }
+    match cbor_map_get_text(att_stmt, "x5c".clone()) {
+        .Some(x5c_value) => {
+            let certs: Vec<CborValue> = match cbor_array_items(x5c_value) {
+                .Some(value) => value,
+                .None => return false,
+            };
+            if certs.len() == 0u64 {
+                return false
+            }
+            let leaf_der: Vec<u8> = match cbor_as_bytes(certs[0u64].clone()) {
+                .Some(value) => value,
+                .None => return false,
+            };
+            let cert: ParsedCertificate = match pwa_parse_certificate(leaf_der.view_of()) {
+                .Some(value) => value,
+                .None => return false,
+            };
+            if cert.subject_ou != "Authenticator Attestation"
+                || cert.subject_cn.is_empty()
+                || cert.subject_o.is_empty()
+                || cert.subject_c.len() != 2u64
+                || cert.basic_constraints_ca
+                || cert.version != 2i64
+            {
+                return false
+            }
+            let now_ns: i64 = std.sys.Clock.wall().ns
+            if cert.not_before_ns > now_ns || cert.not_after_ns < now_ns {
+                return false
+            }
+            if cert.has_fido_aaguid && !pwa_bytes_equal(cert.fido_aaguid.view_of(), aaguid) {
+                return false
+            }
+            let key: CoseKey = match pwa_cert_key(cert) {
+                .Some(value) => value,
+                .None => return false,
+            };
+            let check: SignatureCheck = pwa_verify_key_signature(
+                key,
+                signature_base.view_of(),
+                sig.view_of(),
+                Option.Some(alg),
+            )
+            check is SignatureCheck.Valid
+        },
+        .None => {
+            let check: SignatureCheck = pwa_verify_cose_signature(
+                credential_public_key,
+                signature_base.view_of(),
+                sig.view_of(),
+                Option.Some(alg),
+            )
+            check is SignatureCheck.Valid
+        },
+    }
+}
+
+priv fn pwa_verify_fido_u2f_attestation(
+    att_stmt: CborValue,
+    rp_id_hash: [u8],
+    client_data_hash: [u8],
+    credential_id: [u8],
+    credential_public_key: [u8],
+    aaguid: [u8],
+) -> bool {
+    let sig: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_text(att_stmt.clone(), "sig".clone()) ?? CborValue.Null,
+    ) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let x5c_value: CborValue = match cbor_map_get_text(att_stmt, "x5c".clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let certs: Vec<CborValue> = match cbor_array_items(x5c_value) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    if certs.len() == 0u64 {
+        return false
+    }
+    if !pwa_bytes_all_zero(aaguid) {
+        return false
+    }
+    let leaf_der: Vec<u8> = match cbor_as_bytes(certs[0u64].clone()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let cert: ParsedCertificate = match pwa_parse_certificate(leaf_der.view_of()) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let pkcs: Vec<u8> = match pwa_convert_cose_to_pkcs(credential_public_key) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let base: Vec<u8> = Vec.with_capacity<u8>(
+        1u64 + rp_id_hash.len() + client_data_hash.len() + credential_id.len() + pkcs.len(),
+    )
+    base.push(0x00u8)
+    for b in rp_id_hash {
+        base.push(b)
+    }
+    for b in client_data_hash {
+        base.push(b)
+    }
+    for b in credential_id {
+        base.push(b)
+    }
+    for b in pkcs {
+        base.push(b)
+    }
+    let key: CoseKey = match pwa_cert_key(cert) {
+        .Some(value) => value,
+        .None => return false,
+    };
+    let check: SignatureCheck = pwa_verify_key_signature(
+        key,
+        base.view_of(),
+        sig.view_of(),
+        Option.Some(-7i64),
+    )
+    check is SignatureCheck.Valid
+}
+
+priv fn pwa_verify_attestation(
+    fmt: str,
+    att_stmt: CborValue,
+    auth_data: [u8],
+    client_data_hash: [u8],
+    parsed: ParsedAuthData,
+    credential_public_key: [u8],
+) -> bool needs { std.sys.Clock } {
+    if fmt == "none" {
+        return match cbor_map_len(att_stmt) {
+            .Some(0u64) => true,
+            _ => false,
+        }
+    }
+    if fmt == "packed" {
+        return pwa_verify_packed_attestation(
+            att_stmt,
+            auth_data,
+            client_data_hash,
+            credential_public_key,
+            parsed.aaguid.view_of(),
+        )
+    }
+    if fmt == "fido-u2f" {
+        return pwa_verify_fido_u2f_attestation(
+            att_stmt,
+            parsed.rp_id_hash.view_of(),
+            client_data_hash,
+            parsed.credential_id.view_of(),
+            credential_public_key,
+            parsed.aaguid.view_of(),
+        )
+    }
+    // tpm/android-key/android-safetynet/apple require full certificate chain
+    // validation against vendor trust anchors or TPM structure verification;
+    // unsupported formats fail closed.
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Public verification entry points
+// ---------------------------------------------------------------------------
+
+pub fn passkey_webauthn_verify_registration(
+    response: std.json.Value,
+    expected_challenge: str,
+    expected_origins: Vec<str>,
+    expected_rp_id: str,
+    require_user_verification: bool,
+    supported_algorithms: Vec<i64>,
+) -> Option<PasskeyRegistrationResult> needs { std.sys.Clock } {
+    let resp: std.json.Value = match pwa_json_object(response) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let id: str = match pwa_json_str(resp.clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if id.is_empty() {
+        return Option.None
+    }
+    let raw_id: str = match pwa_json_str(resp.clone(), "rawId".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if raw_id != id {
+        return Option.None
+    }
+    let credential_type: str = match pwa_json_str(resp.clone(), "type".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if credential_type != "public-key" {
+        return Option.None
+    }
+    let response_obj: std.json.Value = match pwa_json_field(resp, "response".clone()) {
+        .Some(value) => match pwa_json_object(value) {
+            .Some(obj) => obj,
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    };
+    let client_data_json: str = match pwa_json_str(response_obj.clone(), "clientDataJSON".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let client_data: std.json.Value = match pwa_parse_client_data(client_data_json.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let ctype: str = match pwa_json_str(client_data.clone(), "type".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if ctype != "webauthn.create" {
+        return Option.None
+    }
+    let challenge: str = match pwa_json_str(client_data.clone(), "challenge".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if challenge != expected_challenge {
+        return Option.None
+    }
+    let origin: str = match pwa_json_str(client_data.clone(), "origin".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !pwa_origin_allowed(origin, expected_origins) {
+        return Option.None
+    }
+    if !pwa_token_binding_valid(client_data, false) {
+        return Option.None
+    }
+    let attestation_encoded: str =
+        match pwa_json_str(response_obj, "attestationObject".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let attestation_bytes: Vec<u8> = match pwa_b64url_decode(attestation_encoded) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let decoded: CborValue = match cbor_decode(attestation_bytes.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let map: CborValue = match decoded {
+        .Map { .. } => decoded.clone(),
+        _ => return Option.None,
+    };
+    let fmt: str = match cbor_as_text(
+        cbor_map_get_text(map.clone(), "fmt".clone()) ?? CborValue.Null,
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let att_stmt: CborValue =
+        match cbor_map_get_text(map.clone(), "attStmt".clone()) {
+            .Some(value) => match value {
+                .Map { .. } => value,
+                _ => return Option.None,
+            },
+            .None => return Option.None,
+        };
+    let auth_data: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_text(map, "authData".clone()) ?? CborValue.Null,
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let parsed: ParsedAuthData = match pwa_parse_auth_data(auth_data.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !pwa_rp_hash_matches(expected_rp_id, parsed.rp_id_hash.view_of()) {
+        return Option.None
+    }
+    if !parsed.up {
+        return Option.None
+    }
+    if require_user_verification && !parsed.uv {
+        return Option.None
+    }
+    if !parsed.has_credential || !parsed.at {
+        return Option.None
+    }
+    let cose: CborValue = match cbor_decode(parsed.credential_public_key.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let cose_map: CborValue = match cose {
+        .Map { .. } => cose.clone(),
+        _ => return Option.None,
+    };
+    let alg: i64 = match cbor_as_i64(
+        cbor_map_get_int(cose_map, 3i64) ?? CborValue.Null,
+    ) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    if !supported_algorithms.contains(alg) {
+        return Option.None
+    }
+    let client_data_bytes: Vec<u8> = match pwa_b64url_decode(client_data_json) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let client_data_hash: Vec<u8> = pwa_sha256(client_data_bytes.view_of())
+    if !pwa_verify_attestation(
+        fmt.clone(),
+        att_stmt,
+        auth_data.view_of(),
+        client_data_hash.view_of(),
+        parsed.clone(),
+        parsed.credential_public_key.view_of(),
+    ) {
+        return Option.None
+    }
+    let backup: (str, bool) = match pwa_parse_backup_flags(parsed.be, parsed.bs) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let aaguid: str = match pwa_convert_aaguid(parsed.aaguid.view_of()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    Option.Some(PasskeyRegistrationResult {
+        aaguid: aaguid,
+        credential_id: pwa_b64url_encode(parsed.credential_id.view_of()),
+        public_key: parsed.credential_public_key,
+        counter: parsed.counter,
+        device_type: backup.0,
+        backed_up: backup.1,
+        fmt: fmt,
+    })
+}
+
+pub fn passkey_webauthn_verify_authentication(
+    response: std.json.Value,
+    expected_challenge: str,
+    expected_origins: Vec<str>,
+    expected_rp_id: str,
+    require_user_verification: bool,
+    credential_id: str,
+    credential_public_key: Vec<u8>,
+    credential_counter: i64,
+) -> PasskeyAuthVerification {
+    let resp: std.json.Value = match pwa_json_object(response) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    let id: str = match pwa_json_str(resp.clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    if id.is_empty() || id != credential_id {
+        return .Invalid
+    }
+    let raw_id: str = match pwa_json_str(resp.clone(), "rawId".clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    if raw_id != id {
+        return .Invalid
+    }
+    let credential_type: str = match pwa_json_str(resp.clone(), "type".clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    if credential_type != "public-key" {
+        return .Invalid
+    }
+    let response_obj: std.json.Value = match pwa_json_field(resp, "response".clone()) {
+        .Some(value) => match pwa_json_object(value) {
+            .Some(obj) => obj,
+            .None => return .Invalid,
+        },
+        .None => return .Invalid,
+    };
+    let client_data_json: str = match pwa_json_str(response_obj.clone(), "clientDataJSON".clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    let client_data: std.json.Value = match pwa_parse_client_data(client_data_json.clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    let ctype: str = match pwa_json_str(client_data.clone(), "type".clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    if ctype != "webauthn.get" {
+        return .Invalid
+    }
+    let challenge: str = match pwa_json_str(client_data.clone(), "challenge".clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    if challenge != expected_challenge {
+        return .Invalid
+    }
+    let origin: str = match pwa_json_str(client_data.clone(), "origin".clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    if !pwa_origin_allowed(origin, expected_origins) {
+        return .Invalid
+    }
+    if !pwa_token_binding_valid(client_data, true) {
+        return .Invalid
+    }
+    let authenticator_data_encoded: str =
+        match pwa_json_str(response_obj.clone(), "authenticatorData".clone()) {
+            .Some(value) => value,
+            .None => return .Invalid,
+        };
+    let signature_encoded: str =
+        match pwa_json_str(response_obj.clone(), "signature".clone()) {
+            .Some(value) => value,
+            .None => return .Invalid,
+        };
+    let auth_data: Vec<u8> = match pwa_b64url_decode(authenticator_data_encoded) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    let signature: Vec<u8> = match pwa_b64url_decode(signature_encoded) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    match pwa_json_field(response_obj, "userHandle".clone()) {
+        .None => (),
+        .Some(.Null) => (),
+        .Some(.Str { .. }) => (),
+        .Some(.Bool { value }) => if value {
+            return .Invalid
+        },
+        .Some(.Number { .. }) => return .Invalid,
+        .Some(.List { .. }) => return .Invalid,
+        .Some(.Object { .. }) => return .Invalid,
+    }
+    let parsed: ParsedAuthData = match pwa_parse_auth_data(auth_data.view_of()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    if !pwa_rp_hash_matches(expected_rp_id, parsed.rp_id_hash.view_of()) {
+        return .Invalid
+    }
+    if !parsed.up {
+        return .Invalid
+    }
+    if require_user_verification && !parsed.uv {
+        return .Invalid
+    }
+    if (parsed.counter > 0i64 || credential_counter > 0i64)
+        && parsed.counter <= credential_counter
+    {
+        return .Invalid
+    }
+    let backup: (str, bool) = match pwa_parse_backup_flags(parsed.be, parsed.bs) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    let client_data_bytes: Vec<u8> = match pwa_b64url_decode(client_data_json) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    };
+    let client_data_hash: Vec<u8> = pwa_sha256(client_data_bytes.view_of())
+    let signed: Vec<u8> = Vec.with_capacity<u8>(auth_data.len() + client_data_hash.len())
+    for b in auth_data {
+        signed.push(b)
+    }
+    for b in client_data_hash {
+        signed.push(b)
+    }
+    let check: SignatureCheck = pwa_verify_cose_signature(
+        credential_public_key.view_of(),
+        signed.view_of(),
+        signature.view_of(),
+        Option.None,
+    );
+    match check {
+        .Valid => .Verified {
+            new_counter: parsed.counter,
+            user_verified: parsed.uv,
+            device_type: backup.0,
+            backed_up: backup.1,
+        },
+        .Mismatch => .SignatureInvalid,
+        .Error => .Invalid,
+    }
+}

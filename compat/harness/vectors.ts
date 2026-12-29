@@ -5,6 +5,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { pin, validatePin, type Pin } from "./reference.js";
+import { samlVectors, verifySamlReference } from "./saml-vectors.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -69,7 +70,8 @@ export type VectorFamily =
   | "jwe"
   | "signed-cookie"
   | "versioned-encryption"
-  | "oauth-purpose";
+  | "oauth-purpose"
+  | "saml";
 
 export type Vector = {
   name: string;
@@ -287,6 +289,99 @@ function hchacha20(key: Buffer, nonce16: Buffer): Buffer {
   return output;
 }
 
+function chacha20Block(key: Buffer, counter: number, nonce12: Buffer): Buffer {
+  const initial = [
+    0x61707865,
+    0x3320646e,
+    0x79622d32,
+    0x6b206574,
+    key.readUInt32LE(0),
+    key.readUInt32LE(4),
+    key.readUInt32LE(8),
+    key.readUInt32LE(12),
+    key.readUInt32LE(16),
+    key.readUInt32LE(20),
+    key.readUInt32LE(24),
+    key.readUInt32LE(28),
+    counter >>> 0,
+    nonce12.readUInt32LE(0),
+    nonce12.readUInt32LE(4),
+    nonce12.readUInt32LE(8),
+  ];
+  const state = [...initial];
+  for (let round = 0; round < 10; round += 1) {
+    quarterRound(state, 0, 4, 8, 12);
+    quarterRound(state, 1, 5, 9, 13);
+    quarterRound(state, 2, 6, 10, 14);
+    quarterRound(state, 3, 7, 11, 15);
+    quarterRound(state, 0, 5, 10, 15);
+    quarterRound(state, 1, 6, 11, 12);
+    quarterRound(state, 2, 7, 8, 13);
+    quarterRound(state, 3, 4, 9, 14);
+  }
+  const output = Buffer.alloc(64);
+  for (let index = 0; index < 16; index += 1) {
+    output.writeUInt32LE(((state[index]! + initial[index]!) >>> 0), index * 4);
+  }
+  return output;
+}
+
+function leBytesToBigInt(bytes: Buffer): bigint {
+  let value = 0n;
+  for (let index = bytes.length - 1; index >= 0; index -= 1) {
+    value = (value << 8n) | BigInt(bytes[index]!);
+  }
+  return value;
+}
+
+function poly1305Tag(oneTimeKey: Buffer, message: Buffer): Buffer {
+  const rBytes = Buffer.from(oneTimeKey.subarray(0, 16));
+  rBytes[3]! &= 15;
+  rBytes[7]! &= 15;
+  rBytes[11]! &= 15;
+  rBytes[15]! &= 15;
+  rBytes[4]! &= 252;
+  rBytes[8]! &= 252;
+  rBytes[12]! &= 252;
+  const r = leBytesToBigInt(rBytes);
+  const s = leBytesToBigInt(oneTimeKey.subarray(16, 32));
+  const prime = (1n << 130n) - 5n;
+  let acc = 0n;
+  for (let offset = 0; offset < message.length; offset += 16) {
+    const chunk = message.subarray(offset, Math.min(offset + 16, message.length));
+    const n = leBytesToBigInt(chunk) + (1n << BigInt(8 * chunk.length));
+    acc = ((acc + n) * r) % prime;
+  }
+  acc = (acc + s) & ((1n << 128n) - 1n);
+  const tag = Buffer.alloc(16);
+  for (let index = 0; index < 16; index += 1) {
+    tag[index] = Number((acc >> BigInt(8 * index)) & 0xffn);
+  }
+  return tag;
+}
+
+function chacha20Poly1305Seal(
+  key: Buffer,
+  nonce12: Buffer,
+  plaintext: Buffer,
+): { ciphertext: Buffer; tag: Buffer } {
+  const polyKey = chacha20Block(key, 0, nonce12).subarray(0, 32);
+  const ciphertext = Buffer.alloc(plaintext.length);
+  for (let offset = 0, counter = 1; offset < plaintext.length; offset += 64, counter += 1) {
+    const stream = chacha20Block(key, counter, nonce12);
+    const end = Math.min(offset + 64, plaintext.length);
+    for (let index = offset; index < end; index += 1) {
+      ciphertext[index] = plaintext[index]! ^ stream[index - offset]!;
+    }
+  }
+  const padLen = (16 - (ciphertext.length % 16)) % 16;
+  const lengths = Buffer.alloc(16);
+  lengths.writeBigUInt64LE(0n, 0);
+  lengths.writeBigUInt64LE(BigInt(ciphertext.length), 8);
+  const macData = Buffer.concat([ciphertext, Buffer.alloc(padLen), lengths]);
+  return { ciphertext, tag: poly1305Tag(polyKey, macData) };
+}
+
 function xchacha20Poly1305Seal(
   secret: string,
   plaintext: string,
@@ -298,14 +393,12 @@ function xchacha20Poly1305Seal(
   const key = createHash("sha256").update(secret, "utf8").digest();
   const subkey = hchacha20(key, nonce.subarray(0, 16));
   const nonce12 = Buffer.concat([Buffer.alloc(4), nonce.subarray(16, 24)]);
-  const cipher = createCipheriv("chacha20-poly1305", subkey, nonce12, {
-    authTagLength: 16,
-  });
-  const ciphertext = Buffer.concat([
-    cipher.update(Buffer.from(plaintext, "utf8")),
-    cipher.final(),
-  ]);
-  return Buffer.concat([nonce, ciphertext, cipher.getAuthTag()]).toString("hex");
+  const { ciphertext, tag } = chacha20Poly1305Seal(
+    subkey,
+    nonce12,
+    Buffer.from(plaintext, "utf8"),
+  );
+  return Buffer.concat([nonce, ciphertext, tag]).toString("hex");
 }
 
 function deriveEncryptionSecret(
@@ -986,6 +1079,7 @@ export async function vectors(): Promise<Vector[]> {
         nonceHex: purposeNonce.toString("hex"),
       },
     },
+    ...samlVectors(),
   ];
 }
 
@@ -1355,6 +1449,10 @@ export async function verifyReference(vector: Vector): Promise<{
         throw new Error(`purpose envelope mismatch for ${vector.name}`);
       }
       detail = "better-auth derivePurposeKey + symmetricDecrypt verified purpose envelope";
+      break;
+    }
+    case "saml": {
+      detail = await verifySamlReference(vector);
       break;
     }
   }

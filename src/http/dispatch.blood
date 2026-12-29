@@ -35,6 +35,7 @@ pub struct TrustedContext {
     pub caller: str,
     pub principal: Option<Principal>,
     pub cookie: Option<str>,
+    pub headers: Vec<Header> = Vec.new<Header>(),
 }
 
 pub fn TrustedContext.library() -> TrustedContext {
@@ -78,6 +79,16 @@ pub fn TrustedContext.with_cookie(ctx: TrustedContext, cookie: str) -> TrustedCo
     }
 }
 
+pub fn TrustedContext.with_headers(
+    ctx: TrustedContext,
+    headers: Vec<Header>,
+) -> TrustedContext {
+    TrustedContext {
+        headers: headers.clone(),
+        ..ctx.clone()
+    }
+}
+
 /// Request-local dispatch state. Every request builds a fresh `Call`; no
 /// principal, input or pending response header survives into the next request.
 @derive(Eq)
@@ -110,6 +121,7 @@ pub struct Call {
     pub config: Config = Config.default(),
     pub route_params: Vec<RouteParam> = Vec.new<RouteParam>(),
     pub headers: Vec<Header> = Vec.new<Header>(),
+    pub emulated_session: Option<SessionContext> = Option.None,
 }
 
 /// One operation answer: status, body bytes and ordered headers. Multiple
@@ -501,6 +513,7 @@ pub fn execute_operation(
     CacheSigner,
     EmailServices,
     OAuthProviderService,
+    SsoDnsService,
     OAuthContext,
     OrganizationServices,
     http.Client,
@@ -527,7 +540,7 @@ pub fn execute_operation(
             } else if op.id == "session.post" {
                 get_session(call)
             } else if op.id == "signout" {
-                sign_out(call)
+                oauth_provider_signout_route(call)
             } else if op.id == "session.list" {
                 list_sessions(call)
             } else if op.id == "session.revoke" {
@@ -586,6 +599,28 @@ pub fn execute_operation(
                 phone_number_handle_op(op.id.clone(), call)
             } else if magic_link_operation(op.id.clone()) {
                 magic_link_handle_op(op.id.clone(), call)
+            } else if one_time_token_operation(op.id.clone()) {
+                one_time_token_handle_op(op.id.clone(), call)
+            } else if api_key_operation(op.id.clone()) {
+                api_key_handle_op(op.id.clone(), call)
+            } else if jwt_operation(op.id.clone()) {
+                jwt_handle_op(op.id.clone(), call)
+            } else if passkey_operation(op.id.clone()) {
+                passkey_handle_op(op.id.clone(), call)
+            } else if siwe_operation(op.id.clone()) {
+                siwe_handle_op(op.id.clone(), call)
+            } else if device_authorization_operation(op.id.clone()) {
+                device_authorization_handle_op(op.id.clone(), call)
+            } else if oauth_provider_operation(op.id.clone()) {
+                oauth_provider_handle_op(op.id.clone(), call)
+            } else if sso_operation(op.id.clone()) {
+                sso_handle_op(op.id.clone(), call)
+            } else if scim_operation(op.id.clone()) {
+                scim_handle_op(op.id.clone(), call)
+            } else if mcp_operation(op.id.clone()) {
+                mcp_handle_op(op.id.clone(), call)
+            } else if cimd_operation(op.id.clone()) {
+                cimd_handle_op(op.id.clone(), call)
             } else if multi_session_operation(op.id.clone()) {
                 multi_session_handle_op(op.id.clone(), call)
             } else if admin_operation(op.id.clone()) {
@@ -636,12 +671,14 @@ pub fn dispatch_handle(
     CacheSigner,
     EmailServices,
     OAuthProviderService,
+    SsoDnsService,
     OAuthContext,
     OrganizationServices,
     http.Client,
 } {
     let method: http.Method = req.method()
     let raw_path: str = std.bytes.to_str(req.path()) ?? ""
+    let metadata_query: str = std.bytes.to_str(req.query()) ?? ""
     let full_path: str = normalize_path(raw_path.clone())
     let lookup_path: str = if raw_path.len > 1u64
         && raw_path.byte(raw_path.len - 1u64) == 47u8
@@ -649,6 +686,28 @@ pub fn dispatch_handle(
         raw_path.clone()
     } else {
         full_path.clone()
+    }
+
+    if auth.config.features.oauth_provider && auth.config.oauth_provider.enabled {
+        match oauth_provider_well_known_reply(auth.config.clone(), method, full_path.clone()) {
+            .Some(reply) => return reply_to_response(move reply),
+            .None => (),
+        }
+        if auth.config.features.mcp && auth.config.mcp.enabled {
+            let mcp_request_path: str = if raw_path.is_empty() {
+                "/".clone()
+            } else {
+                raw_path.clone()
+            };
+            match mcp_metadata_reply(auth.config.clone(), method, mcp_request_path) {
+                .Some(reply) => return reply_to_response(move reply),
+                .None => (),
+            }
+        }
+        match oauth_provider_protected_resource_metadata_reply(auth.config.clone(), method, full_path.clone(), metadata_query.clone()) {
+            .Some(reply) => return reply_to_response(move reply),
+            .None => (),
+        }
     }
 
     for d in auth.registry.disabled_paths {
@@ -765,6 +824,23 @@ pub fn dispatch_handle(
         .None => {},
     }
 
+    if auth.config.features.mcp
+        && auth.config.mcp.enabled
+        && full_path == auth.config.mcp.path
+    {
+        let mcp_reply: Reply = mcp_handle(call.clone())
+        return reply_to_response(move mcp_reply)
+    }
+
+    if auth.config.features.scim
+        && auth.config.scim.enabled
+        && relative_path(full_path.clone(), auth.config.base_path.clone())
+            .starts_with("/scim/v2/".clone())
+    {
+        let scim_reply: Reply = scim_handle(call.clone())
+        return reply_to_response(move scim_reply)
+    }
+
     let limit_outcome: Result<Option<u64>, AuthError> = try {
         Result.Ok(consume_limit(call)?)
     } catch {
@@ -828,6 +904,26 @@ pub fn dispatch_handle(
             },
         }
     }
+    call = bearer_before_call(auth.config.clone(), call)
+    let api_key_hook: Result<Call, ApiKeyFailure> =
+        api_key_before_call(auth.config.clone(), call.clone())
+    call = match api_key_hook {
+        .Ok(value) => value,
+        .Err(failure) => {
+            return reply_to_response(api_key_failure_reply(failure))
+        },
+    }
+    if auth.config.features.oauth_provider
+        && auth.config.oauth_provider.enabled
+        && !oauth_provider_operation(op.id.clone())
+        && !mcp_operation(op.id.clone())
+        && !cimd_operation(op.id.clone())
+    {
+        match oauth_provider_pre_oauth_query_hook(call.clone(), auth.config.clone()) {
+            .Some(reply) => return reply_to_response(move reply),
+            .None => (),
+        }
+    }
 
     let outcome: Result<Reply, AuthError> = try {
         Result.Ok(execute_operation(auth, op, call)?)
@@ -845,8 +941,25 @@ pub fn dispatch_handle(
             }
         },
     }
+    let reply_oauth: Reply = if auth.config.features.oauth_provider
+        && auth.config.oauth_provider.enabled
+        && !oauth_provider_operation(op.id.clone())
+        && !mcp_operation(op.id.clone())
+        && !cimd_operation(op.id.clone())
+    {
+        match oauth_provider_after_oauth_query_hook(
+            auth.config.clone(),
+            call.clone(),
+            reply.clone(),
+        ) {
+            .Some(next_reply) => next_reply,
+            .None => reply,
+        }
+    } else {
+        reply
+    };
     let reply_pending: Reply = merge_pending_headers(
-        move reply,
+        move reply_oauth,
         call.pending_headers.clone(),
     )
     let reply_route: Reply = if has_hook(auth, .AfterRoute) {
@@ -879,6 +992,7 @@ pub fn dispatch_invoke(
     CacheSigner,
     EmailServices,
     OAuthProviderService,
+    SsoDnsService,
     OAuthContext,
     OrganizationServices,
     http.Client,
@@ -909,7 +1023,7 @@ pub fn dispatch_invoke(
         .None
     }
     let body_len: u64 = if has_body { input.len } else { 0u64 }
-    let call: Call = Call {
+    let initial_call: Call = Call {
         input: input.clone(),
         principal: ctx.principal.clone(),
         policy: operation.policy,
@@ -935,6 +1049,12 @@ pub fn dispatch_invoke(
         request_policy: request_policy,
         pending_headers: Vec.new<Header>(),
         config: auth.config.clone(),
+        headers: ctx.headers.clone(),
     }
-    execute_operation(auth, operation, call)?
+    let bearer_call: Call = bearer_before_call(auth.config.clone(), initial_call)
+    let api_key_call: Call = match api_key_before_call(auth.config.clone(), bearer_call) {
+        .Ok(value) => value,
+        .Err(failure) => fail api_key_auth_error_from_failure(failure),
+    };
+    execute_operation(auth, operation, api_key_call)?
 }

@@ -1,0 +1,4064 @@
+namespace bloody_auth
+
+// API-key feature implementing the pinned Better Auth v1.7.31 `api-key`
+// plugin: HTTP CRUD at /api-key/{create,get,list,update,delete}, server-only
+// direct verification and expired cleanup, atomic conditional-update usage
+// accounting, and optional x-api-key session emulation.
+
+pub const API_KEY_TABLE: str = "apikey"
+pub const API_KEY_ALPHABET: str =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+pub const API_KEY_ERROR_PREFIX: str = "API Key"
+
+@derive(sql.Row, Eq)
+pub struct ApiKeyRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "configId") pub config_id: str,
+    @sql.Row(column: "name") pub name: Option<str>,
+    @sql.Row(column: "start") pub start: Option<str>,
+    @sql.Row(column: "referenceId") pub reference_id: str,
+    @sql.Row(column: "prefix") pub prefix: Option<str>,
+    @sql.Row(column: "key") pub key: str,
+    @sql.Row(column: "refillInterval") pub refill_interval: Option<i64>,
+    @sql.Row(column: "refillAmount") pub refill_amount: Option<i64>,
+    @sql.Row(column: "lastRefillAt") pub last_refill_at: Option<str>,
+    @sql.Row(column: "enabled") pub enabled: Option<bool>,
+    @sql.Row(column: "rateLimitEnabled") pub rate_limit_enabled: Option<bool>,
+    @sql.Row(column: "rateLimitTimeWindow") pub rate_limit_time_window: Option<i64>,
+    @sql.Row(column: "rateLimitMax") pub rate_limit_max: Option<i64>,
+    @sql.Row(column: "requestCount") pub request_count: Option<i64>,
+    @sql.Row(column: "remaining") pub remaining: Option<i64>,
+    @sql.Row(column: "lastRequest") pub last_request: Option<str>,
+    @sql.Row(column: "expiresAt") pub expires_at: Option<str>,
+    @sql.Row(column: "createdAt") pub created_at: str,
+    @sql.Row(column: "updatedAt") pub updated_at: str,
+    @sql.Row(column: "permissions") pub permissions: Option<str>,
+    @sql.Row(column: "metadata") pub metadata: Option<str>,
+}
+
+@derive(Eq)
+pub struct ApiKeyFailure {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+    pub try_again_in: Option<i64>,
+}
+
+pub fn api_key_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+pub fn api_key_code_message(code: str) -> str {
+    if code == "INVALID_METADATA_TYPE" {
+        "metadata must be an object or undefined".clone()
+    } else if code == "REFILL_AMOUNT_AND_INTERVAL_REQUIRED" {
+        "refillAmount is required when refillInterval is provided".clone()
+    } else if code == "REFILL_INTERVAL_AND_AMOUNT_REQUIRED" {
+        "refillInterval is required when refillAmount is provided".clone()
+    } else if code == "USER_BANNED" {
+        "User is banned".clone()
+    } else if code == "UNAUTHORIZED_SESSION" {
+        "Unauthorized or invalid session".clone()
+    } else if code == "KEY_NOT_FOUND" {
+        "API Key not found".clone()
+    } else if code == "KEY_DISABLED" {
+        "API Key is disabled".clone()
+    } else if code == "KEY_EXPIRED" {
+        "API Key has expired".clone()
+    } else if code == "USAGE_EXCEEDED" {
+        "API Key has reached its usage limit".clone()
+    } else if code == "KEY_NOT_RECOVERABLE" {
+        "API Key is not recoverable".clone()
+    } else if code == "EXPIRES_IN_IS_TOO_SMALL" {
+        "The expiresIn is smaller than the predefined minimum value.".clone()
+    } else if code == "EXPIRES_IN_IS_TOO_LARGE" {
+        "The expiresIn is larger than the predefined maximum value.".clone()
+    } else if code == "INVALID_REMAINING" {
+        "The remaining count is either too large or too small.".clone()
+    } else if code == "INVALID_PREFIX_LENGTH" {
+        "The prefix length is either too large or too small.".clone()
+    } else if code == "INVALID_NAME_LENGTH" {
+        "The name length is either too large or too small.".clone()
+    } else if code == "METADATA_DISABLED" {
+        "Metadata is disabled.".clone()
+    } else if code == "RATE_LIMIT_EXCEEDED" {
+        "Rate limit exceeded.".clone()
+    } else if code == "NO_VALUES_TO_UPDATE" {
+        "No values to update.".clone()
+    } else if code == "KEY_DISABLED_EXPIRATION" {
+        "Custom key expiration values are disabled.".clone()
+    } else if code == "INVALID_API_KEY" {
+        "Invalid API key.".clone()
+    } else if code == "INVALID_USER_ID_FROM_API_KEY" {
+        "The user id from the API key is invalid.".clone()
+    } else if code == "INVALID_REFERENCE_ID_FROM_API_KEY" {
+        "The reference id from the API key is invalid.".clone()
+    } else if code == "INVALID_API_KEY_GETTER_RETURN_TYPE" {
+        "API Key getter returned an invalid key type. Expected string.".clone()
+    } else if code == "SERVER_ONLY_PROPERTY" {
+        "The property you're trying to set can only be set from the server auth instance only.".clone()
+    } else if code == "FAILED_TO_UPDATE_API_KEY" {
+        "Failed to update API key".clone()
+    } else if code == "NAME_REQUIRED" {
+        "API Key name is required.".clone()
+    } else if code == "ORGANIZATION_ID_REQUIRED" {
+        "Organization ID is required for organization-owned API keys.".clone()
+    } else if code == "USER_NOT_MEMBER_OF_ORGANIZATION" {
+        "You are not a member of the organization that owns this API key.".clone()
+    } else if code == "INSUFFICIENT_API_KEY_PERMISSIONS" {
+        "You do not have permission to perform this action on organization API keys.".clone()
+    } else if code == "NO_DEFAULT_API_KEY_CONFIGURATION_FOUND" {
+        "No default api-key configuration found.".clone()
+    } else if code == "ORGANIZATION_PLUGIN_REQUIRED" {
+        "Organization plugin is required for organization-owned API keys. Please install and configure the organization plugin.".clone()
+    } else {
+        code.clone()
+    }
+}
+
+priv fn api_key_failure(status: u16, code: str) -> ApiKeyFailure {
+    ApiKeyFailure {
+        status: status,
+        code: code.clone(),
+        message: api_key_code_message(code.clone()),
+        try_again_in: Option.None,
+    }
+}
+
+pub fn api_key_auth_error_from_failure(failure: ApiKeyFailure) -> AuthError {
+    api_key_error(failure.status, failure.code, failure.message)
+}
+
+pub fn api_key_failure_reply(failure: ApiKeyFailure) -> Reply {
+    let mut_body: str = "{\"message\":${json_quote(failure.message.clone())},\"code\":${json_quote(failure.code.clone())}"
+    match failure.try_again_in.clone() {
+        .Some(value) => mut_body.push(",\"details\":{\"tryAgainIn\":${std.text.show(value)}}"),
+        .None => (),
+    }
+    mut_body.push("}")
+    Reply.bytes(failure.status, std.bytes.of_str(mut_body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn api_key_json_reply(status: u16, body: str) -> Reply {
+    Reply.bytes(status, std.bytes.of_str(body))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}
+
+priv fn api_key_append_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    for header in headers {
+        reply.headers.push(header.clone())
+    }
+    reply
+}
+
+priv fn api_key_storage_error() -> AuthError {
+    api_key_error(
+        500u16,
+        "INTERNAL_SERVER_ERROR".clone(),
+        "Internal Server Error".clone(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Request parsing and validation helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct ApiKeyBody {
+    pub is_object: bool,
+    pub root_kind: str,
+    pub keys: Vec<str>,
+    pub values: Vec<std.json.Value>,
+}
+
+priv fn api_key_body_field(
+    body: ApiKeyBody,
+    name: str,
+) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = Option.None
+    let i: u64 = 0u64
+    while i < body.keys.len() && i < body.values.len() {
+        if body.keys[i] == name {
+            found = Option.Some(body.values[i].clone())
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn api_key_parse_body(call: Call) -> Result<ApiKeyBody, Reply> {
+    if call.input.is_empty() && call.body_len == 0u64 {
+        return Result.Ok(ApiKeyBody {
+            is_object: true,
+            root_kind: "object".clone(),
+            keys: Vec.new<str>(),
+            values: Vec.new<std.json.Value>(),
+        })
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(call.input.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    let root: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => return Result.Err(credential_error(
+            400u16,
+            "BAD_REQUEST".clone(),
+            "Invalid JSON in request body".clone(),
+        )),
+    };
+    match root {
+        .Object { keys, values } => {
+            let owned_keys: Vec<str> = Vec.with_capacity<str>(keys.len())
+            let owned_values: Vec<std.json.Value> =
+                Vec.with_capacity<std.json.Value>(values.len())
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                owned_keys.push(keys[i].clone())
+                owned_values.push(values[i].clone())
+                i += 1u64
+            }
+            Result.Ok(ApiKeyBody {
+                is_object: true,
+                root_kind: "object".clone(),
+                keys: owned_keys,
+                values: owned_values,
+            })
+        },
+        other => {
+            let kind: str = field_kind(body_field_from_json(other))
+            Result.Ok(ApiKeyBody {
+                is_object: false,
+                root_kind: kind,
+                keys: Vec.new<str>(),
+                values: Vec.new<std.json.Value>(),
+            })
+        },
+    }
+}
+
+priv fn api_key_validation_reply(errors: Vec<str>) -> Reply {
+    credential_error(400u16, "VALIDATION_ERROR".clone(), join_errors(errors))
+}
+
+priv fn api_key_expected_error(
+    mut errors: Vec<str>,
+    path: str,
+    expected: str,
+    value: std.json.Value,
+) {
+    let kind: str = field_kind(body_field_from_json(value))
+    errors.push("[${path}] Invalid input: expected ${expected}, received ${kind}")
+}
+
+priv fn api_key_number_value(value: std.json.Value) -> Option<i64> {
+    match value {
+        .Number { .. } => match value.as_i64() {
+            .Some(number) => Option.Some(number),
+            .None => match value.as_u64() {
+                .Some(unsigned) => Option.Some(unsigned.to_i64()),
+                .None => Option.None,
+            },
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn api_key_coerce_string(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value } => Option.Some(value.clone()),
+        .Number { .. } => Option.Some(value.encode()),
+        .Bool { value } => Option.Some(if value { "true".clone() } else { "false".clone() }),
+        _ => Option.None,
+    }
+}
+
+priv fn api_key_permissions_object_valid(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            let _ = keys
+            let i: u64 = 0u64
+            while i < values.len() {
+                match values[i].clone() {
+                    .List { items } => {
+                        let j: u64 = 0u64
+                        while j < items.len() {
+                            match items[j].clone() {
+                                .Str { .. } => (),
+                                _ => return false,
+                            }
+                            j += 1u64
+                        }
+                    },
+                    _ => return false,
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn api_key_valid_prefix_format(prefix: str) -> bool {
+    if prefix.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        let b: u8 = prefix.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 95u8 && b != 45u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@derive(Eq)
+priv struct ApiKeyCreateBody {
+    pub config_id: Option<str>,
+    pub name: Option<str>,
+    pub expires_in: Option<i64>,
+    pub prefix: Option<str>,
+    pub remaining: Option<i64>,
+    pub metadata_present: bool,
+    pub metadata: std.json.Value,
+    pub refill_amount: Option<i64>,
+    pub refill_interval: Option<i64>,
+    pub rate_limit_time_window: Option<i64>,
+    pub rate_limit_max: Option<i64>,
+    pub rate_limit_enabled: Option<bool>,
+    pub permissions: Option<std.json.Value>,
+    pub user_id: Option<str>,
+    pub organization_id: Option<str>,
+}
+
+priv fn api_key_parse_create_body(body: ApiKeyBody) -> Result<ApiKeyCreateBody, Reply> {
+    if !body.is_object {
+        return Result.Err(api_key_validation_reply([
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        ]))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    let mut_config_id: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "configId".clone()) {
+        .None => (),
+        .Some(.Null) => api_key_expected_error(
+            mut errors,
+            "body.configId",
+            "string",
+            std.json.Value.Null,
+        ),
+        .Some(value) => match value {
+            .Str { value } => mut_config_id = Option.Some(value),
+            other => api_key_expected_error(mut errors, "body.configId", "string", other),
+        },
+    }
+    let mut_name: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "name".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Str { value } => mut_name = Option.Some(value),
+            other => api_key_expected_error(mut errors, "body.name", "string", other),
+        },
+    }
+    let mut_expires_in: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "expiresIn".clone()) {
+        .None | .Some(.Null) => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => {
+                if number < 1i64 {
+                    errors.push("[body.expiresIn] Too small: expected number to be >=1".clone())
+                } else {
+                    mut_expires_in = Option.Some(number)
+                }
+            },
+            .None => api_key_expected_error(mut errors, "body.expiresIn", "number", value),
+        },
+    }
+    let mut_prefix: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "prefix".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Str { value } => {
+                if !api_key_valid_prefix_format(value.clone()) {
+                    errors.push(
+                        "[body.prefix] Invalid prefix format, must be alphanumeric and contain only underscores and hyphens.".clone(),
+                    )
+                } else {
+                    mut_prefix = Option.Some(value)
+                }
+            },
+            other => api_key_expected_error(mut errors, "body.prefix", "string", other),
+        },
+    }
+    let mut_remaining: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "remaining".clone()) {
+        .None | .Some(.Null) => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => {
+                if number < 0i64 {
+                    errors.push("[body.remaining] Too small: expected number to be >=0".clone())
+                } else {
+                    mut_remaining = Option.Some(number)
+                }
+            },
+            .None => api_key_expected_error(mut errors, "body.remaining", "number", value),
+        },
+    }
+    let metadata_value: Option<std.json.Value> =
+        api_key_body_field(body.clone(), "metadata".clone())
+    let metadata_present: bool = metadata_value is Option.Some { .. }
+    let metadata: std.json.Value = match metadata_value {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    let mut_refill_amount: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "refillAmount".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => {
+                if number < 1i64 {
+                    errors.push(
+                        "[body.refillAmount] Too small: expected number to be >=1".clone(),
+                    )
+                } else {
+                    mut_refill_amount = Option.Some(number)
+                }
+            },
+            .None => api_key_expected_error(mut errors, "body.refillAmount", "number", value),
+        },
+    }
+    let mut_refill_interval: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "refillInterval".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => mut_refill_interval = Option.Some(number),
+            .None => api_key_expected_error(mut errors, "body.refillInterval", "number", value),
+        },
+    }
+    let mut_rate_limit_time_window: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "rateLimitTimeWindow".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => mut_rate_limit_time_window = Option.Some(number),
+            .None => api_key_expected_error(
+                mut errors,
+                "body.rateLimitTimeWindow",
+                "number",
+                value,
+            ),
+        },
+    }
+    let mut_rate_limit_max: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "rateLimitMax".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => mut_rate_limit_max = Option.Some(number),
+            .None => api_key_expected_error(mut errors, "body.rateLimitMax", "number", value),
+        },
+    }
+    let mut_rate_limit_enabled: Option<bool> = Option.None
+    match api_key_body_field(body.clone(), "rateLimitEnabled".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Bool { value } => mut_rate_limit_enabled = Option.Some(value),
+            other => api_key_expected_error(mut errors, "body.rateLimitEnabled", "boolean", other),
+        },
+    }
+    let mut_permissions: Option<std.json.Value> = Option.None
+    match api_key_body_field(body.clone(), "permissions".clone()) {
+        .None => (),
+        .Some(value) => {
+            if api_key_permissions_object_valid(value.clone()) {
+                mut_permissions = Option.Some(value)
+            } else {
+                errors.push(
+                    "[body.permissions] Invalid input: expected record of string arrays".clone(),
+                )
+            }
+        },
+    }
+    let mut_user_id: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "userId".clone()) {
+        .None => (),
+        .Some(value) => match api_key_coerce_string(value.clone()) {
+            .Some(text) => mut_user_id = Option.Some(text),
+            .None => api_key_expected_error(mut errors, "body.userId", "string", value),
+        },
+    }
+    let mut_organization_id: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "organizationId".clone()) {
+        .None => (),
+        .Some(value) => match api_key_coerce_string(value.clone()) {
+            .Some(text) => mut_organization_id = Option.Some(text),
+            .None => api_key_expected_error(mut errors, "body.organizationId", "string", value),
+        },
+    }
+    if errors.len() > 0u64 {
+        return Result.Err(api_key_validation_reply(errors))
+    }
+    Result.Ok(ApiKeyCreateBody {
+        config_id: mut_config_id,
+        name: mut_name,
+        expires_in: mut_expires_in,
+        prefix: mut_prefix,
+        remaining: mut_remaining,
+        metadata_present: metadata_present,
+        metadata: metadata,
+        refill_amount: mut_refill_amount,
+        refill_interval: mut_refill_interval,
+        rate_limit_time_window: mut_rate_limit_time_window,
+        rate_limit_max: mut_rate_limit_max,
+        rate_limit_enabled: mut_rate_limit_enabled,
+        permissions: mut_permissions,
+        user_id: mut_user_id,
+        organization_id: mut_organization_id,
+    })
+}
+
+@derive(Eq)
+priv struct ApiKeyUpdateBody {
+    pub config_id: Option<str>,
+    pub key_id: str,
+    pub user_id: Option<str>,
+    pub name: Option<str>,
+    pub enabled: Option<bool>,
+    pub remaining: Option<i64>,
+    pub refill_amount: Option<i64>,
+    pub refill_interval: Option<i64>,
+    pub metadata_present: bool,
+    pub metadata: std.json.Value,
+    pub expires_in_present: bool,
+    pub expires_in: Option<i64>,
+    pub rate_limit_enabled: Option<bool>,
+    pub rate_limit_time_window: Option<i64>,
+    pub rate_limit_max: Option<i64>,
+    pub permissions_present: bool,
+    pub permissions: std.json.Value,
+}
+
+priv fn api_key_parse_update_body(body: ApiKeyBody) -> Result<ApiKeyUpdateBody, Reply> {
+    if !body.is_object {
+        return Result.Err(api_key_validation_reply([
+            "[body] Invalid input: expected object, received ${body.root_kind}".clone(),
+        ]))
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    let mut_config_id: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "configId".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Str { value } => mut_config_id = Option.Some(value),
+            other => api_key_expected_error(mut errors, "body.configId", "string", other),
+        },
+    }
+    let mut_key_id: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "keyId".clone()) {
+        .None => api_key_expected_error(
+            mut errors,
+            "body.keyId",
+            "string",
+            std.json.Value.Null,
+        ),
+        .Some(value) => match value {
+            .Str { value } => mut_key_id = Option.Some(value),
+            other => api_key_expected_error(mut errors, "body.keyId", "string", other),
+        },
+    }
+    let mut_user_id: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "userId".clone()) {
+        .None => (),
+        .Some(value) => match api_key_coerce_string(value.clone()) {
+            .Some(text) => mut_user_id = Option.Some(text),
+            .None => api_key_expected_error(mut errors, "body.userId", "string", value),
+        },
+    }
+    let mut_name: Option<str> = Option.None
+    match api_key_body_field(body.clone(), "name".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Str { value } => mut_name = Option.Some(value),
+            other => api_key_expected_error(mut errors, "body.name", "string", other),
+        },
+    }
+    let mut_enabled: Option<bool> = Option.None
+    match api_key_body_field(body.clone(), "enabled".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Bool { value } => mut_enabled = Option.Some(value),
+            other => api_key_expected_error(mut errors, "body.enabled", "boolean", other),
+        },
+    }
+    let mut_remaining: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "remaining".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => {
+                if number < 1i64 {
+                    errors.push("[body.remaining] Too small: expected number to be >=1".clone())
+                } else {
+                    mut_remaining = Option.Some(number)
+                }
+            },
+            .None => api_key_expected_error(mut errors, "body.remaining", "number", value),
+        },
+    }
+    let mut_refill_amount: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "refillAmount".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => mut_refill_amount = Option.Some(number),
+            .None => api_key_expected_error(mut errors, "body.refillAmount", "number", value),
+        },
+    }
+    let mut_refill_interval: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "refillInterval".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => mut_refill_interval = Option.Some(number),
+            .None => api_key_expected_error(mut errors, "body.refillInterval", "number", value),
+        },
+    }
+    let metadata_value: Option<std.json.Value> =
+        api_key_body_field(body.clone(), "metadata".clone())
+    let metadata_present: bool = metadata_value is Option.Some { .. }
+    let metadata: std.json.Value = match metadata_value {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    let expires_value: Option<std.json.Value> =
+        api_key_body_field(body.clone(), "expiresIn".clone())
+    let expires_in_present: bool = expires_value is Option.Some { .. }
+    let mut_expires_in: Option<i64> = Option.None
+    match expires_value {
+        .None | .Some(.Null) => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => {
+                if number < 1i64 {
+                    errors.push("[body.expiresIn] Too small: expected number to be >=1".clone())
+                } else {
+                    mut_expires_in = Option.Some(number)
+                }
+            },
+            .None => api_key_expected_error(mut errors, "body.expiresIn", "number", value),
+        },
+    }
+    let mut_rate_limit_enabled: Option<bool> = Option.None
+    match api_key_body_field(body.clone(), "rateLimitEnabled".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Bool { value } => mut_rate_limit_enabled = Option.Some(value),
+            other => api_key_expected_error(mut errors, "body.rateLimitEnabled", "boolean", other),
+        },
+    }
+    let mut_rate_limit_time_window: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "rateLimitTimeWindow".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => mut_rate_limit_time_window = Option.Some(number),
+            .None => api_key_expected_error(
+                mut errors,
+                "body.rateLimitTimeWindow",
+                "number",
+                value,
+            ),
+        },
+    }
+    let mut_rate_limit_max: Option<i64> = Option.None
+    match api_key_body_field(body.clone(), "rateLimitMax".clone()) {
+        .None => (),
+        .Some(value) => match api_key_number_value(value.clone()) {
+            .Some(number) => mut_rate_limit_max = Option.Some(number),
+            .None => api_key_expected_error(mut errors, "body.rateLimitMax", "number", value),
+        },
+    }
+    let permissions_value: Option<std.json.Value> =
+        api_key_body_field(body.clone(), "permissions".clone())
+    let permissions_present: bool = permissions_value is Option.Some { .. }
+    let mut_permissions: std.json.Value = std.json.Value.Null
+    match permissions_value {
+        .None | .Some(.Null) => (),
+        .Some(value) => {
+            if api_key_permissions_object_valid(value.clone()) {
+                mut_permissions = value
+            } else {
+                errors.push(
+                    "[body.permissions] Invalid input: expected record of string arrays".clone(),
+                )
+            }
+        },
+    }
+    if errors.len() > 0u64 {
+        return Result.Err(api_key_validation_reply(errors))
+    }
+    let key_id: str = match mut_key_id {
+        .Some(value) => value,
+        .None => return Result.Err(api_key_validation_reply([
+            "[body.keyId] Invalid input: expected string, received undefined".clone(),
+        ])),
+    };
+    Result.Ok(ApiKeyUpdateBody {
+        config_id: mut_config_id,
+        key_id: key_id,
+        user_id: mut_user_id,
+        name: mut_name,
+        enabled: mut_enabled,
+        remaining: mut_remaining,
+        refill_amount: mut_refill_amount,
+        refill_interval: mut_refill_interval,
+        metadata_present: metadata_present,
+        metadata: metadata,
+        expires_in_present: expires_in_present,
+        expires_in: mut_expires_in,
+        rate_limit_enabled: mut_rate_limit_enabled,
+        rate_limit_time_window: mut_rate_limit_time_window,
+        rate_limit_max: mut_rate_limit_max,
+        permissions_present: permissions_present,
+        permissions: mut_permissions,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Query/direct input lookup
+// ---------------------------------------------------------------------------
+
+priv fn api_key_query_value(call: Call, name: str) -> Option<std.json.Value> {
+    let query: str = call.query.clone()
+    let found: Option<std.json.Value> = Option.None
+    if !query.is_empty() {
+        for part in query.split("&") {
+            if !part.is_empty() {
+                let pair: Vec<str> = part.splitn("=", 2u64)
+                let key: str = decode_form(pair[0u64].clone())
+                if key == name {
+                    let raw: str = if pair.len() > 1u64 {
+                        pair[1u64].clone()
+                    } else {
+                        "".clone()
+                    };
+                    found = Option.Some(std.json.Value.Str { value: decode_form(raw) })
+                }
+            }
+        }
+    }
+    if found is Option.Some { .. } {
+        return found
+    }
+    if call.context.trusted && !call.input.is_empty() {
+        let parsed: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(call.input.clone())?)
+        } catch {
+            _ => Option.None,
+        };
+        match parsed {
+            .Some(.Object { keys, values }) => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    if keys[i] == name {
+                        return Option.Some(values[i].clone())
+                    }
+                    i += 1u64
+                }
+                Option.None
+            },
+            _ => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration resolution
+// ---------------------------------------------------------------------------
+
+pub fn api_key_resolve_configuration(
+    config: Config,
+    config_id: Option<str>,
+) -> Result<ApiKeyConfiguration, AuthError> {
+    let wanted: str = match config_id.clone() {
+        .Some(id) => if id.is_empty() { "".clone() } else { id },
+        .None => "".clone(),
+    };
+    if !wanted.is_empty() {
+        for entry in config.api_key.configurations.clone() {
+            if entry.config_id == Option.Some(wanted.clone()) {
+                return Result.Ok(entry.clone())
+            }
+        }
+    }
+    for entry in config.api_key.configurations.clone() {
+        match entry.config_id.clone() {
+            .None => {
+                return Result.Ok(ApiKeyConfiguration {
+                    config_id: Option.Some("default".clone()),
+                    ..entry.clone()
+                })
+            },
+            .Some(id) => if id == "default" {
+                return Result.Ok(entry.clone())
+            },
+        }
+    }
+    Result.Err(api_key_error(
+        400u16,
+        "NO_DEFAULT_API_KEY_CONFIGURATION_FOUND".clone(),
+        api_key_code_message("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND".clone()),
+    ))
+}
+
+pub fn api_key_config_id_matches(key_config_id: str, expected: str) -> bool {
+    let key_default: bool = key_config_id.is_empty() || key_config_id == "default"
+    let expected_default: bool = expected.is_empty() || expected == "default"
+    if key_default && expected_default {
+        return true
+    }
+    key_config_id == expected
+}
+
+// ---------------------------------------------------------------------------
+// Storage helpers
+// ---------------------------------------------------------------------------
+
+priv fn api_key_col(config: Config, canonical: str) -> str {
+    match model_column(config, "apikey".clone(), canonical.clone()) {
+        .Some(column) => column,
+        .None => canonical,
+    }
+}
+
+priv fn api_key_select_list(config: Config) -> str {
+    canonical_select_list(config, "apikey".clone())
+}
+
+priv fn api_key_table(config: Config) -> str {
+    qualified_table(config, "apikey".clone())
+}
+
+priv fn api_key_raw_update(
+    config: Config,
+    statement: str,
+    params: Vec<sql.Val>,
+) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+    let result: Result<Option<ApiKeyRow>, sql.Error> = try {
+        Result.Ok(sql.returning_opt<ApiKeyRow>(
+            statement,
+            params.view_of(),
+        )?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail api_key_storage_error(),
+    }
+}
+
+priv fn api_key_raw_query_one(
+    statement: str,
+    params: Vec<sql.Val>,
+) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+    let result: Result<Option<ApiKeyRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<ApiKeyRow>(statement, params.view_of())?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail api_key_storage_error(),
+    }
+}
+
+pub fn api_key_find_by_id(
+    config: Config,
+    id: str,
+) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+    let table: str = api_key_table(config.clone())
+    let id_col: str = api_key_col(config.clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), id.clone())?
+    let statement: str =
+        "SELECT ${api_key_select_list(config.clone())} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    api_key_raw_query_one(statement, [bind])?
+}
+
+pub fn api_key_find_by_key(
+    config: Config,
+    hashed_key: str,
+) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+    let table: str = api_key_table(config.clone())
+    let key_col: str = api_key_col(config.clone(), "key".clone())
+    let statement: str =
+        "SELECT ${api_key_select_list(config.clone())} FROM ${table} WHERE ${quote_ident(key_col)} = ? LIMIT 1"
+    api_key_raw_query_one(statement, [sql.text(hashed_key)])?
+}
+
+pub fn api_key_list_by_reference(
+    config: Config,
+    reference_id: str,
+    sort_by: Option<str>,
+    sort_direction: str,
+) -> Vec<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+    let table: str = api_key_table(config.clone())
+    let ref_col: str = api_key_col(config.clone(), "referenceId".clone())
+    let bind: sql.Val = bind_field_text(
+        config.clone(),
+        "apikey".clone(),
+        "referenceId".clone(),
+        reference_id.clone(),
+    )?
+    let order: str = match sort_by {
+        .Some(field) => {
+            let column: str = api_key_col(config.clone(), field.clone())
+            let direction: str = if sort_direction == "desc" {
+                "DESC".clone()
+            } else {
+                "ASC".clone()
+            };
+            " ORDER BY ${quote_ident(column)} ${direction}"
+        },
+        .None => "".clone(),
+    };
+    let statement: str =
+        "SELECT ${api_key_select_list(config.clone())} FROM ${table} WHERE ${quote_ident(ref_col)} = ?${order}"
+    let result: Result<Vec<ApiKeyRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<ApiKeyRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail api_key_storage_error(),
+    }
+}
+
+priv fn api_key_json_opt_str(value: Option<str>) -> str {
+    match value {
+        .Some(text) => json_quote(text),
+        .None => "null".clone(),
+    }
+}
+
+priv fn api_key_json_opt_i64(value: Option<i64>) -> str {
+    match value {
+        .Some(number) => std.text.show(number),
+        .None => "null".clone(),
+    }
+}
+
+priv fn api_key_json_opt_bool(value: Option<bool>) -> str {
+    match value {
+        .Some(flag) => if flag { "true".clone() } else { "false".clone() },
+        .None => "null".clone(),
+    }
+}
+
+pub fn api_key_insert(
+    config: Config,
+    row: ApiKeyRow,
+) -> ApiKeyRow needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> = explicit_insert_id(config.clone(), "apikey".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let row_for_insert: ApiKeyRow = ApiKeyRow {
+        id: match explicit_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+        ..row.clone()
+    }
+    let canonical: str = "{"
+    let first: bool = true
+    let mut_json: str = canonical
+    let mut_first: bool = first
+    if include_id {
+        mut_first = json_object_entry(
+            mut mut_json,
+            mut_first,
+            "id".clone(),
+            json_quote(row_for_insert.id.clone()),
+        )
+    }
+    mut_first = json_object_entry(mut mut_json, mut_first, "configId".clone(), json_quote(row_for_insert.config_id.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "name".clone(), api_key_json_opt_str(row_for_insert.name.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "start".clone(), api_key_json_opt_str(row_for_insert.start.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "referenceId".clone(), json_quote(row_for_insert.reference_id.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "prefix".clone(), api_key_json_opt_str(row_for_insert.prefix.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "key".clone(), json_quote(row_for_insert.key.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "refillInterval".clone(), api_key_json_opt_i64(row_for_insert.refill_interval.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "refillAmount".clone(), api_key_json_opt_i64(row_for_insert.refill_amount.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "lastRefillAt".clone(), api_key_json_opt_str(row_for_insert.last_refill_at.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "enabled".clone(), api_key_json_opt_bool(row_for_insert.enabled.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "rateLimitEnabled".clone(), api_key_json_opt_bool(row_for_insert.rate_limit_enabled.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "rateLimitTimeWindow".clone(), api_key_json_opt_i64(row_for_insert.rate_limit_time_window.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "rateLimitMax".clone(), api_key_json_opt_i64(row_for_insert.rate_limit_max.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "requestCount".clone(), api_key_json_opt_i64(row_for_insert.request_count.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "remaining".clone(), api_key_json_opt_i64(row_for_insert.remaining.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "lastRequest".clone(), api_key_json_opt_str(row_for_insert.last_request.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "expiresAt".clone(), api_key_json_opt_str(row_for_insert.expires_at.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "createdAt".clone(), json_quote(row_for_insert.created_at.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "updatedAt".clone(), json_quote(row_for_insert.updated_at.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "permissions".clone(), api_key_json_opt_str(row_for_insert.permissions.clone()))
+    mut_first = json_object_entry(mut mut_json, mut_first, "metadata".clone(), api_key_json_opt_str(row_for_insert.metadata.clone()))
+    mut_json.push("}")
+    let _ = mut_first
+    let create_json: str = project_create_row(mut_json, "apikey".clone(), config.clone())?
+    let (statement, params) = build_insert(
+        config.clone(),
+        "apikey".clone(),
+        create_json,
+        include_id,
+    )?
+    let returning: str = "${statement} RETURNING ${api_key_select_list(config.clone())}"
+    let inserted: Option<ApiKeyRow> = api_key_raw_update(config, returning, params)?
+    match inserted {
+        .Some(row) => row,
+        .None => fail api_key_storage_error(),
+    }
+}
+
+pub fn api_key_update_returning(
+    config: Config,
+    id: str,
+    update_json: str,
+) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+    let id_bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), id.clone())?
+    let (statement, params) = build_update(
+        config.clone(),
+        "apikey".clone(),
+        update_json,
+        "id".clone(),
+        id_bind,
+    )?
+    let returning: str = "${statement} RETURNING ${api_key_select_list(config.clone())}"
+    api_key_raw_update(config, returning, params)?
+}
+
+pub fn api_key_delete_by_id(
+    config: Config,
+    id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = api_key_table(config.clone())
+    let id_col: str = api_key_col(config.clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), id.clone())?
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail api_key_storage_error(),
+    }
+}
+
+pub fn api_key_delete_expired(
+    config: Config,
+    now_iso: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = api_key_table(config.clone())
+    let expires_col: str = api_key_col(config.clone(), "expiresAt".clone())
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(expires_col)} < CAST(? AS timestamptz) AND ${quote_ident(expires_col)} IS NOT NULL"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [sql.text(now_iso)])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail api_key_storage_error(),
+    }
+}
+
+priv fn api_key_delete_exhausted(
+    config: Config,
+    row: ApiKeyRow,
+) needs { sql.Db, std.sys.Clock } {
+    let table: str = api_key_table(config.clone())
+    let id_col: str = api_key_col(config.clone(), "id".clone())
+    let rem_col: str = api_key_col(config.clone(), "remaining".clone())
+    let refill_col: str = api_key_col(config.clone(), "refillAmount".clone())
+    let id_bind_result: Result<sql.Val, AuthError> = try {
+        Result.Ok(bind_field_text(
+            config.clone(),
+            "apikey".clone(),
+            "id".clone(),
+            row.id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let id_bind: sql.Val = match id_bind_result {
+        .Ok(value) => value,
+        .Err(_) => return,
+    };
+    // Upstream claims usage through separate autocommit adapter writes
+    // (decrement remaining, consume rate limit, then stamp updatedAt). A
+    // concurrent loser can therefore observe remaining == 0 while an upstream
+    // winner has not yet committed its final updatedAt update. Deleting during
+    // that window makes the winner's final update return null and turn the
+    // single winner into an invalid key. Wait for the row to stay unchanged
+    // across a short settle window before issuing the conditional delete so the
+    // exhausted row is still removed synchronously on verify reads without
+    // breaking the last-allowance race across mixed hosts.
+    let mut_previous: Option<ApiKeyRow> = Option.None
+    let mut_stable_ticks: u64 = 0u64
+    let mut_iterations: u64 = 0u64
+    while mut_iterations < 20u64 {
+        mut_iterations += 1u64
+        let fresh_result: Result<Option<ApiKeyRow>, AuthError> = try {
+            Result.Ok(api_key_find_by_id(config.clone(), row.id.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let fresh: ApiKeyRow = match fresh_result {
+            .Ok(.Some(value)) => value,
+            .Ok(.None) => return,
+            .Err(_) => return,
+        };
+        if fresh.remaining != Option.Some(0i64)
+            || fresh.refill_amount is Option.Some { .. }
+        {
+            return
+        }
+        let unchanged: bool = match mut_previous.clone() {
+            .Some(previous) => previous == fresh,
+            .None => false,
+        }
+        if unchanged {
+            mut_stable_ticks += 1u64
+        } else {
+            mut_stable_ticks = 0u64
+            mut_previous = Option.Some(fresh.clone())
+        }
+        if mut_stable_ticks >= 2u64 {
+            let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(rem_col)} = 0 AND ${quote_ident(refill_col)} IS NULL"
+            let outcome: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, [id_bind.clone()])?)
+            } catch {
+                _ => Result.Err(sql.Error.Internal),
+            };
+            match outcome {
+                .Ok(_) => return,
+                .Err(_) => return,
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+priv fn api_key_delete_quiet(config: Config, id: str) needs { sql.Db } {
+    let outcome: Result<(), AuthError> = try {
+        Result.Ok(api_key_delete_by_id(config.clone(), id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let _ = outcome
+}
+
+priv fn api_key_cleanup_expired(config: Config) needs { sql.Db, std.sys.Clock } {
+    let now_iso: str = format_iso_millis(std.sys.Clock.wall())
+    let outcome: Result<(), AuthError> = try {
+        Result.Ok(api_key_delete_expired(config.clone(), now_iso)?)
+    } catch {
+        _ => Result.Err(api_key_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+    };
+    let _ = outcome
+}
+
+// ---------------------------------------------------------------------------
+// Metadata, permissions and output projection
+// ---------------------------------------------------------------------------
+
+priv fn api_key_parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn api_key_metadata_value(text: Option<str>) -> std.json.Value {
+    match text {
+        .None => std.json.Value.Null,
+        .Some(raw) => match api_key_parse_json(raw.clone()) {
+            .Some(.Str { value }) => match api_key_parse_json(value) {
+                .Some(inner) => inner,
+                .None => std.json.Value.Null,
+            },
+            .Some(value) => value,
+            .None => std.json.Value.Null,
+        },
+    }
+}
+
+priv fn api_key_metadata_needs_migration(text: Option<str>) -> bool {
+    match text {
+        .Some(raw) => match api_key_parse_json(raw) {
+            .Some(.Str { .. }) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn api_key_migrate_metadata(
+    config: Config,
+    row: ApiKeyRow,
+) -> ApiKeyRow needs { sql.Db } fails { AuthError } {
+    if !api_key_metadata_needs_migration(row.metadata.clone()) {
+        return row.clone()
+    }
+    let parsed: std.json.Value = api_key_metadata_value(row.metadata.clone())
+    let new_text: str = match parsed {
+        .Null => "null".clone(),
+        other => other.encode(),
+    };
+    let table: str = api_key_table(config.clone())
+    let meta_col: str = api_key_col(config.clone(), "metadata".clone())
+    let id_col: str = api_key_col(config.clone(), "id".clone())
+    let id_bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), row.id.clone())?
+    let statement: str = "UPDATE ${table} SET ${quote_ident(meta_col)} = ? WHERE ${quote_ident(id_col)} = ?"
+    let outcome: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [sql.text(new_text.clone()), id_bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match outcome {
+        .Ok(_) => (),
+        .Err(_) => return row.clone(),
+    }
+    ApiKeyRow {
+        metadata: Option.Some(new_text),
+        ..row.clone()
+    }
+}
+
+pub fn api_key_permissions_value(text: Option<str>) -> std.json.Value {
+    match text {
+        .None => std.json.Value.Null,
+        .Some(raw) => {
+            let parsed: Option<std.json.Value> = api_key_parse_json(raw)
+            match parsed.clone() {
+                .Some(.Object { .. }) => match parsed {
+                    .Some(value) => value,
+                    .None => std.json.Value.Null,
+                },
+                _ => std.json.Value.Null,
+            }
+        },
+    }
+}
+
+priv fn api_key_permissions_statements(text: Option<str>) -> Option<Vec<AccessStatement>> {
+    let raw: str = match text {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    match api_key_parse_json(raw) {
+        .Some(.Object { keys, values }) => {
+            let out: Vec<AccessStatement> = Vec.new<AccessStatement>()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let actions: Vec<str> = Vec.new<str>()
+                match values[i].clone() {
+                    .List { items } => {
+                        let j: u64 = 0u64
+                        while j < items.len() {
+                            match items[j].clone() {
+                                .Str { value } => actions.push(value),
+                                _ => return Option.None,
+                            }
+                            j += 1u64
+                        }
+                    },
+                    _ => return Option.None,
+                }
+                out.push(AccessStatement {
+                    resource: keys[i].clone(),
+                    actions: actions,
+                })
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn api_key_opt_date_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => json_quote(normalize_iso_millis(text)),
+        .None => "null".clone(),
+    }
+}
+
+pub fn api_key_record_json(
+    row: ApiKeyRow,
+    include_key: bool,
+    raw_key: Option<str>,
+) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let mut_out: str = out
+    let mut_first: bool = first
+    mut_first = json_object_entry(mut mut_out, mut_first, "id".clone(), json_quote(row.id.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "configId".clone(), json_quote(row.config_id.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "name".clone(), api_key_json_opt_str(row.name.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "start".clone(), api_key_json_opt_str(row.start.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "referenceId".clone(), json_quote(row.reference_id.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "prefix".clone(), api_key_json_opt_str(row.prefix.clone()))
+    if include_key {
+        let key_text: str = match raw_key {
+            .Some(value) => value,
+            .None => row.key.clone(),
+        };
+        mut_first = json_object_entry(mut mut_out, mut_first, "key".clone(), json_quote(key_text))
+    }
+    mut_first = json_object_entry(mut mut_out, mut_first, "refillInterval".clone(), api_key_json_opt_i64(row.refill_interval.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "refillAmount".clone(), api_key_json_opt_i64(row.refill_amount.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "lastRefillAt".clone(), api_key_opt_date_json(row.last_refill_at.clone()))
+    let enabled_value: bool = match row.enabled.clone() {
+        .Some(value) => value,
+        .None => true,
+    };
+    mut_first = json_object_entry(mut mut_out, mut_first, "enabled".clone(), if enabled_value { "true".clone() } else { "false".clone() })
+    let rate_enabled: bool = match row.rate_limit_enabled.clone() {
+        .Some(value) => value,
+        .None => true,
+    };
+    mut_first = json_object_entry(mut mut_out, mut_first, "rateLimitEnabled".clone(), if rate_enabled { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut mut_out, mut_first, "rateLimitTimeWindow".clone(), api_key_json_opt_i64(row.rate_limit_time_window.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "rateLimitMax".clone(), api_key_json_opt_i64(row.rate_limit_max.clone()))
+    let request_count: i64 = match row.request_count.clone() {
+        .Some(value) => value,
+        .None => 0i64,
+    };
+    mut_first = json_object_entry(mut mut_out, mut_first, "requestCount".clone(), std.text.show(request_count))
+    mut_first = json_object_entry(mut mut_out, mut_first, "remaining".clone(), api_key_json_opt_i64(row.remaining.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "lastRequest".clone(), api_key_opt_date_json(row.last_request.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "expiresAt".clone(), api_key_opt_date_json(row.expires_at.clone()))
+    mut_first = json_object_entry(mut mut_out, mut_first, "createdAt".clone(), json_quote(normalize_iso_millis(row.created_at.clone())))
+    mut_first = json_object_entry(mut mut_out, mut_first, "updatedAt".clone(), json_quote(normalize_iso_millis(row.updated_at.clone())))
+    mut_first = json_object_entry(mut mut_out, mut_first, "permissions".clone(), api_key_permissions_value(row.permissions.clone()).encode())
+    mut_first = json_object_entry(mut mut_out, mut_first, "metadata".clone(), api_key_metadata_value(row.metadata.clone()).encode())
+    mut_out.push("}")
+    let _ = mut_first
+    mut_out
+}
+
+// ---------------------------------------------------------------------------
+// Key generation, hashing and rate-limit decisions
+// ---------------------------------------------------------------------------
+
+pub fn api_key_default_hasher(key: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(key)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+priv fn api_key_random(length: u64) -> Result<str, AuthError> needs { std.sys.Random } {
+    if length == 0u64 {
+        return Result.Ok("".clone())
+    }
+    let set_len: u64 = API_KEY_ALPHABET.len
+    let max_valid: u64 = (256u64 / set_len) * set_len
+    let out: str = ""
+    while out.len < length {
+        let chunk: Vec<u8> = try {
+            std.sys.Random.bytes(64u64)?
+        } catch {
+            _ => return Result.Err(api_key_error(
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                "Internal Server Error".clone(),
+            ))
+        };
+        if chunk.len() == 0u64 {
+            return Result.Err(api_key_error(
+                500u16,
+                "INTERNAL_SERVER_ERROR".clone(),
+                "Internal Server Error".clone(),
+            ))
+        }
+        for b in chunk {
+            if out.len >= length {
+                break
+            }
+            let value: u64 = b.to_u64()
+            if value < max_valid {
+                std.text.push_byte(mut out, API_KEY_ALPHABET.byte(value % set_len))
+            }
+        }
+    }
+    Result.Ok(out)
+}
+
+pub fn api_key_generate_key(
+    configuration: ApiKeyConfiguration,
+    prefix: Option<str>,
+) -> Result<str, AuthError> needs { std.sys.Random } {
+    match configuration.key_generator_kind {
+        .Fixed => Result.Ok(configuration.key_generator_value.clone()),
+        .Prefix => {
+            let suffix: Result<str, AuthError> =
+                api_key_random(configuration.default_key_length)
+            match suffix {
+                .Ok(value) => Result.Ok(
+                    "${configuration.key_generator_value}${value}",
+                ),
+                .Err(err) => Result.Err(err),
+            }
+        },
+        .Suffix => {
+            let lead: Result<str, AuthError> =
+                api_key_random(configuration.default_key_length)
+            match lead {
+                .Ok(value) => Result.Ok(
+                    "${value}${configuration.key_generator_value}",
+                ),
+                .Err(err) => Result.Err(err),
+            }
+        },
+        .Default => {
+            let random: Result<str, AuthError> =
+                api_key_random(configuration.default_key_length)
+            match random {
+                .Ok(value) => {
+                    let p: str = match prefix {
+                        .Some(text) => text,
+                        .None => "".clone(),
+                    };
+                    Result.Ok("${p}${value}")
+                },
+                .Err(err) => Result.Err(err),
+            }
+        },
+    }
+}
+
+@derive(Eq)
+pub enum ApiKeyRateDecision {
+    Skip { last_request: Option<str> },
+    Start { now: str },
+    Reset { now: str, window_start: str },
+    Increment { now: str, max: i64, window_start: str },
+    Deny { message: str, try_again_in: i64 },
+}
+
+priv fn api_key_timestamp_ms(text: str) -> Option<i64> {
+    session_timestamp_ms(text)
+}
+
+pub fn api_key_evaluate_rate_limit(
+    row: ApiKeyRow,
+    configuration: ApiKeyConfiguration,
+    now_iso: str,
+    now_ms: i64,
+) -> ApiKeyRateDecision {
+    if !configuration.rate_limit_enabled {
+        return .Skip { last_request: Option.Some(now_iso.clone()) }
+    }
+    match row.rate_limit_enabled.clone() {
+        .Some(false) => return .Skip { last_request: Option.Some(now_iso.clone()) },
+        _ => (),
+    }
+    let time_window: i64 = match row.rate_limit_time_window.clone() {
+        .Some(value) => value,
+        .None => return .Skip { last_request: Option.None },
+    };
+    let max: i64 = match row.rate_limit_max.clone() {
+        .Some(value) => value,
+        .None => return .Skip { last_request: Option.None },
+    };
+    let last_request: str = match row.last_request.clone() {
+        .Some(value) => value,
+        .None => return .Start { now: now_iso.clone() },
+    };
+    let last_ms: i64 = match api_key_timestamp_ms(last_request) {
+        .Some(value) => value,
+        .None => return .Start { now: now_iso.clone() },
+    };
+    let since: i64 = now_ms - last_ms;
+    if since > time_window {
+        let window_start_ms: i64 = now_ms - time_window;
+        let window_start: str = format_iso_millis(
+            std.time.Timestamp { ns: window_start_ms * 1_000_000i64 },
+        );
+        return .Reset { now: now_iso.clone(), window_start: window_start }
+    }
+    let count: i64 = match row.request_count.clone() {
+        .Some(value) => value,
+        .None => 0i64,
+    };
+    if count >= max {
+        let diff: i64 = time_window - since;
+        let try_again: i64 = if diff < 1i64 { 1i64 } else { diff };
+        return .Deny {
+            message: api_key_code_message("RATE_LIMIT_EXCEEDED".clone()),
+            try_again_in: try_again,
+        }
+    }
+    let window_start_ms: i64 = now_ms - time_window;
+    let window_ts: std.time.Timestamp = std.time.Timestamp {
+        ns: window_start_ms * 1_000_000i64,
+    };
+    .Increment {
+        now: now_iso.clone(),
+        max: max,
+        window_start: format_iso_millis(window_ts),
+    }
+}
+
+@derive(Eq)
+pub enum ApiKeyClaimOutcome {
+    Ok { row: ApiKeyRow },
+    Err { status: u16, code: str, message: str, try_again_in: Option<i64> },
+}
+
+priv fn api_key_claim_usage(
+    config: Config,
+    row: ApiKeyRow,
+    configuration: ApiKeyConfiguration,
+) -> ApiKeyClaimOutcome needs { sql.Db, std.sys.Clock } fails { AuthError } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let now_ms: i64 = now_ts.ns / 1_000_000i64
+    let now_iso: str = format_iso_millis(now_ts)
+    let table: str = api_key_table(config.clone())
+    let select_list: str = api_key_select_list(config.clone())
+    let id_col: str = api_key_col(config.clone(), "id".clone())
+    let id_bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), row.id.clone())?
+    let rem_col: str = api_key_col(config.clone(), "remaining".clone())
+    let refill_at_col: str = api_key_col(config.clone(), "lastRefillAt".clone())
+    let last_req_col: str = api_key_col(config.clone(), "lastRequest".clone())
+    let req_count_col: str = api_key_col(config.clone(), "requestCount".clone())
+    let updated_col: str = api_key_col(config.clone(), "updatedAt".clone())
+    let outcome_result: Result<ApiKeyClaimOutcome, sql.Error> = try {
+        Result.Ok(sql.tx(|mut tx: sql.Tx| -> ApiKeyClaimOutcome {
+        provide { sql.InTx(tx.id()) } {
+            let current: ApiKeyRow = row.clone()
+            let mut_working: ApiKeyRow = current.clone()
+            if current.remaining is Option.Some { .. } {
+                let mut_refilled: bool = false
+                match current.refill_interval.clone() {
+                    .Some(interval) => match current.refill_amount.clone() {
+                        .Some(amount) => if interval > 0i64 && amount > 0i64 {
+                            let anchor_text: str = match current.last_refill_at.clone() {
+                                .Some(value) => value,
+                                .None => current.created_at.clone(),
+                            };
+                            let anchor_ms: i64 = match api_key_timestamp_ms(anchor_text) {
+                                .Some(value) => value,
+                                .None => now_ms,
+                            };
+                            if now_ms - anchor_ms > interval {
+                                let statement: str = match current.last_refill_at.clone() {
+                                    .Some(previous) => "UPDATE ${table} SET ${quote_ident(rem_col)} = ?, ${quote_ident(refill_at_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(refill_at_col)} = CAST(? AS timestamptz) RETURNING ${select_list}",
+                                    .None => "UPDATE ${table} SET ${quote_ident(rem_col)} = ?, ${quote_ident(refill_at_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(refill_at_col)} IS NULL RETURNING ${select_list}",
+                                };
+                                let params: Vec<sql.Val> = match current.last_refill_at.clone() {
+                                    .Some(previous) => [
+                                        sql.int(amount - 1i64),
+                                        sql.text(now_iso.clone()),
+                                        id_bind.clone(),
+                                        sql.text(previous),
+                                    ],
+                                    .None => [
+                                        sql.int(amount - 1i64),
+                                        sql.text(now_iso.clone()),
+                                        id_bind.clone(),
+                                    ],
+                                };
+                                let updated: Option<ApiKeyRow> =
+                                    api_key_raw_update(config.clone(), statement, params)?
+                                match updated {
+                                    .Some(fresh) => {
+                                        mut_working = fresh
+                                        mut_refilled = true
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                if !mut_refilled {
+                    let statement: str = "UPDATE ${table} SET ${quote_ident(rem_col)} = ${quote_ident(rem_col)} - 1 WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(rem_col)} > 0 RETURNING ${select_list}";
+                    let updated: Option<ApiKeyRow> =
+                        api_key_raw_update(config.clone(), statement, [id_bind.clone()])?
+                    match updated {
+                        .Some(fresh) => mut_working = fresh,
+                        .None => return .Err {
+                            status: 429u16,
+                            code: "USAGE_EXCEEDED".clone(),
+                            message: api_key_code_message("USAGE_EXCEEDED".clone()),
+                            try_again_in: Option.None,
+                        },
+                    }
+                }
+            }
+            let mut_steps: u64 = 0u64
+            let mut_finished: bool = false
+            while !mut_finished && mut_steps < 64u64 {
+                mut_steps += 1u64
+                let decision: ApiKeyRateDecision = api_key_evaluate_rate_limit(
+                    mut_working.clone(),
+                    configuration.clone(),
+                    now_iso.clone(),
+                    now_ms,
+                )
+                match decision {
+                    .Deny { message, try_again_in } => {
+                        return .Err {
+                            status: 429u16,
+                            code: "RATE_LIMITED".clone(),
+                            message: message,
+                            try_again_in: Option.Some(try_again_in),
+                        }
+                    },
+                    .Skip { last_request } => {
+                        match last_request {
+                            .Some(stamp) => {
+                                let statement: str = "UPDATE ${table} SET ${quote_ident(last_req_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? RETURNING ${select_list}";
+                                let updated: Option<ApiKeyRow> = api_key_raw_update(
+                                    config.clone(),
+                                    statement,
+                                    [sql.text(stamp), id_bind.clone()],
+                                )?
+                                match updated {
+                                    .Some(fresh) => mut_working = fresh,
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                        mut_finished = true
+                    },
+                    .Increment { now, max, window_start } => {
+                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = ${quote_ident(req_count_col)} + 1, ${quote_ident(last_req_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} > CAST(? AS timestamptz) AND ${quote_ident(req_count_col)} < ? RETURNING ${select_list}";
+                        let updated: Option<ApiKeyRow> = api_key_raw_update(
+                            config.clone(),
+                            statement,
+                            [
+                                sql.text(now),
+                                id_bind.clone(),
+                                sql.text(window_start),
+                                sql.int(max),
+                            ],
+                        )?
+                        match updated {
+                            .Some(fresh) => {
+                                mut_working = fresh
+                                mut_finished = true
+                            },
+                            .None => {
+                                let fresh_opt: Option<ApiKeyRow> =
+                                    api_key_find_by_id(config.clone(), row.id.clone())?
+                                match fresh_opt {
+                                    .Some(fresh) => mut_working = fresh,
+                                    .None => return .Err {
+                                        status: 401u16,
+                                        code: "INVALID_API_KEY".clone(),
+                                        message: api_key_code_message("INVALID_API_KEY".clone()),
+                                        try_again_in: Option.None,
+                                    },
+                                }
+                            },
+                        }
+                    },
+                    .Start { now } => {
+                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = 1, ${quote_ident(last_req_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} IS NULL RETURNING ${select_list}";
+                        let updated: Option<ApiKeyRow> = api_key_raw_update(
+                            config.clone(),
+                            statement,
+                            [sql.text(now), id_bind.clone()],
+                        )?
+                        match updated {
+                            .Some(fresh) => {
+                                mut_working = fresh
+                                mut_finished = true
+                            },
+                            .None => {
+                                let fresh_opt: Option<ApiKeyRow> =
+                                    api_key_find_by_id(config.clone(), row.id.clone())?
+                                match fresh_opt {
+                                    .Some(fresh) => mut_working = fresh,
+                                    .None => return .Err {
+                                        status: 401u16,
+                                        code: "INVALID_API_KEY".clone(),
+                                        message: api_key_code_message("INVALID_API_KEY".clone()),
+                                        try_again_in: Option.None,
+                                    },
+                                }
+                            },
+                        }
+                    },
+                    .Reset { now, window_start } => {
+                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = 1, ${quote_ident(last_req_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} <= CAST(? AS timestamptz) RETURNING ${select_list}";
+                        let updated: Option<ApiKeyRow> = api_key_raw_update(
+                            config.clone(),
+                            statement,
+                            [
+                                sql.text(now),
+                                id_bind.clone(),
+                                sql.text(window_start),
+                            ],
+                        )?
+                        match updated {
+                            .Some(fresh) => {
+                                mut_working = fresh
+                                mut_finished = true
+                            },
+                            .None => {
+                                let fresh_opt: Option<ApiKeyRow> =
+                                    api_key_find_by_id(config.clone(), row.id.clone())?
+                                match fresh_opt {
+                                    .Some(fresh) => mut_working = fresh,
+                                    .None => return .Err {
+                                        status: 401u16,
+                                        code: "INVALID_API_KEY".clone(),
+                                        message: api_key_code_message("INVALID_API_KEY".clone()),
+                                        try_again_in: Option.None,
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+            if !mut_finished {
+                return .Err {
+                    status: 429u16,
+                    code: "RATE_LIMITED".clone(),
+                    message: api_key_code_message("RATE_LIMITED".clone()),
+                    try_again_in: Option.Some(1i64),
+                }
+            }
+            let final_statement: str = "UPDATE ${table} SET ${quote_ident(updated_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? RETURNING ${select_list}";
+            let final_row: Option<ApiKeyRow> = api_key_raw_update(
+                config.clone(),
+                final_statement,
+                [sql.text(now_iso.clone()), id_bind.clone()],
+            )?
+            match final_row {
+                .Some(fresh) => .Ok { row: fresh },
+                .None => .Err {
+                    status: 401u16,
+                    code: "INVALID_API_KEY".clone(),
+                    message: api_key_code_message("INVALID_API_KEY".clone()),
+                    try_again_in: Option.None,
+                },
+            }
+        }
+        })?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match outcome_result {
+        .Ok(value) => value,
+        .Err(_) => .Err {
+            status: 500u16,
+            code: "INTERNAL_SERVER_ERROR".clone(),
+            message: "Internal Server Error".clone(),
+            try_again_in: Option.None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation and usage claiming
+// ---------------------------------------------------------------------------
+
+pub fn api_key_validate_and_claim(
+    config: Config,
+    key: str,
+    lookup_configuration: ApiKeyConfiguration,
+    expected_config_id: Option<str>,
+    permissions_json: Option<str>,
+) -> Result<ApiKeyRow, ApiKeyFailure> needs { sql.Db, std.sys.Clock } {
+    let hashed: str = if lookup_configuration.disable_key_hashing {
+        key.clone()
+    } else {
+        api_key_default_hasher(key.clone())
+    };
+    let found_result: Result<Option<ApiKeyRow>, AuthError> = try {
+        Result.Ok(api_key_find_by_key(config.clone(), hashed)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let row: ApiKeyRow = match found_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return Result.Err(api_key_failure(401u16, "INVALID_API_KEY".clone())),
+        .Err(err) => return Result.Err(ApiKeyFailure {
+            status: err.status,
+            code: err.code.clone(),
+            message: err.message.clone(),
+            try_again_in: Option.None,
+        }),
+    };
+    match expected_config_id.clone() {
+        .Some(expected) => if !api_key_config_id_matches(row.config_id.clone(), expected) {
+            return Result.Err(api_key_failure(401u16, "INVALID_API_KEY".clone()))
+        },
+        .None => (),
+    }
+    let opts_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), Option.Some(row.config_id.clone()));
+    let opts: ApiKeyConfiguration = match opts_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(ApiKeyFailure {
+            status: err.status,
+            code: err.code.clone(),
+            message: err.message.clone(),
+            try_again_in: Option.None,
+        }),
+    };
+    if row.enabled == Option.Some(false) {
+        return Result.Err(api_key_failure(401u16, "KEY_DISABLED".clone()))
+    }
+    match row.expires_at.clone() {
+        .Some(expires) => {
+            let expires_ms: i64 = match api_key_timestamp_ms(expires) {
+                .Some(value) => value,
+                .None => 0i64,
+            };
+            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64;
+            if now_ms > expires_ms {
+                api_key_delete_quiet(config.clone(), row.id.clone())
+                return Result.Err(api_key_failure(401u16, "KEY_EXPIRED".clone()))
+            }
+        },
+        .None => (),
+    }
+    match permissions_json.clone() {
+        .Some(requested) => {
+            let statements: Option<Vec<AccessStatement>> =
+                api_key_permissions_statements(row.permissions.clone())
+            match statements {
+                .Some(list) => {
+                    let role: AccessRole = AccessRole { statements: list }
+                    let authorized: AccessAuthorizeResult =
+                        access_authorize_role(role, requested, Option.None)
+                    if !authorized.success {
+                        return Result.Err(api_key_failure(401u16, "KEY_NOT_FOUND".clone()))
+                    }
+                },
+                .None => return Result.Err(api_key_failure(401u16, "KEY_NOT_FOUND".clone())),
+            }
+        },
+        .None => (),
+    }
+    if row.remaining == Option.Some(0i64) && row.refill_amount is Option.None {
+        api_key_delete_exhausted(config.clone(), row.clone())
+        return Result.Err(api_key_failure(429u16, "USAGE_EXCEEDED".clone()))
+    }
+    let claimed_result: Result<ApiKeyClaimOutcome, AuthError> = try {
+        Result.Ok(api_key_claim_usage(config.clone(), row.clone(), opts.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match claimed_result {
+        .Ok(outcome) => match outcome {
+            .Ok { row: claimed } => Result.Ok(claimed),
+            .Err { status, code, message, try_again_in } => Result.Err(ApiKeyFailure {
+                status: status,
+                code: code,
+                message: message,
+                try_again_in: try_again_in,
+            }),
+        },
+        .Err(err) => Result.Err(ApiKeyFailure {
+            status: err.status,
+            code: err.code.clone(),
+            message: err.message.clone(),
+            try_again_in: Option.None,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Organization permission checks (delegates to Plan 04 organization_handle)
+// ---------------------------------------------------------------------------
+
+pub fn api_key_check_org_permission(
+    call: Call,
+    user_id: str,
+    organization_id: str,
+    action: str,
+) -> Result<(), AuthError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let config: Config = call.config.clone()
+    if !config.features.organization || !config.organization.enabled {
+        return Result.Err(api_key_error(
+            500u16,
+            "ORGANIZATION_PLUGIN_REQUIRED".clone(),
+            api_key_code_message("ORGANIZATION_PLUGIN_REQUIRED".clone()),
+        ))
+    }
+    let member_result: Result<Option<MemberRow>, AuthError> = try {
+        Result.Ok(org_find_member_by_org_user(
+            config.clone(),
+            organization_id.clone(),
+            user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let member: MemberRow = match member_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return Result.Err(api_key_error(
+            403u16,
+            "USER_NOT_MEMBER_OF_ORGANIZATION".clone(),
+            api_key_code_message("USER_NOT_MEMBER_OF_ORGANIZATION".clone()),
+        )),
+        .Err(err) => return Result.Err(err),
+    };
+    let creator_role: str = if config.organization.creator_role.is_empty() {
+        "owner".clone()
+    } else {
+        config.organization.creator_role.clone()
+    };
+    if parse_role_list(member.role.clone()).contains(creator_role) {
+        return Result.Ok(())
+    }
+    let permissions_json: str =
+        "{\"apiKey\":[\"${action}\"]}".clone()
+    let has_call: Call = call.clone()
+    has_call.path = join_path(config.base_path.clone(), "/organization/has-permission".clone())
+    has_call.method = http.Method.Post
+    has_call.input = "{\"organizationId\":${json_quote(organization_id.clone())},\"permissions\":${permissions_json}}".clone()
+    has_call.body_len = has_call.input.len
+    has_call.content_type = Option.Some("application/json".clone())
+    has_call.route_params = Vec.new<RouteParam>()
+    has_call.policy = Policy.Session
+    let outcome: Result<Reply, AuthError> = try {
+        Result.Ok(organization_handle(has_call.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => if reply.status == 200u16 {
+            let text: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+            match org_parse_json(text) {
+                .Some(root) => match org_json_bool(root, "success".clone()) {
+                    .Some(true) => return Result.Ok(()),
+                    .Some(false) => return Result.Err(api_key_error(
+                        403u16,
+                        "INSUFFICIENT_API_KEY_PERMISSIONS".clone(),
+                        api_key_code_message("INSUFFICIENT_API_KEY_PERMISSIONS".clone()),
+                    )),
+                    .None => (),
+                },
+                .None => (),
+            }
+        },
+        .Err(_) => (),
+    }
+    let fallback: Result<bool, AuthError> = try {
+        Result.Ok(org_has_permission_dynamic(
+            call.clone(),
+            organization_id.clone(),
+            member.role.clone(),
+            permissions_json.clone(),
+            true,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match fallback {
+        .Ok(true) => Result.Ok(()),
+        .Ok(false) => Result.Err(api_key_error(
+            403u16,
+            "INSUFFICIENT_API_KEY_PERMISSIONS".clone(),
+            api_key_code_message("INSUFFICIENT_API_KEY_PERMISSIONS".clone()),
+        )),
+        .Err(err) => Result.Err(err.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session emulation hook
+// ---------------------------------------------------------------------------
+
+priv fn api_key_header_value(headers: Vec<Header>, name: str) -> Option<str> {
+    let values: Vec<str> = Vec.new<str>()
+    for header in headers {
+        if header.name.eq_ignore_ascii_case(name.clone()) {
+            values.push(header.value.clone())
+        }
+    }
+    if values.len() == 0u64 {
+        return Option.None
+    }
+    let joined: str = ""
+    let i: u64 = 0u64
+    while i < values.len() {
+        if i > 0u64 {
+            joined.push(", ")
+        }
+        joined.push(values[i].clone())
+        i += 1u64
+    }
+    if joined.is_empty() {
+        Option.None
+    } else {
+        Option.Some(joined)
+    }
+}
+
+priv fn api_key_find_session_config(
+    config: Config,
+    call: Call,
+) -> Option<(str, ApiKeyConfiguration)> {
+    for configuration in config.api_key.configurations.clone() {
+        if !configuration.enable_session_for_api_keys {
+            continue
+        }
+        for header in configuration.api_key_headers.clone() {
+            match api_key_header_value(call.headers.clone(), header) {
+                .Some(key) => return Option.Some((key.clone(), configuration.clone())),
+                .None => (),
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn api_key_before_call(
+    config: Config,
+    call: Call,
+) -> Result<Call, ApiKeyFailure> needs { sql.Db, std.sys.Clock } {
+    if !config.features.api_key || !config.api_key.enabled {
+        return Result.Ok(call.clone())
+    }
+    let found: Option<(str, ApiKeyConfiguration)> =
+        api_key_find_session_config(config.clone(), call.clone())
+    let (key, hook_configuration): (str, ApiKeyConfiguration) = match found {
+        .Some(value) => value,
+        .None => return Result.Ok(call.clone()),
+    };
+    if key.len < hook_configuration.default_key_length {
+        return Result.Err(api_key_failure(403u16, "INVALID_API_KEY".clone()))
+    }
+    let expected_config_id: Option<str> = hook_configuration.config_id.clone()
+    let validated_result: Result<ApiKeyRow, ApiKeyFailure> =
+        api_key_validate_and_claim(
+            config.clone(),
+            key.clone(),
+            hook_configuration.clone(),
+            expected_config_id,
+            Option.None,
+        )
+    let row: ApiKeyRow = match validated_result {
+        .Ok(value) => value,
+        .Err(failure) => return Result.Err(failure),
+    }
+    api_key_cleanup_expired(config.clone())
+    let opts_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), Option.Some(row.config_id.clone()))
+    let opts: ApiKeyConfiguration = match opts_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(ApiKeyFailure {
+            status: err.status,
+            code: err.code.clone(),
+            message: err.message.clone(),
+            try_again_in: Option.None,
+        }),
+    };
+    if !(opts.references is ApiKeyReferences.User) {
+        return Result.Err(api_key_failure(
+            401u16,
+            "INVALID_REFERENCE_ID_FROM_API_KEY".clone(),
+        ))
+    }
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(
+            config.clone(),
+            row.reference_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user: User = match user_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return Result.Err(api_key_failure(
+            401u16,
+            "INVALID_REFERENCE_ID_FROM_API_KEY".clone(),
+        )),
+        .Err(err) => return Result.Err(ApiKeyFailure {
+            status: err.status,
+            code: err.code.clone(),
+            message: err.message.clone(),
+            try_again_in: Option.None,
+        }),
+    };
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let now_iso: str = format_iso_millis(now_ts)
+    let expires_at: str = match row.expires_at.clone() {
+        .Some(value) => normalize_iso_millis(value),
+        .None => {
+            let seconds: u64 = config.durations.session_expires_in_seconds
+            let added: std.time.Timestamp = try {
+                std.time.add(now_ts, std.time.seconds(seconds.to_i64()))?
+            } catch {
+                _ => now_ts
+            };
+            format_iso_millis(added)
+        },
+    };
+    let ip_address: Option<str> = if config.disable_ip_tracking || call.remote_addr.is_empty() {
+        Option.None
+    } else {
+        Option.Some(call.remote_addr.clone())
+    };
+    let session: Session = Session {
+        id: row.id.clone(),
+        expires_at: expires_at,
+        token: key.clone(),
+        created_at: now_iso.clone(),
+        updated_at: now_iso.clone(),
+        ip_address: ip_address,
+        user_agent: call.user_agent.clone(),
+        user_id: row.reference_id.clone(),
+    };
+    let session_json: str = std.json.encode(session_json(session.clone()))
+    let user_json_result: Result<str, AuthError> = try {
+        Result.Ok(public_user_json_text(config.clone(), user.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_json: str = match user_json_result {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(ApiKeyFailure {
+            status: err.status,
+            code: err.code.clone(),
+            message: err.message.clone(),
+            try_again_in: Option.None,
+        }),
+    };
+    let out: Call = call.clone()
+    out.emulated_session = Option.Some(SessionContext {
+        session: session,
+        user: user,
+        session_json: session_json,
+        user_json: user_json,
+    })
+    Result.Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Handler helpers
+// ---------------------------------------------------------------------------
+
+priv fn api_key_now_iso() -> str needs { std.sys.Clock } {
+    format_iso_millis(std.sys.Clock.wall())
+}
+
+priv fn api_key_iso_after_seconds(seconds: i64) -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    if seconds <= 0i64 {
+        return format_iso_millis(now_ts)
+    }
+    let added: std.time.Timestamp = try {
+        std.time.add(now_ts, std.time.seconds(seconds))?
+    } catch {
+        _ => now_ts
+    };
+    format_iso_millis(added)
+}
+
+priv fn api_key_statements_json(statements: Vec<AccessStatement>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let mut_out: str = out
+    let mut_first: bool = first
+    for statement in statements {
+        let actions: str = "["
+        let a_first: bool = true
+        let mut_actions: str = actions
+        let mut_a_first: bool = a_first
+        for action in statement.actions {
+            if !mut_a_first {
+                mut_actions.push(",")
+            }
+            mut_a_first = false
+            mut_actions.push(json_quote(action.clone()))
+        }
+        mut_actions.push("]")
+        mut_first = json_object_entry(
+            mut mut_out,
+            mut_first,
+            statement.resource.clone(),
+            mut_actions,
+        )
+    }
+    mut_out.push("}")
+    let _ = mut_first
+    mut_out
+}
+
+priv fn api_key_has_request_headers(call: Call) -> bool {
+    !call.context.trusted
+        || call.headers.len() > 0u64
+        || call.cookie is Option.Some { .. }
+}
+
+priv fn api_key_is_http_request(call: Call) -> bool {
+    !call.context.trusted
+}
+
+priv fn api_key_references_for_config(
+    config: Config,
+    key_config_id: str,
+) -> ApiKeyReferences {
+    let key_default: bool = key_config_id.is_empty() || key_config_id == "default"
+    for entry in config.api_key.configurations {
+        let entry_default: bool = match entry.config_id.clone() {
+            .None => true,
+            .Some(id) => id == "default",
+        };
+        if entry_default && key_default {
+            return entry.references
+        }
+        if entry.config_id == Option.Some(key_config_id.clone()) {
+            return entry.references
+        }
+    }
+    .User
+}
+
+priv fn api_key_json_bool_field(text: str, name: str) -> bool {
+    match api_key_parse_json(text) {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    match values[i].clone() {
+                        .Bool { value } => return value,
+                        _ => return false,
+                    }
+                }
+                i += 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn api_key_query_text(
+    call: Call,
+    name: str,
+    mut errors: Vec<str>,
+) -> Option<str> {
+    match api_key_query_value(call.clone(), name.clone()) {
+        .None | .Some(.Null) => Option.None,
+        .Some(.Str { value }) => Option.Some(value),
+        .Some(other) => {
+            api_key_expected_error(
+                mut errors,
+                "query.${name}",
+                "string",
+                other,
+            )
+            Option.None
+        },
+    }
+}
+
+priv fn api_key_query_nonneg_int(
+    call: Call,
+    name: str,
+    mut errors: Vec<str>,
+) -> Option<u64> {
+    match api_key_query_value(call.clone(), name.clone()) {
+        .None | .Some(.Null) => Option.None,
+        .Some(.Number { .. }) => {
+            let value: std.json.Value = match api_key_query_value(call, name.clone()) {
+                .Some(found) => found,
+                .None => std.json.Value.Null,
+            };
+            match value.as_u64() {
+                .Some(number) => Option.Some(number),
+                .None => match value.as_i64() {
+                    .Some(signed) => if signed < 0i64 {
+                        errors.push("[query.${name}] Invalid input: expected non-negative integer".clone())
+                        Option.None
+                    } else {
+                        Option.Some(signed.to_u64())
+                    },
+                    .None => {
+                        errors.push("[query.${name}] Invalid input: expected integer".clone())
+                        Option.None
+                    },
+                },
+            }
+        },
+        .Some(.Str { value }) => {
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(value)?)
+            } catch {
+                _ => Option.None,
+            };
+            match parsed {
+                .Some(number) => Option.Some(number),
+                .None => {
+                    errors.push("[query.${name}] Invalid input: expected integer, received string".clone())
+                    Option.None
+                },
+            }
+        },
+        .Some(other) => {
+            api_key_expected_error(
+                mut errors,
+                "query.${name}",
+                "number",
+                other,
+            )
+            Option.None
+        },
+    }
+}
+
+priv fn api_key_expires_days_valid(
+    configuration: ApiKeyConfiguration,
+    expires_in: i64,
+) -> Option<str> {
+    let days: f64 = expires_in.to_f64() / 86400.0
+    if configuration.key_expiration_min_expires_in.to_f64() > days {
+        Option.Some("EXPIRES_IN_IS_TOO_SMALL".clone())
+    } else if configuration.key_expiration_max_expires_in.to_f64() < days {
+        Option.Some("EXPIRES_IN_IS_TOO_LARGE".clone())
+    } else {
+        Option.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /api-key/create
+// ---------------------------------------------------------------------------
+
+pub fn api_key_create(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let config: Config = call.config.clone()
+    let parsed_body: ApiKeyBody = match api_key_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let body: ApiKeyCreateBody = match api_key_parse_create_body(parsed_body) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let opts_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), body.config_id.clone());
+    let opts: ApiKeyConfiguration = match opts_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let resolved_session: (Option<SessionContext>, Vec<Header>) =
+        resolve_session_context(call.clone(), .Session)
+    let session_opt: Option<SessionContext> = resolved_session.0
+    let is_client: bool = api_key_has_request_headers(call.clone())
+    let is_http: bool = api_key_is_http_request(call.clone())
+    let is_server_only: bool = body.refill_amount is Option.Some { .. }
+        || body.refill_interval is Option.Some { .. }
+        || body.rate_limit_max is Option.Some { .. }
+        || body.rate_limit_time_window is Option.Some { .. }
+        || body.rate_limit_enabled is Option.Some { .. }
+        || body.permissions is Option.Some { .. }
+        || body.remaining is Option.Some { .. }
+    if is_client && is_server_only {
+        return error_reply(api_key_error(
+            400u16,
+            "SERVER_ONLY_PROPERTY".clone(),
+            api_key_code_message("SERVER_ONLY_PROPERTY".clone()),
+        ))
+    }
+    if is_http && body.user_id is Option.Some { .. } {
+        return error_reply(api_key_error(
+            401u16,
+            "UNAUTHORIZED_SESSION".clone(),
+            api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+        ))
+    }
+    let reference_id: str = match opts.references {
+        .Organization => {
+            let org_id: str = match body.organization_id.clone() {
+                .Some(value) => value,
+                .None => return error_reply(api_key_error(
+                    400u16,
+                    "ORGANIZATION_ID_REQUIRED".clone(),
+                    api_key_code_message("ORGANIZATION_ID_REQUIRED".clone()),
+                )),
+            };
+            let user_id: Option<str> = match session_opt.clone() {
+                .Some(context) => Option.Some(context.user.id.clone()),
+                .None => body.user_id.clone(),
+            };
+            let uid: str = match user_id {
+                .Some(value) => value,
+                .None => return error_reply(api_key_error(
+                    401u16,
+                    "UNAUTHORIZED_SESSION".clone(),
+                    api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+                )),
+            };
+            match api_key_check_org_permission(
+                call.clone(),
+                uid,
+                org_id.clone(),
+                "create".clone(),
+            ) {
+                .Ok(()) => (),
+                .Err(err) => return error_reply(err),
+            }
+            org_id
+        },
+        .User => {
+            if is_client {
+                let uid: str = match session_opt.clone() {
+                    .Some(context) => if context.user.id.is_empty() {
+                        return error_reply(api_key_error(
+                            401u16,
+                            "UNAUTHORIZED_SESSION".clone(),
+                            api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+                        ))
+                    } else {
+                        context.user.id.clone()
+                    },
+                    .None => return error_reply(api_key_error(
+                        401u16,
+                        "UNAUTHORIZED_SESSION".clone(),
+                        api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+                    )),
+                };
+                uid
+            } else {
+                let ctx_user: Option<str> = body.user_id.clone();
+                let session_user: Option<str> = match session_opt.clone() {
+                    .Some(context) => Option.Some(context.user.id.clone()),
+                    .None => Option.None,
+                };
+                if session_user is Option.None && ctx_user is Option.None {
+                    return error_reply(api_key_error(
+                        401u16,
+                        "UNAUTHORIZED_SESSION".clone(),
+                        api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+                    ))
+                }
+                match (session_user.clone(), ctx_user.clone()) {
+                    (.Some(s), .Some(c)) => if s != c {
+                        return error_reply(api_key_error(
+                            401u16,
+                            "UNAUTHORIZED_SESSION".clone(),
+                            api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+                        ))
+                    },
+                    _ => (),
+                }
+                match session_user {
+                    .Some(value) => value,
+                    .None => match ctx_user {
+                        .Some(value) => value,
+                        .None => "".clone(),
+                    },
+                }
+            }
+        },
+    };
+    if body.metadata_present && json_truthy(body.metadata.clone()) {
+        if !opts.enable_metadata {
+            return error_reply(api_key_error(
+                400u16,
+                "METADATA_DISABLED".clone(),
+                api_key_code_message("METADATA_DISABLED".clone()),
+            ))
+        }
+        match body.metadata.clone() {
+            .Object { .. } | .List { .. } => (),
+            _ => return error_reply(api_key_error(
+                400u16,
+                "INVALID_METADATA_TYPE".clone(),
+                api_key_code_message("INVALID_METADATA_TYPE".clone()),
+            )),
+        }
+    }
+    if body.refill_amount is Option.Some { .. } && body.refill_interval is Option.None {
+        return error_reply(api_key_error(
+            400u16,
+            "REFILL_AMOUNT_AND_INTERVAL_REQUIRED".clone(),
+            api_key_code_message("REFILL_AMOUNT_AND_INTERVAL_REQUIRED".clone()),
+        ))
+    }
+    if body.refill_interval is Option.Some { .. } && body.refill_amount is Option.None {
+        return error_reply(api_key_error(
+            400u16,
+            "REFILL_INTERVAL_AND_AMOUNT_REQUIRED".clone(),
+            api_key_code_message("REFILL_INTERVAL_AND_AMOUNT_REQUIRED".clone()),
+        ))
+    }
+    match body.expires_in.clone() {
+        .Some(seconds) => {
+            if opts.key_expiration_disable_custom_expires_time {
+                return error_reply(api_key_error(
+                    400u16,
+                    "KEY_DISABLED_EXPIRATION".clone(),
+                    api_key_code_message("KEY_DISABLED_EXPIRATION".clone()),
+                ))
+            }
+            match api_key_expires_days_valid(opts.clone(), seconds) {
+                .Some(code) => return error_reply(api_key_error(
+                    400u16,
+                    code.clone(),
+                    api_key_code_message(code),
+                )),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match body.prefix.clone() {
+        .Some(prefix) => {
+            let length: u64 = prefix.len
+            if length < opts.minimum_prefix_length
+                || length > opts.maximum_prefix_length
+            {
+                return error_reply(api_key_error(
+                    400u16,
+                    "INVALID_PREFIX_LENGTH".clone(),
+                    api_key_code_message("INVALID_PREFIX_LENGTH".clone()),
+                ))
+            }
+        },
+        .None => (),
+    }
+    match body.name.clone() {
+        .Some(name) => if !name.is_empty() {
+            let length: u64 = name.len
+            if length < opts.minimum_name_length || length > opts.maximum_name_length {
+                return error_reply(api_key_error(
+                    400u16,
+                    "INVALID_NAME_LENGTH".clone(),
+                    api_key_code_message("INVALID_NAME_LENGTH".clone()),
+                ))
+            }
+        } else if opts.require_name {
+            return error_reply(api_key_error(
+                400u16,
+                "NAME_REQUIRED".clone(),
+                api_key_code_message("NAME_REQUIRED".clone()),
+            ))
+        },
+        .None => if opts.require_name {
+            return error_reply(api_key_error(
+                400u16,
+                "NAME_REQUIRED".clone(),
+                api_key_code_message("NAME_REQUIRED".clone()),
+            ))
+        },
+    }
+    api_key_cleanup_expired(config.clone())
+    let generator_prefix: Option<str> = match body.prefix.clone() {
+        .Some(value) => Option.Some(value),
+        .None => opts.default_prefix.clone(),
+    };
+    let key_result: Result<str, AuthError> =
+        api_key_generate_key(opts.clone(), generator_prefix.clone())
+    let key: str = match key_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let hashed: str = if opts.disable_key_hashing {
+        key.clone()
+    } else {
+        api_key_default_hasher(key.clone())
+    };
+    let start: Option<str> = if opts.starting_characters_should_store {
+        let cut: u64 = if opts.starting_characters_length > key.len {
+            key.len
+        } else {
+            opts.starting_characters_length
+        };
+        let safe_cut: u64 = key.floor_char_boundary(cut)
+        Option.Some(key[0u64..safe_cut].clone())
+    } else {
+        Option.None
+    };
+    let permissions_to_apply: Option<str> = match body.permissions.clone() {
+        .Some(value) => Option.Some(value.encode()),
+        .None => match opts.default_permissions.clone() {
+            .Some(statements) => Option.Some(api_key_statements_json(statements)),
+            .None => Option.None,
+        },
+    };
+    let resolved_config_id: str = match opts.config_id.clone() {
+        .Some(value) => value,
+        .None => "default".clone(),
+    };
+    let now_iso: str = api_key_now_iso()
+    let expires_at: Option<str> = match body.expires_in.clone() {
+        .Some(seconds) => Option.Some(api_key_iso_after_seconds(seconds)),
+        .None => match opts.key_expiration_default_expires_in.clone() {
+            .Some(seconds) => Option.Some(api_key_iso_after_seconds(seconds.to_i64())),
+            .None => Option.None,
+        },
+    };
+    let rate_limit_max: i64 = match body.rate_limit_max.clone() {
+        .Some(value) => value,
+        .None => opts.rate_limit_max_requests.to_i64(),
+    };
+    let rate_limit_window: i64 = match body.rate_limit_time_window.clone() {
+        .Some(value) => value,
+        .None => opts.rate_limit_time_window.to_i64(),
+    };
+    let rate_limit_enabled: bool = match body.rate_limit_enabled.clone() {
+        .Some(value) => value,
+        .None => opts.rate_limit_enabled,
+    };
+    let metadata_text: str = if body.metadata_present && json_truthy(body.metadata.clone()) {
+        body.metadata.encode()
+    } else {
+        "null".clone()
+    };
+    let prefix_value: Option<str> = match body.prefix.clone() {
+        .Some(value) => Option.Some(value),
+        .None => opts.default_prefix.clone(),
+    };
+    let row: ApiKeyRow = ApiKeyRow {
+        id: "".clone(),
+        config_id: resolved_config_id,
+        name: body.name.clone(),
+        start: start,
+        reference_id: reference_id,
+        prefix: prefix_value,
+        key: hashed,
+        refill_interval: body.refill_interval.clone(),
+        refill_amount: body.refill_amount.clone(),
+        last_refill_at: Option.None,
+        enabled: Option.Some(true),
+        rate_limit_enabled: Option.Some(rate_limit_enabled),
+        rate_limit_time_window: Option.Some(rate_limit_window),
+        rate_limit_max: Option.Some(rate_limit_max),
+        request_count: Option.Some(0i64),
+        remaining: body.remaining.clone(),
+        last_request: Option.None,
+        expires_at: expires_at,
+        created_at: now_iso.clone(),
+        updated_at: now_iso,
+        permissions: permissions_to_apply,
+        metadata: Option.Some(metadata_text),
+    };
+    let inserted_result: Result<ApiKeyRow, AuthError> = try {
+        Result.Ok(api_key_insert(config.clone(), row)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let inserted: ApiKeyRow = match inserted_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let body_json: str = api_key_record_json(inserted, true, Option.Some(key))
+    api_key_json_reply(200u16, body_json)
+}
+
+// ---------------------------------------------------------------------------
+// GET /api-key/get
+// ---------------------------------------------------------------------------
+
+pub fn api_key_get(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let config: Config = call.config.clone()
+    let resolved = require_session_context(call.clone(), .Session)
+    let session_ctx: SessionContext = match resolved {
+        .Ok(value) => value.0,
+        .Err(reply) => return reply,
+    };
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let config_id: Option<str> = api_key_query_text(
+        call.clone(),
+        "configId".clone(),
+        mut mut_errors,
+    )
+    let id: Option<str> = api_key_query_text(
+        call.clone(),
+        "id".clone(),
+        mut mut_errors,
+    )
+    if mut_errors.len() > 0u64 {
+        return api_key_validation_reply(mut_errors)
+    }
+    let key_id: str = match id {
+        .Some(value) => value,
+        .None => return api_key_validation_reply([
+            "[query.id] Invalid input: expected string, received undefined".clone(),
+        ]),
+    };
+    let lookup_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), config_id.clone());
+    let lookup: ApiKeyConfiguration = match lookup_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let found_result: Result<Option<ApiKeyRow>, AuthError> = try {
+        Result.Ok(api_key_find_by_id(config.clone(), key_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let row: ApiKeyRow = match found_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return error_reply(api_key_error(
+            404u16,
+            "KEY_NOT_FOUND".clone(),
+            api_key_code_message("KEY_NOT_FOUND".clone()),
+        )),
+        .Err(err) => return error_reply(err),
+    };
+    let lookup_config_id: str = match lookup.config_id.clone() {
+        .Some(value) => value,
+        .None => "default".clone(),
+    };
+    if !api_key_config_id_matches(row.config_id.clone(), lookup_config_id) {
+        return error_reply(api_key_error(
+            404u16,
+            "KEY_NOT_FOUND".clone(),
+            api_key_code_message("KEY_NOT_FOUND".clone()),
+        ))
+    }
+    let opts_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), Option.Some(row.config_id.clone()));
+    let opts: ApiKeyConfiguration = match opts_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    match opts.references {
+        .Organization => match api_key_check_org_permission(
+            call.clone(),
+            session_ctx.user.id.clone(),
+            row.reference_id.clone(),
+            "read".clone(),
+        ) {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        },
+        .User => if row.reference_id != session_ctx.user.id {
+            return error_reply(api_key_error(
+                404u16,
+                "KEY_NOT_FOUND".clone(),
+                api_key_code_message("KEY_NOT_FOUND".clone()),
+            ))
+        },
+    }
+    api_key_cleanup_expired(config.clone())
+    let migrated_result: Result<ApiKeyRow, AuthError> = try {
+        Result.Ok(api_key_migrate_metadata(config.clone(), row.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let migrated: ApiKeyRow = match migrated_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    api_key_json_reply(200u16, api_key_record_json(migrated, false, Option.None))
+}
+
+// ---------------------------------------------------------------------------
+// GET /api-key/list
+// ---------------------------------------------------------------------------
+
+pub fn api_key_list(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let config: Config = call.config.clone()
+    let resolved = require_session_context(call.clone(), .Session)
+    let session_ctx: SessionContext = match resolved {
+        .Ok(value) => value.0,
+        .Err(reply) => return reply,
+    };
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let config_id: Option<str> = api_key_query_text(
+        call.clone(),
+        "configId".clone(),
+        mut mut_errors,
+    )
+    let organization_id: Option<str> = api_key_query_text(
+        call.clone(),
+        "organizationId".clone(),
+        mut mut_errors,
+    )
+    let limit: Option<u64> = api_key_query_nonneg_int(
+        call.clone(),
+        "limit".clone(),
+        mut mut_errors,
+    )
+    let offset: Option<u64> = api_key_query_nonneg_int(
+        call.clone(),
+        "offset".clone(),
+        mut mut_errors,
+    )
+    let sort_by: Option<str> = api_key_query_text(
+        call.clone(),
+        "sortBy".clone(),
+        mut mut_errors,
+    )
+    let sort_direction_raw: Option<str> = api_key_query_text(
+        call.clone(),
+        "sortDirection".clone(),
+        mut mut_errors,
+    )
+    let sort_direction: str = match sort_direction_raw.clone() {
+        .None => "asc".clone(),
+        .Some(value) => if value == "asc" || value == "desc" {
+            value
+        } else {
+            mut_errors.push("[query.sortDirection] Invalid input: expected asc or desc".clone())
+            "asc".clone()
+        },
+    };
+    if mut_errors.len() > 0u64 {
+        return api_key_validation_reply(mut_errors)
+    }
+    let has_org: bool = match organization_id.clone() {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    };
+    if has_org {
+        let org_id: str = match organization_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        };
+        match api_key_check_org_permission(
+            call.clone(),
+            session_ctx.user.id.clone(),
+            org_id,
+            "read".clone(),
+        ) {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        }
+    }
+    let reference_id: str = if has_org {
+        match organization_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        }
+    } else {
+        session_ctx.user.id.clone()
+    };
+    let expected_references: ApiKeyReferences = if has_org {
+        .Organization
+    } else {
+        .User
+    };
+    let config_filter: Option<str> = match config_id.clone() {
+        .Some(value) => if value.is_empty() {
+            Option.None
+        } else {
+            Option.Some(value)
+        },
+        .None => Option.None,
+    };
+    if config_filter is Option.Some { .. } {
+        let resolved_result: Result<ApiKeyConfiguration, AuthError> =
+            api_key_resolve_configuration(config.clone(), config_id.clone());
+        match resolved_result {
+            .Ok(_) => (),
+            .Err(err) => return error_reply(err),
+        }
+    }
+    let rows_result: Result<Vec<ApiKeyRow>, AuthError> = try {
+        Result.Ok(api_key_list_by_reference(
+            config.clone(),
+            reference_id.clone(),
+            sort_by.clone(),
+            sort_direction.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let rows: Vec<ApiKeyRow> = match rows_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let filtered: Vec<ApiKeyRow> = Vec.new<ApiKeyRow>()
+    for row in rows {
+        let key_references: ApiKeyReferences =
+            api_key_references_for_config(config.clone(), row.config_id.clone())
+        let reference_matches: bool = match (key_references, expected_references) {
+            (.Organization, .Organization) => true,
+            (.User, .User) => true,
+            _ => false,
+        };
+        if !reference_matches || row.reference_id != reference_id {
+            continue
+        }
+        match config_filter.clone() {
+            .Some(expected_config) => if !api_key_config_id_matches(
+                row.config_id.clone(),
+                expected_config.clone(),
+            ) {
+                continue
+            },
+            .None => (),
+        }
+        filtered.push(row.clone())
+    }
+    let total: u64 = filtered.len()
+    let paginated: Vec<ApiKeyRow> = Vec.new<ApiKeyRow>()
+    let start_index: u64 = match offset.clone() {
+        .Some(value) => if value > total { total } else { value },
+        .None => 0u64,
+    };
+    let mut_index: u64 = start_index
+    while mut_index < total {
+        if limit is Option.Some { .. } {
+            let max_count: u64 = match limit.clone() {
+                .Some(value) => value,
+                .None => total,
+            };
+            if paginated.len() >= max_count {
+                break
+            }
+        }
+        paginated.push(filtered[mut_index].clone())
+        mut_index += 1u64
+    }
+    api_key_cleanup_expired(config.clone())
+    let items_json: str = "["
+    let first: bool = true
+    let mut_items: str = items_json
+    let mut_first: bool = first
+    for row in paginated {
+        let migrated_result: Result<ApiKeyRow, AuthError> = try {
+            Result.Ok(api_key_migrate_metadata(config.clone(), row.clone())?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let migrated: ApiKeyRow = match migrated_result {
+            .Ok(value) => value,
+            .Err(err) => return error_reply(err),
+        };
+        if !mut_first {
+            mut_items.push(",")
+        }
+        mut_first = false
+        mut_items.push(api_key_record_json(migrated, false, Option.None))
+    }
+    mut_items.push("]")
+    let mut_body: str = "{\"apiKeys\":${mut_items},\"total\":${std.text.show(total)}"
+    match limit.clone() {
+        .Some(value) => mut_body.push(",\"limit\":${std.text.show(value)}"),
+        .None => (),
+    }
+    match offset.clone() {
+        .Some(value) => mut_body.push(",\"offset\":${std.text.show(value)}"),
+        .None => (),
+    }
+    mut_body.push("}")
+    api_key_json_reply(200u16, mut_body)
+}
+
+// ---------------------------------------------------------------------------
+// POST /api-key/update
+// ---------------------------------------------------------------------------
+
+pub fn api_key_update(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let config: Config = call.config.clone()
+    let parsed_body: ApiKeyBody = match api_key_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let body: ApiKeyUpdateBody = match api_key_parse_update_body(parsed_body) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let resolved_session: (Option<SessionContext>, Vec<Header>) =
+        resolve_session_context(call.clone(), .Session)
+    let session_opt: Option<SessionContext> = resolved_session.0
+    let auth_required: bool = api_key_has_request_headers(call.clone())
+    let user_id_opt: Option<str> = if auth_required && session_opt is Option.None {
+        Option.None
+    } else {
+        match session_opt.clone() {
+            .Some(context) => Option.Some(context.user.id.clone()),
+            .None => body.user_id.clone(),
+        }
+    };
+    let user_id: str = match user_id_opt {
+        .Some(value) => if value.is_empty() {
+            return error_reply(api_key_error(
+                401u16,
+                "UNAUTHORIZED_SESSION".clone(),
+                api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+            ))
+        } else {
+            value
+        },
+        .None => return error_reply(api_key_error(
+            401u16,
+            "UNAUTHORIZED_SESSION".clone(),
+            api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+        )),
+    };
+    match (session_opt.clone(), body.user_id.clone()) {
+        (.Some(context), .Some(requested)) => if context.user.id != requested {
+            return error_reply(api_key_error(
+                401u16,
+                "UNAUTHORIZED_SESSION".clone(),
+                api_key_code_message("UNAUTHORIZED_SESSION".clone()),
+            ))
+        },
+        _ => (),
+    }
+    if auth_required {
+        let server_only: bool = body.refill_amount is Option.Some { .. }
+            || body.refill_interval is Option.Some { .. }
+            || body.rate_limit_max is Option.Some { .. }
+            || body.rate_limit_time_window is Option.Some { .. }
+            || body.rate_limit_enabled is Option.Some { .. }
+            || body.remaining is Option.Some { .. }
+            || body.permissions_present
+        if server_only {
+            return error_reply(api_key_error(
+                400u16,
+                "SERVER_ONLY_PROPERTY".clone(),
+                api_key_code_message("SERVER_ONLY_PROPERTY".clone()),
+            ))
+        }
+    }
+    let lookup_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), body.config_id.clone());
+    let lookup: ApiKeyConfiguration = match lookup_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let found_result: Result<Option<ApiKeyRow>, AuthError> = try {
+        Result.Ok(api_key_find_by_id(config.clone(), body.key_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let row: ApiKeyRow = match found_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return error_reply(api_key_error(
+            404u16,
+            "KEY_NOT_FOUND".clone(),
+            api_key_code_message("KEY_NOT_FOUND".clone()),
+        )),
+        .Err(err) => return error_reply(err),
+    };
+    let lookup_config_id: str = match lookup.config_id.clone() {
+        .Some(value) => value,
+        .None => "default".clone(),
+    };
+    if !api_key_config_id_matches(row.config_id.clone(), lookup_config_id) {
+        return error_reply(api_key_error(
+            404u16,
+            "KEY_NOT_FOUND".clone(),
+            api_key_code_message("KEY_NOT_FOUND".clone()),
+        ))
+    }
+    let opts_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), Option.Some(row.config_id.clone()));
+    let opts: ApiKeyConfiguration = match opts_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    match opts.references {
+        .Organization => match api_key_check_org_permission(
+            call.clone(),
+            user_id.clone(),
+            row.reference_id.clone(),
+            "update".clone(),
+        ) {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        },
+        .User => if row.reference_id != user_id {
+            return error_reply(api_key_error(
+                404u16,
+                "KEY_NOT_FOUND".clone(),
+                api_key_code_message("KEY_NOT_FOUND".clone()),
+            ))
+        },
+    }
+    let update_json: str = "{"
+    let mut_update: str = update_json
+    let mut_first: bool = true
+    let mut_count: u64 = 0u64
+    match body.name.clone() {
+        .Some(name) => {
+            let length: u64 = name.len
+            if length < opts.minimum_name_length || length > opts.maximum_name_length {
+                return error_reply(api_key_error(
+                    400u16,
+                    "INVALID_NAME_LENGTH".clone(),
+                    api_key_code_message("INVALID_NAME_LENGTH".clone()),
+                ))
+            }
+            mut_first = json_object_entry(
+                mut mut_update,
+                mut_first,
+                "name".clone(),
+                json_quote(name),
+            )
+            mut_count += 1u64
+        },
+        .None => (),
+    }
+    match body.enabled.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(
+                mut mut_update,
+                mut_first,
+                "enabled".clone(),
+                if value { "true".clone() } else { "false".clone() },
+            )
+            mut_count += 1u64
+        },
+        .None => (),
+    }
+    if body.expires_in_present {
+        if opts.key_expiration_disable_custom_expires_time {
+            return error_reply(api_key_error(
+                400u16,
+                "KEY_DISABLED_EXPIRATION".clone(),
+                api_key_code_message("KEY_DISABLED_EXPIRATION".clone()),
+            ))
+        }
+        let expires_at_json: str = match body.expires_in.clone() {
+            .Some(seconds) => {
+                match api_key_expires_days_valid(opts.clone(), seconds) {
+                    .Some(code) => return error_reply(api_key_error(
+                        400u16,
+                        code.clone(),
+                        api_key_code_message(code),
+                    )),
+                    .None => (),
+                }
+                json_quote(api_key_iso_after_seconds(seconds))
+            },
+            .None => "null".clone(),
+        };
+        mut_first = json_object_entry(
+            mut mut_update,
+            mut_first,
+            "expiresAt".clone(),
+            expires_at_json,
+        )
+        mut_count += 1u64
+    }
+    if body.metadata_present && opts.enable_metadata {
+        let metadata_text: str = match body.metadata.clone() {
+            .Object { .. } | .List { .. } => body.metadata.encode(),
+            .Null => "null".clone(),
+            _ => return error_reply(api_key_error(
+                400u16,
+                "INVALID_METADATA_TYPE".clone(),
+                api_key_code_message("INVALID_METADATA_TYPE".clone()),
+            )),
+        };
+        mut_first = json_object_entry(
+            mut mut_update,
+            mut_first,
+            "metadata".clone(),
+            json_quote(metadata_text),
+        )
+        mut_count += 1u64
+    }
+    match body.remaining.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(
+                mut mut_update,
+                mut_first,
+                "remaining".clone(),
+                std.text.show(value),
+            )
+            mut_count += 1u64
+        },
+        .None => (),
+    }
+    if body.refill_amount is Option.Some { .. } || body.refill_interval is Option.Some { .. } {
+        if body.refill_amount is Option.Some { .. } && body.refill_interval is Option.None {
+            return error_reply(api_key_error(
+                400u16,
+                "REFILL_AMOUNT_AND_INTERVAL_REQUIRED".clone(),
+                api_key_code_message("REFILL_AMOUNT_AND_INTERVAL_REQUIRED".clone()),
+            ))
+        }
+        if body.refill_interval is Option.Some { .. } && body.refill_amount is Option.None {
+            return error_reply(api_key_error(
+                400u16,
+                "REFILL_INTERVAL_AND_AMOUNT_REQUIRED".clone(),
+                api_key_code_message("REFILL_INTERVAL_AND_AMOUNT_REQUIRED".clone()),
+            ))
+        }
+        let amount: i64 = match body.refill_amount.clone() {
+            .Some(value) => value,
+            .None => 0i64,
+        };
+        let interval: i64 = match body.refill_interval.clone() {
+            .Some(value) => value,
+            .None => 0i64,
+        };
+        mut_first = json_object_entry(
+            mut mut_update,
+            mut_first,
+            "refillAmount".clone(),
+            std.text.show(amount),
+        )
+        mut_first = json_object_entry(
+            mut mut_update,
+            mut_first,
+            "refillInterval".clone(),
+            std.text.show(interval),
+        )
+        mut_count += 2u64
+    }
+    match body.rate_limit_enabled.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(
+                mut mut_update,
+                mut_first,
+                "rateLimitEnabled".clone(),
+                if value { "true".clone() } else { "false".clone() },
+            )
+            mut_count += 1u64
+        },
+        .None => (),
+    }
+    match body.rate_limit_time_window.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(
+                mut mut_update,
+                mut_first,
+                "rateLimitTimeWindow".clone(),
+                std.text.show(value),
+            )
+            mut_count += 1u64
+        },
+        .None => (),
+    }
+    match body.rate_limit_max.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(
+                mut mut_update,
+                mut_first,
+                "rateLimitMax".clone(),
+                std.text.show(value),
+            )
+            mut_count += 1u64
+        },
+        .None => (),
+    }
+    if body.permissions_present {
+        let permissions_text: str = match body.permissions.clone() {
+            .Null => "null".clone(),
+            other => other.encode(),
+        };
+        mut_first = json_object_entry(
+            mut mut_update,
+            mut_first,
+            "permissions".clone(),
+            json_quote(permissions_text),
+        )
+        mut_count += 1u64
+    }
+    if mut_count == 0u64 {
+        return error_reply(api_key_error(
+            400u16,
+            "NO_VALUES_TO_UPDATE".clone(),
+            api_key_code_message("NO_VALUES_TO_UPDATE".clone()),
+        ))
+    }
+    mut_update.push("}")
+    let updated_result: Result<Option<ApiKeyRow>, AuthError> = try {
+        Result.Ok(api_key_update_returning(
+            config.clone(),
+            row.id.clone(),
+            mut_update,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let updated_opt: Option<ApiKeyRow> = match updated_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let updated: ApiKeyRow = match updated_opt {
+        .Some(value) => value,
+        .None => return error_reply(api_key_error(
+            404u16,
+            "KEY_NOT_FOUND".clone(),
+            api_key_code_message("KEY_NOT_FOUND".clone()),
+        )),
+    };
+    api_key_cleanup_expired(config.clone())
+    let migrated_result: Result<ApiKeyRow, AuthError> = try {
+        Result.Ok(api_key_migrate_metadata(config.clone(), updated.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let migrated: ApiKeyRow = match migrated_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    api_key_json_reply(200u16, api_key_record_json(migrated, false, Option.None))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api-key/delete
+// ---------------------------------------------------------------------------
+
+pub fn api_key_delete(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let config: Config = call.config.clone()
+    let resolved = require_session_context(call.clone(), .Session)
+    let session_ctx: SessionContext = match resolved {
+        .Ok(value) => value.0,
+        .Err(reply) => return reply,
+    };
+    let parsed_body: ApiKeyBody = match api_key_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    if !parsed_body.is_object {
+        return api_key_validation_reply([
+            "[body] Invalid input: expected object, received ${parsed_body.root_kind}".clone(),
+        ])
+    }
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let mut_config_id: Option<str> = Option.None
+    match api_key_body_field(parsed_body.clone(), "configId".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Str { value } => mut_config_id = Option.Some(value),
+            other => api_key_expected_error(mut mut_errors, "body.configId", "string", other),
+        },
+    }
+    let mut_key_id: Option<str> = Option.None
+    match api_key_body_field(parsed_body.clone(), "keyId".clone()) {
+        .None => api_key_expected_error(
+            mut mut_errors,
+            "body.keyId",
+            "string",
+            std.json.Value.Null,
+        ),
+        .Some(value) => match value {
+            .Str { value } => mut_key_id = Option.Some(value),
+            other => api_key_expected_error(mut mut_errors, "body.keyId", "string", other),
+        },
+    }
+    if mut_errors.len() > 0u64 {
+        return api_key_validation_reply(mut_errors)
+    }
+    let key_id: str = match mut_key_id {
+        .Some(value) => value,
+        .None => return api_key_validation_reply([
+            "[body.keyId] Invalid input: expected string, received undefined".clone(),
+        ]),
+    };
+    if api_key_json_bool_field(session_ctx.user_json.clone(), "banned".clone()) {
+        return error_reply(api_key_error(
+            401u16,
+            "USER_BANNED".clone(),
+            api_key_code_message("USER_BANNED".clone()),
+        ))
+    }
+    let lookup_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), mut_config_id.clone());
+    let lookup: ApiKeyConfiguration = match lookup_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let found_result: Result<Option<ApiKeyRow>, AuthError> = try {
+        Result.Ok(api_key_find_by_id(config.clone(), key_id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let row: ApiKeyRow = match found_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return error_reply(api_key_error(
+            404u16,
+            "KEY_NOT_FOUND".clone(),
+            api_key_code_message("KEY_NOT_FOUND".clone()),
+        )),
+        .Err(err) => return error_reply(err),
+    };
+    let lookup_config_id: str = match lookup.config_id.clone() {
+        .Some(value) => value,
+        .None => "default".clone(),
+    };
+    if !api_key_config_id_matches(row.config_id.clone(), lookup_config_id) {
+        return error_reply(api_key_error(
+            404u16,
+            "KEY_NOT_FOUND".clone(),
+            api_key_code_message("KEY_NOT_FOUND".clone()),
+        ))
+    }
+    let opts_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), Option.Some(row.config_id.clone()));
+    let opts: ApiKeyConfiguration = match opts_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    match opts.references {
+        .Organization => match api_key_check_org_permission(
+            call.clone(),
+            session_ctx.user.id.clone(),
+            row.reference_id.clone(),
+            "delete".clone(),
+        ) {
+            .Ok(()) => (),
+            .Err(err) => return error_reply(err),
+        },
+        .User => if row.reference_id != session_ctx.user.id {
+            return error_reply(api_key_error(
+                404u16,
+                "KEY_NOT_FOUND".clone(),
+                api_key_code_message("KEY_NOT_FOUND".clone()),
+            ))
+        },
+    }
+    let delete_result: Result<(), AuthError> = try {
+        Result.Ok(api_key_delete_by_id(config.clone(), row.id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match delete_result {
+        .Ok(()) => (),
+        .Err(err) => return error_reply(err),
+    }
+    api_key_cleanup_expired(config.clone())
+    api_key_json_reply(200u16, "{\"success\":true}".clone())
+}
+
+// ---------------------------------------------------------------------------
+// POST /api-key/verify (server-only direct operation)
+// ---------------------------------------------------------------------------
+
+pub fn api_key_verify(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+} {
+    let config: Config = call.config.clone()
+    let parsed_body: ApiKeyBody = match api_key_parse_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    if !parsed_body.is_object {
+        return api_key_validation_reply([
+            "[body] Invalid input: expected object, received ${parsed_body.root_kind}".clone(),
+        ])
+    }
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let mut_config_id: Option<str> = Option.None
+    match api_key_body_field(parsed_body.clone(), "configId".clone()) {
+        .None => (),
+        .Some(value) => match value {
+            .Str { value } => mut_config_id = Option.Some(value),
+            other => api_key_expected_error(mut mut_errors, "body.configId", "string", other),
+        },
+    }
+    let mut_key: Option<str> = Option.None
+    match api_key_body_field(parsed_body.clone(), "key".clone()) {
+        .None => api_key_expected_error(
+            mut mut_errors,
+            "body.key",
+            "string",
+            std.json.Value.Null,
+        ),
+        .Some(value) => match value {
+            .Str { value } => mut_key = Option.Some(value),
+            other => api_key_expected_error(mut mut_errors, "body.key", "string", other),
+        },
+    }
+    let mut_permissions_json: Option<str> = Option.None
+    match api_key_body_field(parsed_body.clone(), "permissions".clone()) {
+        .None => (),
+        .Some(value) => if api_key_permissions_object_valid(value.clone()) {
+            mut_permissions_json = Option.Some(value.encode())
+        } else {
+            errors_push_invalid_permissions(mut mut_errors)
+        },
+    }
+    if mut_errors.len() > 0u64 {
+        return api_key_validation_reply(mut_errors)
+    }
+    let key: str = match mut_key {
+        .Some(value) => value,
+        .None => return api_key_validation_reply([
+            "[body.key] Invalid input: expected string, received undefined".clone(),
+        ]),
+    };
+    let lookup_result: Result<ApiKeyConfiguration, AuthError> =
+        api_key_resolve_configuration(config.clone(), mut_config_id.clone());
+    let lookup: ApiKeyConfiguration = match lookup_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let expected_config_id: Option<str> = mut_config_id.clone()
+    let outcome: Result<ApiKeyRow, ApiKeyFailure> = api_key_validate_and_claim(
+        config.clone(),
+        key,
+        lookup,
+        expected_config_id,
+        mut_permissions_json,
+    )
+    match outcome {
+        .Ok(row) => {
+            api_key_cleanup_expired(config.clone())
+            let migrated_result: Result<ApiKeyRow, AuthError> = try {
+                Result.Ok(api_key_migrate_metadata(config.clone(), row.clone())?)
+            } catch {
+                err => Result.Err(err),
+            };
+            let migrated: ApiKeyRow = match migrated_result {
+                .Ok(value) => value,
+                .Err(err) => return api_key_verify_error_reply(ApiKeyFailure {
+                    status: err.status,
+                    code: err.code.clone(),
+                    message: err.message.clone(),
+                    try_again_in: Option.None,
+                }),
+            };
+            let record: str = api_key_record_json(migrated, false, Option.None)
+            let body: str = "{\"valid\":true,\"error\":null,\"key\":${record}}"
+            api_key_json_reply(200u16, body)
+        },
+        .Err(failure) => api_key_verify_error_reply(failure),
+    }
+}
+
+priv fn errors_push_invalid_permissions(mut errors: Vec<str>) {
+    errors.push("[body.permissions] Invalid input: expected record of string arrays".clone())
+}
+
+priv fn api_key_verify_error_reply(failure: ApiKeyFailure) -> Reply {
+    let mut_error: str = "{\"message\":${json_quote(failure.message.clone())},\"code\":${json_quote(failure.code.clone())}"
+    match failure.try_again_in.clone() {
+        .Some(value) => mut_error.push(",\"details\":{\"tryAgainIn\":${std.text.show(value)}}"),
+        .None => (),
+    }
+    mut_error.push("}")
+    let body: str = "{\"valid\":false,\"error\":${mut_error},\"key\":null}"
+    api_key_json_reply(200u16, body)
+}
+
+// ---------------------------------------------------------------------------
+// POST /api-key/delete-all-expired-api-keys (server-only direct operation)
+// ---------------------------------------------------------------------------
+
+pub fn api_key_delete_all_expired(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+} {
+    let config: Config = call.config.clone()
+    let now_iso: str = api_key_now_iso()
+    let outcome: Result<(), AuthError> = try {
+        Result.Ok(api_key_delete_expired(config.clone(), now_iso)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(()) => api_key_json_reply(200u16, "{\"success\":true,\"error\":null}".clone()),
+        .Err(err) => api_key_json_reply(
+            200u16,
+            "{\"success\":false,\"error\":${json_quote(err.message.clone())}}".clone(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature descriptor and dispatch
+// ---------------------------------------------------------------------------
+
+pub fn api_key_operation_ids() -> Vec<str> {
+    let ids: Vec<str> = Vec.new<str>()
+    ids.push("createApiKey".clone())
+    ids.push("verifyApiKey".clone())
+    ids.push("getApiKey".clone())
+    ids.push("listApiKeys".clone())
+    ids.push("updateApiKey".clone())
+    ids.push("deleteApiKey".clone())
+    ids.push("deleteAllExpiredApiKeys".clone())
+    ids
+}
+
+pub fn api_key_operation(op_id: str) -> bool {
+    api_key_operation_ids().contains(op_id)
+}
+
+pub fn api_key_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    if op_id == "createApiKey" {
+        api_key_create(call)
+    } else if op_id == "verifyApiKey" {
+        api_key_verify(call)
+    } else if op_id == "getApiKey" {
+        api_key_get(call)
+    } else if op_id == "listApiKeys" {
+        api_key_list(call)
+    } else if op_id == "updateApiKey" {
+        api_key_update(call)
+    } else if op_id == "deleteApiKey" {
+        api_key_delete(call)
+    } else if op_id == "deleteAllExpiredApiKeys" {
+        api_key_delete_all_expired(call)
+    } else {
+        error_reply(api_key_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "not found".clone(),
+        ))
+    }
+}
+
+pub fn api_key_handle(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    OrganizationServices,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/api-key/create" {
+        "createApiKey".clone()
+    } else if relative == "/api-key/get" {
+        "getApiKey".clone()
+    } else if relative == "/api-key/list" {
+        "listApiKeys".clone()
+    } else if relative == "/api-key/update" {
+        "updateApiKey".clone()
+    } else if relative == "/api-key/delete" {
+        "deleteApiKey".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return error_reply(api_key_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "not found".clone(),
+        ))
+    }
+    api_key_handle_op(op_id, call)
+}
+
+priv fn api_key_error_spec(code: str, status: u16) -> ErrorSpec {
+    ErrorSpec {
+        code: code.clone(),
+        status: status,
+        message: api_key_code_message(code),
+    }
+}
+
+priv fn api_key_public_types() -> Vec<PublicType> {
+    let types: Vec<PublicType> = Vec.new<PublicType>()
+    types.push(PublicType {
+        name: "ApiKeyRecord".clone(),
+        fields: [
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "configId".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "start".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "referenceId".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "prefix".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "key".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "refillInterval".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "refillAmount".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "lastRefillAt".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "enabled".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "rateLimitEnabled".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "rateLimitTimeWindow".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "rateLimitMax".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "requestCount".clone(), type_name: "i64".clone(), optional: false },
+            PublicField { name: "remaining".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "lastRequest".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "expiresAt".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "createdAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "updatedAt".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "permissions".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "metadata".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyCreateInput".clone(),
+        fields: [
+            PublicField { name: "configId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "expiresIn".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "prefix".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "remaining".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "metadata".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "refillAmount".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "refillInterval".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "rateLimitTimeWindow".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "rateLimitMax".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "rateLimitEnabled".clone(), type_name: "bool".clone(), optional: true },
+            PublicField { name: "permissions".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "userId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyCreateOutput".clone(),
+        fields: [
+            PublicField { name: "record".clone(), type_name: "ApiKeyRecord".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyGetInput".clone(),
+        fields: [
+            PublicField { name: "configId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyGetOutput".clone(),
+        fields: [
+            PublicField { name: "record".clone(), type_name: "ApiKeyRecord".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyListInput".clone(),
+        fields: [
+            PublicField { name: "configId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "organizationId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "limit".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "offset".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "sortBy".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "sortDirection".clone(), type_name: "str".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyListOutput".clone(),
+        fields: [
+            PublicField { name: "apiKeys".clone(), type_name: "ApiKeyRecord".clone(), optional: false },
+            PublicField { name: "total".clone(), type_name: "i64".clone(), optional: false },
+            PublicField { name: "limit".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "offset".clone(), type_name: "i64".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyUpdateInput".clone(),
+        fields: [
+            PublicField { name: "configId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "keyId".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "userId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "enabled".clone(), type_name: "bool".clone(), optional: true },
+            PublicField { name: "remaining".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "refillAmount".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "refillInterval".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "metadata".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "expiresIn".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "rateLimitEnabled".clone(), type_name: "bool".clone(), optional: true },
+            PublicField { name: "rateLimitTimeWindow".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "rateLimitMax".clone(), type_name: "i64".clone(), optional: true },
+            PublicField { name: "permissions".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyUpdateOutput".clone(),
+        fields: [
+            PublicField { name: "record".clone(), type_name: "ApiKeyRecord".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyDeleteInput".clone(),
+        fields: [
+            PublicField { name: "configId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "keyId".clone(), type_name: "str".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyDeleteOutput".clone(),
+        fields: [
+            PublicField { name: "success".clone(), type_name: "bool".clone(), optional: false },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyVerifyInput".clone(),
+        fields: [
+            PublicField { name: "configId".clone(), type_name: "str".clone(), optional: true },
+            PublicField { name: "key".clone(), type_name: "str".clone(), optional: false },
+            PublicField { name: "permissions".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyVerifyOutput".clone(),
+        fields: [
+            PublicField { name: "valid".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "error".clone(), type_name: "json".clone(), optional: true },
+            PublicField { name: "key".clone(), type_name: "ApiKeyRecord".clone(), optional: true },
+        ],
+    })
+    types.push(PublicType {
+        name: "ApiKeyDeleteAllExpiredInput".clone(),
+        fields: Vec.new<PublicField>(),
+    })
+    types.push(PublicType {
+        name: "ApiKeyDeleteAllExpiredOutput".clone(),
+        fields: [
+            PublicField { name: "success".clone(), type_name: "bool".clone(), optional: false },
+            PublicField { name: "error".clone(), type_name: "json".clone(), optional: true },
+        ],
+    })
+    types
+}
+
+priv fn api_key_schema_type(field_type: FieldType) -> str {
+    match field_type {
+        .String | .Uuid | .Json | .StringArray | .NumberArray => "text".clone(),
+        .Integer | .BigInt => "integer".clone(),
+        .Boolean => "boolean".clone(),
+        .Date => "timestamp with time zone".clone(),
+    }
+}
+
+pub fn api_key_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.api_key || !config.api_key.enabled {
+        fail api_key_error(
+            400u16,
+            "invalid_feature".clone(),
+            "api_key feature is not enabled".clone(),
+        )
+    }
+    let create_errors: Vec<ErrorSpec> = [
+        api_key_error_spec("EXPIRES_IN_IS_TOO_LARGE", 400u16),
+        api_key_error_spec("EXPIRES_IN_IS_TOO_SMALL", 400u16),
+        api_key_error_spec("INSUFFICIENT_API_KEY_PERMISSIONS", 403u16),
+        api_key_error_spec("INVALID_METADATA_TYPE", 400u16),
+        api_key_error_spec("INVALID_NAME_LENGTH", 400u16),
+        api_key_error_spec("INVALID_PREFIX_LENGTH", 400u16),
+        api_key_error_spec("KEY_DISABLED_EXPIRATION", 400u16),
+        api_key_error_spec("METADATA_DISABLED", 400u16),
+        api_key_error_spec("NAME_REQUIRED", 400u16),
+        api_key_error_spec("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND", 400u16),
+        api_key_error_spec("ORGANIZATION_ID_REQUIRED", 400u16),
+        api_key_error_spec("ORGANIZATION_PLUGIN_REQUIRED", 500u16),
+        api_key_error_spec("REFILL_AMOUNT_AND_INTERVAL_REQUIRED", 400u16),
+        api_key_error_spec("REFILL_INTERVAL_AND_AMOUNT_REQUIRED", 400u16),
+        api_key_error_spec("SERVER_ONLY_PROPERTY", 400u16),
+        api_key_error_spec("UNAUTHORIZED_SESSION", 401u16),
+        api_key_error_spec("USER_NOT_MEMBER_OF_ORGANIZATION", 403u16),
+    ]
+    let delete_errors: Vec<ErrorSpec> = [
+        api_key_error_spec("INSUFFICIENT_API_KEY_PERMISSIONS", 403u16),
+        api_key_error_spec("KEY_NOT_FOUND", 404u16),
+        api_key_error_spec("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND", 400u16),
+        api_key_error_spec("ORGANIZATION_PLUGIN_REQUIRED", 500u16),
+        ErrorSpec { code: "UNAUTHORIZED".clone(), status: 401u16, message: "Unauthorized".clone() },
+        api_key_error_spec("USER_BANNED", 401u16),
+        api_key_error_spec("USER_NOT_MEMBER_OF_ORGANIZATION", 403u16),
+    ]
+    let get_errors: Vec<ErrorSpec> = [
+        api_key_error_spec("INSUFFICIENT_API_KEY_PERMISSIONS", 403u16),
+        api_key_error_spec("KEY_NOT_FOUND", 404u16),
+        api_key_error_spec("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND", 400u16),
+        api_key_error_spec("ORGANIZATION_PLUGIN_REQUIRED", 500u16),
+        ErrorSpec { code: "UNAUTHORIZED".clone(), status: 401u16, message: "Unauthorized".clone() },
+        api_key_error_spec("USER_NOT_MEMBER_OF_ORGANIZATION", 403u16),
+    ]
+    let list_errors: Vec<ErrorSpec> = [
+        api_key_error_spec("INSUFFICIENT_API_KEY_PERMISSIONS", 403u16),
+        api_key_error_spec("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND", 400u16),
+        api_key_error_spec("ORGANIZATION_PLUGIN_REQUIRED", 500u16),
+        ErrorSpec { code: "UNAUTHORIZED".clone(), status: 401u16, message: "Unauthorized".clone() },
+        api_key_error_spec("USER_NOT_MEMBER_OF_ORGANIZATION", 403u16),
+    ]
+    let update_errors: Vec<ErrorSpec> = [
+        api_key_error_spec("EXPIRES_IN_IS_TOO_LARGE", 400u16),
+        api_key_error_spec("EXPIRES_IN_IS_TOO_SMALL", 400u16),
+        api_key_error_spec("INSUFFICIENT_API_KEY_PERMISSIONS", 403u16),
+        api_key_error_spec("INVALID_METADATA_TYPE", 400u16),
+        api_key_error_spec("INVALID_NAME_LENGTH", 400u16),
+        api_key_error_spec("KEY_DISABLED_EXPIRATION", 400u16),
+        api_key_error_spec("KEY_NOT_FOUND", 404u16),
+        api_key_error_spec("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND", 400u16),
+        api_key_error_spec("NO_VALUES_TO_UPDATE", 400u16),
+        api_key_error_spec("ORGANIZATION_PLUGIN_REQUIRED", 500u16),
+        api_key_error_spec("REFILL_AMOUNT_AND_INTERVAL_REQUIRED", 400u16),
+        api_key_error_spec("REFILL_INTERVAL_AND_AMOUNT_REQUIRED", 400u16),
+        api_key_error_spec("SERVER_ONLY_PROPERTY", 400u16),
+        api_key_error_spec("UNAUTHORIZED_SESSION", 401u16),
+        api_key_error_spec("USER_NOT_MEMBER_OF_ORGANIZATION", 403u16),
+    ]
+    let verify_errors: Vec<ErrorSpec> = [
+        api_key_error_spec("FAILED_TO_UPDATE_API_KEY", 500u16),
+        api_key_error_spec("INVALID_API_KEY", 401u16),
+        api_key_error_spec("KEY_DISABLED", 401u16),
+        api_key_error_spec("KEY_EXPIRED", 401u16),
+        api_key_error_spec("KEY_NOT_FOUND", 401u16),
+        api_key_error_spec("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND", 400u16),
+        api_key_error_spec("RATE_LIMITED", 429u16),
+        api_key_error_spec("USAGE_EXCEEDED", 429u16),
+    ]
+    let create_op: Operation = Operation {
+        id: "createApiKey".clone(),
+        method: .Post,
+        path: "/api-key/create".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "ApiKeyCreateInput".clone(),
+        output_type: "ApiKeyRecord".clone(),
+        handler: .Builtin,
+        errors: create_errors,
+        ..Operation.default("createApiKey", .Post, "/api-key/create")
+    }
+    let verify_op: Operation = Operation {
+        id: "verifyApiKey".clone(),
+        method: .Post,
+        path: "".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "ApiKeyVerifyInput".clone(),
+        output_type: "ApiKeyVerifyOutput".clone(),
+        handler: .Builtin,
+        errors: verify_errors,
+        ..Operation.default("verifyApiKey", .Post, "")
+    }
+    let get_op: Operation = Operation {
+        id: "getApiKey".clone(),
+        method: .Get,
+        path: "/api-key/get".clone(),
+        visibility: .Public,
+        policy: .Session,
+        input_type: "ApiKeyGetInput".clone(),
+        output_type: "ApiKeyRecord".clone(),
+        handler: .Builtin,
+        errors: get_errors,
+        ..Operation.default("getApiKey", .Get, "/api-key/get")
+    }
+    let list_op: Operation = Operation {
+        id: "listApiKeys".clone(),
+        method: .Get,
+        path: "/api-key/list".clone(),
+        visibility: .Public,
+        policy: .Session,
+        input_type: "ApiKeyListInput".clone(),
+        output_type: "ApiKeyListOutput".clone(),
+        handler: .Builtin,
+        errors: list_errors,
+        ..Operation.default("listApiKeys", .Get, "/api-key/list")
+    }
+    let update_op: Operation = Operation {
+        id: "updateApiKey".clone(),
+        method: .Post,
+        path: "/api-key/update".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "ApiKeyUpdateInput".clone(),
+        output_type: "ApiKeyRecord".clone(),
+        handler: .Builtin,
+        errors: update_errors,
+        ..Operation.default("updateApiKey", .Post, "/api-key/update")
+    }
+    let delete_op: Operation = Operation {
+        id: "deleteApiKey".clone(),
+        method: .Post,
+        path: "/api-key/delete".clone(),
+        visibility: .Public,
+        policy: .Session,
+        input_type: "ApiKeyDeleteInput".clone(),
+        output_type: "ApiKeyDeleteOutput".clone(),
+        handler: .Builtin,
+        errors: delete_errors,
+        ..Operation.default("deleteApiKey", .Post, "/api-key/delete")
+    }
+    let delete_expired_op: Operation = Operation {
+        id: "deleteAllExpiredApiKeys".clone(),
+        method: .Post,
+        path: "".clone(),
+        visibility: .Private,
+        policy: .Trusted,
+        input_type: "ApiKeyDeleteAllExpiredInput".clone(),
+        output_type: "ApiKeyDeleteAllExpiredOutput".clone(),
+        handler: .Builtin,
+        ..Operation.default("deleteAllExpiredApiKeys", .Post, "")
+    }
+    let resolved: ResolvedModel = match resolved_model(config.clone(), "apikey".clone()) {
+        .Some(value) => value,
+        .None => fail api_key_error(
+            400u16,
+            "invalid_feature".clone(),
+            "api_key model is unavailable".clone(),
+        ),
+    }
+    let schema_fields: Vec<SchemaField> = Vec.new<SchemaField>()
+    for field in resolved.fields.clone() {
+        schema_fields.push(SchemaField {
+            name: field.column.clone(),
+            data_type: api_key_schema_type(field.field_type),
+            nullable: field.nullable,
+        })
+    }
+    let schema_exts: Vec<SchemaExtension> = [
+        SchemaExtension {
+            table: resolved.table.clone(),
+            fields: schema_fields,
+        },
+    ]
+    Feature {
+        name: "api_key".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        schema_extensions: schema_exts,
+        public_types: api_key_public_types(),
+        operations: [
+            create_op,
+            verify_op,
+            get_op,
+            list_op,
+            update_op,
+            delete_op,
+            delete_expired_op,
+        ],
+        ..Feature.new("api_key")
+    }
+}

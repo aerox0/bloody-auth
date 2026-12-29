@@ -1,0 +1,3425 @@
+namespace bloody_auth
+
+// Passkey feature implementing the pinned Better Auth v1.7.31
+// `@better-auth/passkey` plugin: registration/authentication option
+// generation, WebAuthn registration/authentication verification, challenge
+// cookie + verification row lifecycle, passkey CRUD with ownership checks,
+// conditional mapped schema and typed declarative options.
+
+pub const PASSKEY_ERR_ORIGIN_NOT_CONFIGURED: str =
+    "Passkey origin is not configured. Set the `origin` option of the passkey plugin or configure `baseURL`."
+pub const PASSKEY_ERR_CHALLENGE_NOT_FOUND: str = "Challenge not found"
+pub const PASSKEY_ERR_NOT_ALLOWED_REGISTER: str =
+    "You are not allowed to register this passkey"
+pub const PASSKEY_ERR_FAILED_VERIFY_REGISTRATION: str =
+    "Failed to verify registration"
+pub const PASSKEY_ERR_PASSKEY_NOT_FOUND: str = "Passkey not found"
+pub const PASSKEY_ERR_AUTHENTICATION_FAILED: str = "Authentication failed"
+pub const PASSKEY_ERR_UNABLE_CREATE_SESSION: str = "Unable to create session"
+pub const PASSKEY_ERR_USER_NOT_FOUND: str = "User not found"
+pub const PASSKEY_ERR_FAILED_UPDATE_PASSKEY: str = "Failed to update passkey"
+pub const PASSKEY_ERR_SESSION_REQUIRED: str =
+    "Passkey registration requires an authenticated session"
+pub const PASSKEY_ERR_RESOLVE_USER_REQUIRED: str =
+    "Passkey registration requires either an authenticated session or a resolveUser callback when requireSession is false"
+pub const PASSKEY_ERR_RESOLVED_USER_INVALID: str = "Resolved user is invalid"
+
+@derive(sql.Row, Eq)
+pub struct PasskeyRow {
+    @sql.Row(column: "id") pub id: str,
+    @sql.Row(column: "name") pub name: Option<str>,
+    @sql.Row(column: "publicKey") pub public_key: str,
+    @sql.Row(column: "userId") pub user_id: str,
+    @sql.Row(column: "credentialID") pub credential_id: str,
+    @sql.Row(column: "counter") pub counter: i64,
+    @sql.Row(column: "deviceType") pub device_type: str,
+    @sql.Row(column: "backedUp") pub backed_up: bool,
+    @sql.Row(column: "transports") pub transports: Option<str>,
+    @sql.Row(column: "createdAt") pub created_at: Option<str>,
+    @sql.Row(column: "aaguid") pub aaguid: Option<str>,
+}
+
+@derive(std.Json, Eq)
+priv struct PasskeyMessageOutput {
+    pub message: str,
+}
+
+@derive(Eq)
+priv struct PasskeyResolvedUser {
+    pub id: str,
+    pub name: str,
+    pub display_name: Option<str>,
+}
+
+@derive(Eq)
+priv struct PasskeyPersistOutcome {
+    pub passkey: PasskeyRow,
+    pub session: Option<Session>,
+    pub user: Option<User>,
+}
+
+priv fn passkey_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else if status == 401u16 || status == 403u16 {
+        .Unsupported
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+priv fn passkey_storage_error() -> AuthError {
+    passkey_error(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())
+}
+
+priv fn passkey_internal_error(message: str) -> AuthError {
+    passkey_error(500u16, "INTERNAL_SERVER_ERROR".clone(), message)
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn passkey_json_parse(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        _ => Option.None,
+    };
+    parsed
+}
+
+priv fn passkey_json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(view) => Option.Some(view.to_owned()),
+        .None => Option.None,
+    }
+}
+
+priv fn passkey_json_str(obj: std.json.Value, key: str) -> Option<str> {
+    match passkey_json_field(obj, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn passkey_json_kind(value: Option<std.json.Value>) -> str {
+    match value {
+        .None => "undefined".clone(),
+        .Some(.Null) => "null".clone(),
+        .Some(.Str { .. }) => "string".clone(),
+        .Some(.Bool { .. }) => "boolean".clone(),
+        .Some(.Number { .. }) => "number".clone(),
+        .Some(.List { .. }) => "array".clone(),
+        .Some(.Object { .. }) => "object".clone(),
+    }
+}
+
+priv fn passkey_json_object_set(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+    key: str,
+    value: std.json.Value,
+) -> (Vec<str>, Vec<std.json.Value>) {
+    let out_keys: Vec<str> = Vec.with_capacity<str>(keys.len() + 1u64)
+    let out_values: Vec<std.json.Value> =
+        Vec.with_capacity<std.json.Value>(values.len() + 1u64)
+    let mut_found: bool = false
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == key {
+            out_keys.push(keys[i].clone())
+            out_values.push(value.clone())
+            mut_found = true
+        } else {
+            out_keys.push(keys[i].clone())
+            out_values.push(values[i].clone())
+        }
+        i += 1u64
+    }
+    if !mut_found {
+        out_keys.push(key.clone())
+        out_values.push(value.clone())
+    }
+    (out_keys, out_values)
+}
+
+priv fn passkey_json_entries(
+    value: std.json.Value,
+) -> Option<(Vec<str>, Vec<std.json.Value>)> {
+    match value {
+        .Object { keys, values } => {
+            let out_keys: Vec<str> = Vec.with_capacity<str>(keys.len())
+            let out_values: Vec<std.json.Value> =
+                Vec.with_capacity<std.json.Value>(values.len())
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(values[i].clone())
+                i += 1u64
+            }
+            Option.Some((out_keys, out_values))
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn passkey_json_object(
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+) -> std.json.Value {
+    let kbuf: buf<str> = std.buf.new<str>()
+    let vbuf: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        std.buf.push(mut kbuf, keys[i].clone())
+        std.buf.push(mut vbuf, values[i].clone())
+        i += 1u64
+    }
+    .Object { keys: kbuf, values: vbuf }
+}
+
+priv fn passkey_ascii_lower(text: str) -> str {
+    credential_ascii_lower(text)
+}
+
+priv fn passkey_trim(text: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = text.len
+    while start < end && passkey_is_ws(text.byte(start)) {
+        start += 1u64
+    }
+    while end > start && passkey_is_ws(text.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if start == 0u64 && end == text.len {
+        text.clone()
+    } else {
+        text[start..end].clone()
+    }
+}
+
+priv fn passkey_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+// ---------------------------------------------------------------------------
+// Random / time helpers
+// ---------------------------------------------------------------------------
+
+priv fn passkey_random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(count)?
+    } catch {
+        _ => fail passkey_internal_error("secure randomness unavailable".clone()),
+    };
+    if bytes.len() != count {
+        fail passkey_internal_error("secure randomness unavailable".clone())
+    }
+    bytes
+}
+
+priv fn passkey_random_string(
+    length: u64,
+    alphabet: str,
+) -> str needs { std.sys.Random } fails { AuthError } {
+    if length == 0u64 || alphabet.len() == 0u64 {
+        return "".clone()
+    }
+    let set_len: u64 = alphabet.len()
+    let max_valid: u64 = (256u64 / set_len) * set_len
+    let out: str = ""
+    while out.len() < length {
+        let chunk: Vec<u8> = passkey_random_bytes(64u64)?
+        for b in chunk {
+            if out.len() >= length {
+                break
+            }
+            let value: u64 = b.to_u64()
+            if value < max_valid {
+                let idx: u64 = value % set_len
+                std.text.push_byte(mut out, alphabet.byte(idx))
+            }
+        }
+    }
+    out
+}
+
+priv fn passkey_challenge_token() -> str needs { std.sys.Random } fails { AuthError } {
+    passkey_random_string(
+        32u64,
+        "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_".clone(),
+    )?
+}
+
+priv fn passkey_new_user_handle() -> str needs { std.sys.Random } fails { AuthError } {
+    let raw: str = passkey_random_string(
+        32u64,
+        "abcdefghijklmnopqrstuvwxyz0123456789".clone(),
+    )?
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+priv fn passkey_challenge_bytes() -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    passkey_random_bytes(32u64)?
+}
+
+priv fn passkey_now_iso() -> str needs { std.sys.Clock } {
+    format_iso_millis(std.sys.Clock.wall())
+}
+
+priv fn passkey_expires_at() -> str needs { std.sys.Clock } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let added: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.add(now_ts, std.time.seconds(PASSKEY_CHALLENGE_MAX_AGE_SECONDS.to_i64()))?)
+    } catch {
+        _ => Option.None,
+    };
+    match added {
+        .Some(ts) => format_iso_millis(ts),
+        .None => format_iso_millis(now_ts),
+    }
+}
+
+priv fn passkey_url_origin(url: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(url)?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => {
+            let origin: str = value.origin()
+            if origin == "null" || origin.is_empty() {
+                Option.None
+            } else {
+                Option.Some(origin)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn passkey_url_hostname(url: str) -> Option<str> {
+    let origin: str = match passkey_url_origin(url) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let scheme_end: Option<u64> = try {
+        Option.Some(origin.find("://")?)
+    } catch {
+        _ => Option.None,
+    };
+    let start: u64 = match scheme_end {
+        .Some(value) => value + 3u64,
+        .None => return Option.None,
+    };
+    if start >= origin.len {
+        return Option.None
+    }
+    let mut_end: u64 = origin.len
+    if origin.byte(start) == 91u8 {
+        let mut_i: u64 = start
+        while mut_i < origin.len {
+            if origin.byte(mut_i) == 93u8 {
+                mut_end = mut_i + 1u64
+                break
+            }
+            mut_i += 1u64
+        }
+    } else {
+        let mut_i: u64 = start
+        while mut_i < origin.len {
+            let b: u8 = origin.byte(mut_i)
+            if b == 58u8 || b == 47u8 {
+                mut_end = mut_i
+                break
+            }
+            mut_i += 1u64
+        }
+    }
+    if mut_end <= start {
+        return Option.None
+    }
+    Option.Some(passkey_ascii_lower(origin[start..mut_end].clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+priv fn passkey_table(config: Config) -> str {
+    qualified_table(config, "passkey".clone())
+}
+
+priv fn passkey_col(config: Config, canonical: str, fallback: str) -> str {
+    match model_column(config, "passkey".clone(), canonical.clone()) {
+        .Some(column) => column,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn passkey_select_list(config: Config) -> str {
+    canonical_select_list(config, "passkey".clone())
+}
+
+pub fn passkey_find_by_id(
+    config: Config,
+    id: str,
+) -> Option<PasskeyRow> needs { sql.Db } fails { AuthError } {
+    let id_col: str = passkey_col(config.clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "passkey".clone(), "id".clone(), id)?
+    let statement: str =
+        "SELECT ${passkey_select_list(config.clone())} FROM ${passkey_table(config.clone())} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let result: Result<Option<PasskeyRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<PasskeyRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail passkey_storage_error(),
+    }
+}
+
+pub fn passkey_find_by_credential(
+    config: Config,
+    credential_id: str,
+) -> Option<PasskeyRow> needs { sql.Db } fails { AuthError } {
+    let col: str = passkey_col(
+        config.clone(),
+        "credentialID".clone(),
+        "credentialID".clone(),
+    )
+    let bind: sql.Val =
+        bind_field_text(config.clone(), "passkey".clone(), "credentialID".clone(), credential_id)?
+    let statement: str =
+        "SELECT ${passkey_select_list(config.clone())} FROM ${passkey_table(config.clone())} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let result: Result<Option<PasskeyRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<PasskeyRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(value) => value,
+        .Err(_) => fail passkey_storage_error(),
+    }
+}
+
+pub fn passkey_list_by_user(
+    config: Config,
+    user_id: str,
+) -> Vec<PasskeyRow> needs { sql.Db } fails { AuthError } {
+    let col: str = passkey_col(config.clone(), "userId".clone(), "userId".clone())
+    let bind: sql.Val =
+        bind_field_text(config.clone(), "passkey".clone(), "userId".clone(), user_id)?
+    let statement: str =
+        "SELECT ${passkey_select_list(config.clone())} FROM ${passkey_table(config.clone())} WHERE ${quote_ident(col)} = ?"
+    let result: Result<Vec<PasskeyRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<PasskeyRow>(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail passkey_storage_error(),
+    }
+}
+
+priv fn passkey_row_json(row: PasskeyRow) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let mut_first: bool = first
+    mut_first = json_object_entry(mut out, mut_first, "id".clone(), json_quote(row.id.clone()))
+    match row.name.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(mut out, mut_first, "name".clone(), json_quote(value))
+        },
+        .None => {
+            mut_first = json_object_entry(mut out, mut_first, "name".clone(), "null".clone())
+        },
+    }
+    mut_first = json_object_entry(mut out, mut_first, "publicKey".clone(), json_quote(row.public_key.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "userId".clone(), json_quote(row.user_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "credentialID".clone(), json_quote(row.credential_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "counter".clone(), std.text.show(row.counter))
+    mut_first = json_object_entry(mut out, mut_first, "deviceType".clone(), json_quote(row.device_type.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "backedUp".clone(), if row.backed_up { "true".clone() } else { "false".clone() })
+    match row.transports.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(mut out, mut_first, "transports".clone(), json_quote(value))
+        },
+        .None => {
+            mut_first = json_object_entry(mut out, mut_first, "transports".clone(), "null".clone())
+        },
+    }
+    match row.created_at.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), json_quote(normalize_iso_millis(value)))
+        },
+        .None => {
+            mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), "null".clone())
+        },
+    }
+    match row.aaguid.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(mut out, mut_first, "aaguid".clone(), json_quote(value))
+        },
+        .None => {
+            mut_first = json_object_entry(mut out, mut_first, "aaguid".clone(), "null".clone())
+        },
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+priv fn passkey_insert_row(
+    config: Config,
+    name: Option<str>,
+    public_key: str,
+    user_id: str,
+    credential_id: str,
+    counter: i64,
+    device_type: str,
+    backed_up: bool,
+    transports: str,
+    created_at: str,
+    aaguid: str,
+) -> PasskeyRow needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> = explicit_insert_id(config.clone(), "passkey".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let id_text: str = match explicit_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let out: str = "{"
+    let first: bool = true
+    let mut_first: bool = first
+    if include_id {
+        mut_first = json_object_entry(mut out, mut_first, "id".clone(), json_quote(id_text.clone()))
+    }
+    match name.clone() {
+        .Some(value) => {
+            mut_first = json_object_entry(mut out, mut_first, "name".clone(), json_quote(value))
+        },
+        .None => {
+            mut_first = json_object_entry(mut out, mut_first, "name".clone(), "null".clone())
+        },
+    }
+    mut_first = json_object_entry(mut out, mut_first, "publicKey".clone(), json_quote(public_key.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "userId".clone(), json_quote(user_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "credentialID".clone(), json_quote(credential_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "counter".clone(), std.text.show(counter))
+    mut_first = json_object_entry(mut out, mut_first, "deviceType".clone(), json_quote(device_type.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "backedUp".clone(), if backed_up { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "transports".clone(), json_quote(transports.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), json_quote(created_at.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "aaguid".clone(), json_quote(aaguid.clone()))
+    out.push("}")
+    let _ = mut_first
+    let create_json: str =
+        project_create_row(out, "passkey".clone(), config.clone())?
+    let (statement, params) = build_insert(
+        config.clone(),
+        "passkey".clone(),
+        create_json,
+        include_id,
+    )?
+    let id_col: str = passkey_col(config.clone(), "id".clone(), "id".clone())
+    let inserted_id: str = match explicit_id {
+        .Some(id) => {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, params.view_of())?)
+            } catch {
+                _ => Result.Err(sql.Error.Internal),
+            };
+            match result {
+                .Ok(changes) => if changes != 1i64 {
+                    fail passkey_storage_error()
+                } else {
+                    id
+                },
+                .Err(_) => fail passkey_storage_error(),
+            }
+        },
+        .None => {
+            let returning: str =
+                "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+            let result: Result<Option<IdRow>, sql.Error> = try {
+                Result.Ok(sql.returning_opt<IdRow>(returning, params.view_of())?)
+            } catch {
+                _ => Result.Err(sql.Error.Internal),
+            };
+            match result {
+                .Ok(.Some(row)) => row.id.clone(),
+                _ => fail passkey_storage_error(),
+            }
+        },
+    };
+    PasskeyRow {
+        id: inserted_id,
+        name: name.clone(),
+        public_key: public_key.clone(),
+        user_id: user_id.clone(),
+        credential_id: credential_id.clone(),
+        counter: counter,
+        device_type: device_type.clone(),
+        backed_up: backed_up,
+        transports: Option.Some(transports.clone()),
+        created_at: Option.Some(created_at.clone()),
+        aaguid: Option.Some(aaguid.clone()),
+    }
+}
+
+priv fn passkey_update_counter(
+    config: Config,
+    id: str,
+    counter: i64,
+) -> () needs { sql.Db } fails { AuthError } {
+    let bind: sql.Val = bind_field_text(config.clone(), "passkey".clone(), "id".clone(), id)?
+    let supplied: str = "{\"counter\":${std.text.show(counter)}}"
+    let _ = update_model_row(config, "passkey".clone(), supplied, "id".clone(), bind)?
+}
+
+priv fn passkey_update_name(
+    config: Config,
+    id: str,
+    name: str,
+) -> Option<PasskeyRow> needs { sql.Db } fails { AuthError } {
+    let bind: sql.Val = bind_field_text(config.clone(), "passkey".clone(), "id".clone(), id.clone())?
+    let supplied: str = "{\"name\":${json_quote(name)}}"
+    let changes: i64 =
+        update_model_row(config.clone(), "passkey".clone(), supplied, "id".clone(), bind)?
+    if changes != 1i64 {
+        return Option.None
+    }
+    passkey_find_by_id(config, id)?
+}
+
+priv fn passkey_delete_row(
+    config: Config,
+    id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let table: str = passkey_table(config.clone())
+    let id_col: str = passkey_col(config.clone(), "id".clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "passkey".clone(), "id".clone(), id)?
+    let statement: str =
+        "DELETE FROM ${table} WHERE ${quote_ident(id_col)} = ?"
+    let result: Result<i64, sql.Error> = try {
+        Result.Ok(sql.exec(statement, [bind])?)
+    } catch {
+        _ => Result.Err(sql.Error.Internal),
+    };
+    match result {
+        .Ok(_) => (),
+        .Err(_) => fail passkey_storage_error(),
+    }
+}
+
+priv fn passkey_user_insert(
+    config: Config,
+    name: str,
+    email: str,
+) -> Option<User> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+    let explicit_id: Option<str> = explicit_insert_id(config.clone(), "user".clone())?
+    let include_id: bool = explicit_id is Option.Some { .. }
+    let id_text: str = match explicit_id.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let now: str = passkey_now_iso()
+    let out: str = "{"
+    let first: bool = true
+    let mut_first: bool = first
+    if include_id {
+        mut_first = json_object_entry(mut out, mut_first, "id".clone(), json_quote(id_text.clone()))
+    }
+    mut_first = json_object_entry(mut out, mut_first, "name".clone(), json_quote(name.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "email".clone(), json_quote(passkey_ascii_lower(email.clone())))
+    mut_first = json_object_entry(mut out, mut_first, "emailVerified".clone(), "false".clone())
+    mut_first = json_object_entry(mut out, mut_first, "image".clone(), "null".clone())
+    mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), json_quote(now.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "updatedAt".clone(), json_quote(now.clone()))
+    out.push("}")
+    let _ = mut_first
+    let create_json: str = project_create_row(out, "user".clone(), config.clone())?
+    let (statement, params) = build_insert(
+        config.clone(),
+        "user".clone(),
+        create_json,
+        include_id,
+    )?
+    let id_col: str = match model_column(config.clone(), "user".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    };
+    let inserted_id: str = match explicit_id {
+        .Some(id) => {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(statement, params.view_of())?)
+            } catch {
+                _ => Result.Err(sql.Error.Internal),
+            };
+            match result {
+                .Ok(changes) => if changes != 1i64 {
+                    fail passkey_storage_error()
+                } else {
+                    id
+                },
+                .Err(_) => fail passkey_storage_error(),
+            }
+        },
+        .None => {
+            let returning: str =
+                "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+            let result: Result<Option<IdRow>, sql.Error> = try {
+                Result.Ok(sql.returning_opt<IdRow>(returning, params.view_of())?)
+            } catch {
+                _ => Result.Err(sql.Error.Internal),
+            };
+            match result {
+                .Ok(.Some(row)) => row.id.clone(),
+                _ => fail passkey_storage_error(),
+            }
+        },
+    };
+    Option.Some(User {
+        id: inserted_id,
+        name: name.clone(),
+        email: passkey_ascii_lower(email),
+        email_verified: false,
+        image: Option.None,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Cookie / challenge helpers
+// ---------------------------------------------------------------------------
+
+priv fn passkey_cookie_raw_name(config: Config) -> str {
+    auth_cookie_raw_name(
+        config.cookies.clone(),
+        config.passkey.challenge_cookie_name.clone(),
+    )
+}
+
+priv fn passkey_cookie_full_name(config: Config) -> str {
+    "${config.cookies.secure_prefix}${passkey_cookie_raw_name(config)}"
+}
+
+priv fn passkey_cookie_attrs(config: Config) -> CookieAttributes {
+    CookieAttributes {
+        max_age: Option.Some(PASSKEY_CHALLENGE_MAX_AGE_SECONDS),
+        ..config.cookies.state_attributes.clone()
+    }
+}
+
+priv fn passkey_set_challenge_cookie(
+    config: Config,
+    token: str,
+) -> Vec<Header> fails { AuthError } {
+    let settings: CookieSettings = config.cookies.clone()
+    let signed: str = sign_cookie(token, settings.secret.clone())
+    let header: Header = serialize_cookie_header(
+        settings,
+        passkey_cookie_raw_name(config.clone()),
+        signed,
+        passkey_cookie_attrs(config),
+    )?
+    let headers: Vec<Header> = Vec.new<Header>()
+    headers.push(header)
+    headers
+}
+
+priv fn passkey_read_challenge_cookie(
+    config: Config,
+    call: Call,
+) -> Option<str> {
+    let wire: str = match call.cookie {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let full_name: str = passkey_cookie_full_name(config.clone())
+    match cookie_value(wire, full_name) {
+        .Some(raw) => read_signed(raw, config.cookies.secret.clone()),
+        .None => Option.None,
+    }
+}
+
+priv fn passkey_create_verification(
+    config: Config,
+    token: str,
+    value_json: str,
+) -> Option<Verification> needs {
+    sql.Db,
+    VerificationHooks,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    let row: Verification = Verification {
+        id: "".clone(),
+        identifier: token.clone(),
+        value: value_json.clone(),
+        expires_at: passkey_expires_at(),
+        created_at: "".clone(),
+        updated_at: "".clone(),
+    }
+    save_verification_with_config(config, row)?
+}
+
+priv fn passkey_prepend_headers(move reply: Reply, headers: Vec<Header>) -> Reply {
+    if headers.len() == 0u64 {
+        return reply
+    }
+    let out: Vec<Header> = Vec.new<Header>()
+    for header in headers {
+        out.push(header.clone())
+    }
+    for header in reply.headers {
+        out.push(header.clone())
+    }
+    reply.headers = out
+    reply
+}
+
+// ---------------------------------------------------------------------------
+// Config / origin / query helpers
+// ---------------------------------------------------------------------------
+
+priv fn passkey_rp_id(config: Config) -> str {
+    match config.passkey.rp_id.clone() {
+        .Some(value) => value,
+        .None => match passkey_url_hostname(config.origin.clone()) {
+            .Some(value) => value,
+            .None => "localhost".clone(),
+        },
+    }
+}
+
+priv fn passkey_rp_name(config: Config) -> str {
+    match config.passkey.rp_name.clone() {
+        .Some(value) => value,
+        .None => "Better Auth".clone(),
+    }
+}
+
+priv fn passkey_trusted_origin_exact(config: Config, origin: str) -> bool {
+    if config.origin == origin {
+        return true
+    }
+    for entry in config.trusted_origins {
+        if entry == origin {
+            return true
+        }
+    }
+    false
+}
+
+priv fn passkey_reported_origin(client_data_json: Option<str>) -> Option<str> {
+    let encoded: str = match client_data_json {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let bytes: Vec<u8> = match passkey_b64url_decode(encoded) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let text: str = try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        _ => return Option.None,
+    };
+    let parsed: Option<std.json.Value> = passkey_json_parse(text)
+    match parsed {
+        .Some(value) if value is .Object { .. } => passkey_json_str(value, "origin".clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn passkey_b64url_decode(text: str) -> Option<Vec<u8>> {
+    let trimmed: str = text.replace("=".clone(), "".clone())
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let raw: Vec<u8> = std.bytes.of_str(trimmed)
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+priv fn passkey_expected_origins(
+    config: Config,
+    client_data_json: Option<str>,
+) -> Option<Vec<str>> {
+    match config.passkey.origin.clone() {
+        .Configured { origins } => {
+            let out: Vec<str> = Vec.new<str>()
+            for origin in origins {
+                if !origin.is_empty() {
+                    out.push(origin.clone())
+                }
+            }
+            if out.len() == 0u64 {
+                Option.None
+            } else {
+                Option.Some(out)
+            }
+        },
+        .Derived => {
+            let base_origins: Vec<str> = Vec.new<str>()
+            match passkey_url_origin(config.origin.clone()) {
+                .Some(origin) => base_origins.push(origin),
+                .None => (),
+            }
+            if base_origins.len() == 0u64 {
+                return Option.None
+            }
+            let reported: Option<str> =
+                passkey_reported_origin(client_data_json)
+            match reported {
+                .Some(origin) => {
+                    let mut_in_base: bool = false
+                    for base in base_origins.clone() {
+                        if base == origin {
+                            mut_in_base = true
+                        }
+                    }
+                    if mut_in_base || !passkey_trusted_origin_exact(config, origin.clone()) {
+                        Option.Some(base_origins)
+                    } else {
+                        let out: Vec<str> = Vec.new<str>()
+                        for base in base_origins {
+                            out.push(base.clone())
+                        }
+                        out.push(origin)
+                        Option.Some(out)
+                    }
+                },
+                .None => Option.Some(base_origins),
+            }
+        },
+    }
+}
+
+priv fn passkey_query_value(call: Call, name: str) -> Option<std.json.Value> {
+    let query: str = call.query.clone()
+    let mut_found: Option<std.json.Value> = Option.None
+    if !query.is_empty() {
+        for part in query.split("&") {
+            if !part.is_empty() {
+                let pair: Vec<str> = part.splitn("=", 2u64)
+                let key: str = decode_form(pair[0u64].clone())
+                if key == name {
+                    let raw: str = if pair.len() > 1u64 {
+                        pair[1u64].clone()
+                    } else {
+                        "".clone()
+                    };
+                    mut_found = Option.Some(std.json.Value.Str { value: decode_form(raw) })
+                }
+            }
+        }
+    }
+    if mut_found is Option.Some { .. } {
+        return mut_found
+    }
+    if call.context.trusted && !call.input.is_empty() {
+        match passkey_json_parse(call.input.clone()) {
+            .Some(root) if root is .Object { .. } => passkey_json_field(root, name),
+            _ => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+priv fn passkey_generate_query(call: Call) -> Result<(Option<str>, Option<str>, Option<str>), Reply> {
+    let attachment_value: Option<std.json.Value> =
+        passkey_query_value(call.clone(), "authenticatorAttachment".clone())
+    let name_value: Option<std.json.Value> =
+        passkey_query_value(call.clone(), "name".clone())
+    let context_value: Option<std.json.Value> =
+        passkey_query_value(call.clone(), "context".clone())
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let mut_attachment: Option<str> = Option.None
+    match attachment_value {
+        .None => (),
+        .Some(.Str { value }) => {
+            if value != "platform" && value != "cross-platform" {
+                mut_errors.push(
+                    "[query.authenticatorAttachment] Invalid option: expected one of \"platform\"|\"cross-platform\"".clone(),
+                )
+            } else {
+                mut_attachment = Option.Some(value)
+            }
+        },
+        .Some(_) => mut_errors.push(
+            "[query.authenticatorAttachment] Invalid option: expected one of \"platform\"|\"cross-platform\"".clone(),
+        ),
+    }
+    let mut_name: Option<str> = Option.None
+    match name_value {
+        .None => (),
+        .Some(.Str { value }) => mut_name = Option.Some(value),
+        .Some(_) => mut_errors.push(
+            "[query.name] Invalid input: expected string, received number".clone(),
+        ),
+    }
+    let mut_context: Option<str> = Option.None
+    match context_value {
+        .None => (),
+        .Some(.Str { value }) => mut_context = Option.Some(value),
+        .Some(_) => mut_errors.push(
+            "[query.context] Invalid input: expected string, received number".clone(),
+        ),
+    }
+    if mut_errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(mut_errors),
+        ))
+    }
+    Result.Ok((mut_attachment, mut_name, mut_context))
+}
+
+// ---------------------------------------------------------------------------
+// Options JSON builders
+// ---------------------------------------------------------------------------
+
+priv fn passkey_trim_padding(text: str) -> str {
+    text.replace("=".clone(), "".clone())
+}
+
+priv fn passkey_transports_array_json(transports: Option<str>) -> Option<str> {
+    let text: str = match transports {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let out: str = "["
+    let first: bool = true
+    if text.is_empty() {
+        out.push(json_quote("".clone()))
+        first = false
+    } else {
+        for part in text.split(",") {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(json_quote(part.clone()))
+        }
+    }
+    out.push("]")
+    Option.Some(out)
+}
+
+priv fn passkey_credential_descriptor_json(row: PasskeyRow) -> str {
+    let out: str = "{\"id\":${json_quote(passkey_trim_padding(row.credential_id.clone()))}"
+    match passkey_transports_array_json(row.transports.clone()) {
+        .Some(transports) => {
+            out.push(",\"transports\":")
+            out.push(transports)
+        },
+        .None => (),
+    }
+    out.push(",\"type\":\"public-key\"}")
+    out
+}
+
+priv fn passkey_registration_extensions_json(config: Config) -> str {
+    let mut_keys: Vec<str> = Vec.new<str>()
+    let mut_values: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match config.passkey.registration.extensions_json.clone() {
+        .Some(text) => match passkey_json_parse(text) {
+            .Some(value) => match passkey_json_entries(value) {
+                .Some(entries) => {
+                    mut_keys = entries.0
+                    mut_values = entries.1
+                },
+                .None => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let updated: (Vec<str>, Vec<std.json.Value>) = passkey_json_object_set(
+        mut_keys,
+        mut_values,
+        "credProps".clone(),
+        .Bool { value: true },
+    );
+    let obj: std.json.Value = passkey_json_object(updated.0, updated.1)
+    cache_json_encode_value(obj)
+}
+
+priv fn passkey_authentication_extensions_json(config: Config) -> Option<str> {
+    match config.passkey.authentication.extensions_json.clone() {
+        .Some(text) => match passkey_json_parse(text) {
+            .Some(value) if value is .Object { .. } => Option.Some(cache_json_encode_value(value)),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn passkey_build_registration_options(
+    config: Config,
+    challenge: str,
+    user_handle: str,
+    resolved: PasskeyResolvedUser,
+    query_name: Option<str>,
+    attachment: Option<str>,
+    exclude_rows: Vec<PasskeyRow>,
+) -> str {
+    let selection: PasskeyAuthenticatorSelection =
+        config.passkey.authenticator_selection.clone()
+    let resident_key: str = match selection.resident_key.clone() {
+        .Some(value) => value,
+        .None => "preferred".clone(),
+    }
+    let user_verification: str = match selection.user_verification.clone() {
+        .Some(value) => value,
+        .None => "preferred".clone(),
+    }
+    let effective_attachment: Option<str> = match attachment {
+        .Some(value) => Option.Some(value.clone()),
+        .None => selection.authenticator_attachment.clone(),
+    };
+    let user_name: str = match query_name.clone() {
+        .Some(value) => if value.is_empty() {
+            if resolved.name.is_empty() { resolved.id.clone() } else { resolved.name.clone() }
+        } else {
+            value
+        },
+        .None => if resolved.name.is_empty() { resolved.id.clone() } else { resolved.name.clone() },
+    };
+    let display_name: str = match resolved.display_name.clone() {
+        .Some(value) => if value.is_empty() {
+            if resolved.name.is_empty() { resolved.id.clone() } else { resolved.name.clone() }
+        } else {
+            value
+        },
+        .None => if resolved.name.is_empty() { resolved.id.clone() } else { resolved.name.clone() },
+    };
+    let rp_name: str = passkey_rp_name(config.clone())
+    let rp_id: str = passkey_rp_id(config.clone())
+    let mut_ids: Vec<i64> = Vec.new<i64>()
+    match config.passkey.registration.supported_algorithm_ids.clone() {
+        .Some(ids) => {
+            for id in ids {
+                mut_ids.push(id)
+            }
+        },
+        .None => {
+            for id in passkey_default_offered_algorithm_ids() {
+                mut_ids.push(id)
+            }
+        },
+    }
+    let params: str = "["
+    let mut_first: bool = true
+    for id in mut_ids {
+        if !mut_first {
+            params.push(",")
+        }
+        mut_first = false
+        params.push("{\"alg\":${std.text.show(id)},\"type\":\"public-key\"}")
+    }
+    params.push("]")
+
+    let exclude: str = "["
+    let mut_ex_first: bool = true
+    for row in exclude_rows {
+        if !mut_ex_first {
+            exclude.push(",")
+        }
+        mut_ex_first = false
+        exclude.push(passkey_credential_descriptor_json(row))
+    }
+    exclude.push("]")
+
+    let mut_selection: str = "{\"residentKey\":${json_quote(resident_key.clone())},\"userVerification\":${json_quote(user_verification)}"
+    match effective_attachment {
+        .Some(value) => {
+            mut_selection.push(",\"authenticatorAttachment\":")
+            mut_selection.push(json_quote(value))
+        },
+        .None => (),
+    }
+    mut_selection.push(",\"requireResidentKey\":")
+    mut_selection.push(if resident_key == "required" { "true".clone() } else { "false".clone() })
+    mut_selection.push("}")
+
+    let extensions: str = passkey_registration_extensions_json(config)
+    let out: str = "{"
+    let mut_out_first: bool = true
+    mut_out_first = json_object_entry(mut out, mut_out_first, "challenge".clone(), json_quote(challenge))
+    mut_out_first = json_object_entry(mut out, mut_out_first, "rp".clone(), "{\"name\":${json_quote(rp_name)},\"id\":${json_quote(rp_id)}}")
+    mut_out_first = json_object_entry(mut out, mut_out_first, "user".clone(), "{\"id\":${json_quote(user_handle)},\"name\":${json_quote(user_name)},\"displayName\":${json_quote(display_name)}}")
+    mut_out_first = json_object_entry(mut out, mut_out_first, "pubKeyCredParams".clone(), params)
+    mut_out_first = json_object_entry(mut out, mut_out_first, "timeout".clone(), "60000".clone())
+    mut_out_first = json_object_entry(mut out, mut_out_first, "attestation".clone(), "\"none\"".clone())
+    mut_out_first = json_object_entry(mut out, mut_out_first, "excludeCredentials".clone(), exclude)
+    mut_out_first = json_object_entry(mut out, mut_out_first, "authenticatorSelection".clone(), mut_selection)
+    mut_out_first = json_object_entry(mut out, mut_out_first, "extensions".clone(), extensions)
+    mut_out_first = json_object_entry(mut out, mut_out_first, "hints".clone(), "[]".clone())
+    out.push("}")
+    let _ = mut_out_first
+    out
+}
+
+priv fn passkey_build_authentication_options(
+    config: Config,
+    challenge: str,
+    allow_rows: Vec<PasskeyRow>,
+) -> str {
+    let selection: PasskeyAuthenticatorSelection =
+        config.passkey.authenticator_selection.clone()
+    let user_verification: str = match selection.user_verification.clone() {
+        .Some(value) => value,
+        .None => "preferred".clone(),
+    };
+    let rp_id: str = passkey_rp_id(config.clone())
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "rpId".clone(), json_quote(rp_id))
+    mut_first = json_object_entry(mut out, mut_first, "challenge".clone(), json_quote(challenge))
+    if allow_rows.len() > 0u64 {
+        let allow: str = "["
+        let mut_a: bool = true
+        for row in allow_rows {
+            if !mut_a {
+                allow.push(",")
+            }
+            mut_a = false
+            allow.push(passkey_credential_descriptor_json(row))
+        }
+        allow.push("]")
+        mut_first = json_object_entry(mut out, mut_first, "allowCredentials".clone(), allow)
+    }
+    mut_first = json_object_entry(mut out, mut_first, "timeout".clone(), "60000".clone())
+    mut_first = json_object_entry(mut out, mut_first, "userVerification".clone(), json_quote(user_verification))
+    match passkey_authentication_extensions_json(config) {
+        .Some(extensions) => {
+            mut_first = json_object_entry(mut out, mut_first, "extensions".clone(), extensions)
+        },
+        .None => (),
+    }
+    out.push("}")
+    let _ = mut_first
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Body validation
+// ---------------------------------------------------------------------------
+
+priv fn passkey_parse_body_root(call: Call) -> (bool, str, Option<std.json.Value>) {
+    if call.input.trim().is_empty() {
+        return (false, "undefined".clone(), Option.None)
+    }
+    match passkey_json_parse(call.input.clone()) {
+        .Some(value) => {
+            let is_object: bool = value is .Object { .. };
+            let kind: str = passkey_json_kind(Option.Some(value.clone()))
+            (is_object, kind, Option.Some(value))
+        },
+        .None => (false, "undefined".clone(), Option.None),
+    }
+}
+
+priv struct PasskeyVerifyRegistrationBody {
+    pub response: std.json.Value,
+    pub name: Option<str>,
+    pub create_session: bool,
+}
+
+priv fn passkey_validate_verify_registration_body(
+    call: Call,
+) -> Result<PasskeyVerifyRegistrationBody, Reply> {
+    let parsed: (bool, str, Option<std.json.Value>) =
+        passkey_parse_body_root(call)
+    if !parsed.0 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${parsed.1}".clone(),
+        ))
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received undefined".clone(),
+        )),
+    };
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let response_value: Option<std.json.Value> =
+        passkey_json_field(root.clone(), "response".clone())
+    let mut_response: std.json.Value = .Null
+    match response_value.clone() {
+        .None => mut_errors.push(
+            "[body.response] Invalid input: expected nonoptional, received undefined".clone(),
+        ),
+        .Some(value) => mut_response = value,
+    }
+    let name_value: Option<std.json.Value> =
+        passkey_json_field(root.clone(), "name".clone())
+    let mut_name: Option<str> = Option.None
+    match name_value.clone() {
+        .None => (),
+        .Some(.Str { value }) => {
+            let trimmed: str = passkey_trim(value)
+            if !trimmed.is_empty() {
+                mut_name = Option.Some(trimmed)
+            }
+        },
+        .Some(_) => mut_errors.push(
+            "[body.name] Invalid input: expected string, received ${passkey_json_kind(name_value)}".clone(),
+        ),
+    }
+    let create_value: Option<std.json.Value> =
+        passkey_json_field(root, "createSession".clone())
+    let mut_create_session: bool = false
+    match create_value.clone() {
+        .None => (),
+        .Some(.Bool { value }) => mut_create_session = value,
+        .Some(_) => mut_errors.push(
+            "[body.createSession] Invalid input: expected boolean, received ${passkey_json_kind(create_value)}".clone(),
+        ),
+    }
+    if mut_errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(mut_errors),
+        ))
+    }
+    Result.Ok(PasskeyVerifyRegistrationBody {
+        response: mut_response,
+        name: mut_name,
+        create_session: mut_create_session,
+    })
+}
+
+priv struct PasskeyVerifyAuthenticationBody {
+    pub response: std.json.Value,
+}
+
+priv fn passkey_validate_verify_authentication_body(
+    call: Call,
+) -> Result<PasskeyVerifyAuthenticationBody, Reply> {
+    let parsed: (bool, str, Option<std.json.Value>) =
+        passkey_parse_body_root(call)
+    if !parsed.0 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${parsed.1}".clone(),
+        ))
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received undefined".clone(),
+        )),
+    };
+    let response_value: Option<std.json.Value> =
+        passkey_json_field(root, "response".clone())
+    match response_value.clone() {
+        .None => Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body.response] Invalid input: expected record, received undefined".clone(),
+        )),
+        .Some(value) if value is .Object { .. } => Result.Ok(PasskeyVerifyAuthenticationBody {
+            response: value,
+        }),
+        .Some(_) => Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body.response] Invalid input: expected record, received ${passkey_json_kind(response_value)}".clone(),
+        )),
+    }
+}
+
+priv struct PasskeyDeleteBody {
+    pub id: str,
+}
+
+priv fn passkey_validate_delete_body(call: Call) -> Result<PasskeyDeleteBody, Reply> {
+    let parsed: (bool, str, Option<std.json.Value>) =
+        passkey_parse_body_root(call)
+    if !parsed.0 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${parsed.1}".clone(),
+        ))
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received undefined".clone(),
+        )),
+    };
+    let id_value: Option<std.json.Value> = passkey_json_field(root, "id".clone())
+    match id_value.clone() {
+        .Some(.Str { value }) => Result.Ok(PasskeyDeleteBody { id: value }),
+        _ => Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body.id] Invalid input: expected string, received ${passkey_json_kind(id_value)}".clone(),
+        )),
+    }
+}
+
+priv struct PasskeyUpdateBody {
+    pub id: str,
+    pub name: str,
+}
+
+priv fn passkey_validate_update_body(call: Call) -> Result<PasskeyUpdateBody, Reply> {
+    let parsed: (bool, str, Option<std.json.Value>) =
+        passkey_parse_body_root(call)
+    if !parsed.0 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received ${parsed.1}".clone(),
+        ))
+    }
+    let root: std.json.Value = match parsed.2 {
+        .Some(value) => value,
+        .None => return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            "[body] Invalid input: expected object, received undefined".clone(),
+        )),
+    };
+    let mut_errors: Vec<str> = Vec.new<str>()
+    let id_value: Option<std.json.Value> = passkey_json_field(root.clone(), "id".clone())
+    let mut_id: str = ""
+    match id_value.clone() {
+        .Some(.Str { value }) => mut_id = value,
+        _ => mut_errors.push(
+            "[body.id] Invalid input: expected string, received ${passkey_json_kind(id_value)}".clone(),
+        ),
+    }
+    let name_value: Option<std.json.Value> = passkey_json_field(root, "name".clone())
+    let mut_name: str = ""
+    match name_value.clone() {
+        .Some(.Str { value }) => {
+            let trimmed: str = passkey_trim(value)
+            if trimmed.is_empty() {
+                mut_errors.push(
+                    "[body.name] Too small: expected string to have >=1 characters".clone(),
+                )
+            } else {
+                mut_name = trimmed
+            }
+        },
+        _ => mut_errors.push(
+            "[body.name] Invalid input: expected string, received ${passkey_json_kind(name_value)}".clone(),
+        ),
+    }
+    if mut_errors.len() > 0u64 {
+        return Result.Err(credential_error(
+            400u16,
+            "VALIDATION_ERROR".clone(),
+            join_errors(mut_errors),
+        ))
+    }
+    Result.Ok(PasskeyUpdateBody { id: mut_id, name: mut_name })
+}
+
+// ---------------------------------------------------------------------------
+// User resolution and challenge values
+// ---------------------------------------------------------------------------
+
+priv fn passkey_user_label(user: User) -> str {
+    if !user.name.is_empty() {
+        return user.name.clone()
+    }
+    if !user.email.is_empty() {
+        return user.email.clone()
+    }
+    user.id.clone()
+}
+
+priv fn passkey_resolve_user(
+    config: Config,
+    session_opt: Option<SessionContext>,
+) -> Result<PasskeyResolvedUser, Reply> needs { sql.Db } {
+    match session_opt {
+        .Some(context) => {
+            let label: str = if !context.user.email.is_empty() {
+                context.user.email.clone()
+            } else {
+                context.user.id.clone()
+            };
+            return Result.Ok(PasskeyResolvedUser {
+                id: context.user.id.clone(),
+                name: label.clone(),
+                display_name: Option.Some(label),
+            })
+        },
+        .None => (),
+    }
+    match config.passkey.registration.resolve_user.clone() {
+        .None => Result.Err(error_reply(passkey_error(
+            400u16,
+            "RESOLVE_USER_REQUIRED".clone(),
+            PASSKEY_ERR_RESOLVE_USER_REQUIRED.clone(),
+        ))),
+        .Fixed { id, name, display_name } => {
+            if id.trim().is_empty() || name.trim().is_empty() {
+                return Result.Err(error_reply(passkey_error(
+                    400u16,
+                    "RESOLVED_USER_INVALID".clone(),
+                    PASSKEY_ERR_RESOLVED_USER_INVALID.clone(),
+                )))
+            }
+            Result.Ok(PasskeyResolvedUser {
+                id: id,
+                name: name,
+                display_name: display_name,
+            })
+        },
+        .ExistingEmail { email } => {
+            let normalized: str = passkey_ascii_lower(email)
+            let found: Result<Option<User>, AuthError> = try {
+                Result.Ok(find_user_by_email_with_config(config, normalized)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match found {
+                .Ok(.Some(user)) => {
+                    let label: str = passkey_user_label(user.clone())
+                    Result.Ok(PasskeyResolvedUser {
+                        id: user.id.clone(),
+                        name: label.clone(),
+                        display_name: Option.Some(label),
+                    })
+                },
+                _ => Result.Err(error_reply(passkey_error(
+                    400u16,
+                    "RESOLVED_USER_INVALID".clone(),
+                    PASSKEY_ERR_RESOLVED_USER_INVALID.clone(),
+                ))),
+            }
+        },
+        .ExistingId { id } => {
+            let found: Result<Option<User>, AuthError> = try {
+                Result.Ok(find_user_by_id_with_config(config, id)?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match found {
+                .Ok(.Some(user)) => {
+                    let label: str = passkey_user_label(user.clone())
+                    Result.Ok(PasskeyResolvedUser {
+                        id: user.id.clone(),
+                        name: label.clone(),
+                        display_name: Option.Some(label),
+                    })
+                },
+                _ => Result.Err(error_reply(passkey_error(
+                    400u16,
+                    "RESOLVED_USER_INVALID".clone(),
+                    PASSKEY_ERR_RESOLVED_USER_INVALID.clone(),
+                ))),
+            }
+        },
+    }
+}
+
+priv fn passkey_session_token_hash(token: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+priv fn passkey_registration_value_json(
+    config: Config,
+    require_session: bool,
+    session_opt: Option<SessionContext>,
+    challenge: str,
+    user: PasskeyResolvedUser,
+    context: Option<str>,
+) -> str {
+    let out: str = "{\"type\":\"registration\""
+    if !require_session {
+        match session_opt.clone() {
+            .Some(session_ctx) => {
+                let token_hash: str =
+                    passkey_session_token_hash(session_ctx.session.token.clone())
+                out.push(",\"registrationSource\":{\"type\":\"session\",\"tokenHash\":")
+                out.push(json_quote(token_hash))
+                out.push("}")
+            },
+            .None => {
+                out.push(",\"registrationSource\":{\"type\":\"resolver\"}")
+            },
+        }
+    }
+    out.push(",\"expectedChallenge\":")
+    out.push(json_quote(challenge))
+    out.push(",\"userData\":{\"id\":")
+    out.push(json_quote(user.id.clone()))
+    out.push(",\"name\":")
+    out.push(json_quote(user.name.clone()))
+    match user.display_name.clone() {
+        .Some(value) => {
+            out.push(",\"displayName\":")
+            out.push(json_quote(value))
+        },
+        .None => (),
+    }
+    out.push("},\"context\":")
+    match context {
+        .Some(value) => out.push(json_quote(value)),
+        .None => out.push("null".clone()),
+    }
+    out.push("}")
+    let _ = config
+    out
+}
+
+priv fn passkey_authentication_value_json(
+    challenge: str,
+    session_opt: Option<SessionContext>,
+) -> str {
+    let user_id: str = match session_opt {
+        .Some(context) => context.user.id.clone(),
+        .None => "".clone(),
+    };
+    "{\"type\":\"authentication\",\"expectedChallenge\":${json_quote(challenge)},\"userData\":{\"id\":${json_quote(user_id)}}}"
+}
+
+@derive(Eq)
+priv struct PasskeyStoredChallenge {
+    pub challenge_type: str,
+    pub expected_challenge: str,
+    pub user_id: str,
+    pub user_name: str,
+    pub user_display_name: Option<str>,
+    pub context: Option<str>,
+    pub source_type: Option<str>,
+    pub source_token_hash: Option<str>,
+}
+
+priv fn passkey_parse_stored_challenge(text: str) -> Option<PasskeyStoredChallenge> {
+    let root: std.json.Value = match passkey_json_parse(text) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    };
+    let challenge_type: str = match passkey_json_str(root.clone(), "type".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let expected_challenge: str =
+        match passkey_json_str(root.clone(), "expectedChallenge".clone()) {
+            .Some(value) => value,
+            .None => return Option.None,
+        };
+    let user_data: std.json.Value =
+        match passkey_json_field(root.clone(), "userData".clone()) {
+            .Some(value) if value is .Object { .. } => value,
+            _ => return Option.None,
+        };
+    let user_id: str = match passkey_json_str(user_data.clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let user_name: str = passkey_json_str(user_data.clone(), "name".clone()) ?? "".clone()
+    let user_display_name: Option<str> =
+        passkey_json_str(user_data, "displayName".clone())
+    let context: Option<str> = passkey_json_str(root.clone(), "context".clone())
+    let mut_source_type: Option<str> = Option.None
+    let mut_source_hash: Option<str> = Option.None
+    match passkey_json_field(root, "registrationSource".clone()) {
+        .Some(value) if value is .Object { .. } => {
+            mut_source_type = passkey_json_str(value.clone(), "type".clone())
+            mut_source_hash = passkey_json_str(value, "tokenHash".clone())
+        },
+        _ => (),
+    }
+    Option.Some(PasskeyStoredChallenge {
+        challenge_type: challenge_type,
+        expected_challenge: expected_challenge,
+        user_id: user_id,
+        user_name: user_name,
+        user_display_name: user_display_name,
+        context: context,
+        source_type: mut_source_type,
+        source_token_hash: mut_source_hash,
+    })
+}
+
+priv fn passkey_client_data_json_from_response(response_value: std.json.Value) -> Option<str> {
+    match response_value {
+        .Object { .. } => {
+            let inner: std.json.Value =
+                match passkey_json_field(response_value, "response".clone()) {
+                    .Some(value) if value is .Object { .. } => value,
+                    _ => return Option.None,
+                };
+            passkey_json_str(inner, "clientDataJSON".clone())
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn passkey_response_transports(response_value: std.json.Value) -> str {
+    let inner: std.json.Value = match passkey_json_field(response_value, "response".clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return "".clone(),
+    };
+    match passkey_json_field(inner, "transports".clone()) {
+        .Some(.List { items }) => {
+            let out: str = ""
+            let mut_first: bool = true
+            let mut_i: u64 = 0u64
+            while mut_i < items.len() {
+                match items[mut_i].clone() {
+                    .Str { value } => {
+                        if !mut_first {
+                            out.push(",")
+                        }
+                        mut_first = false
+                        out.push(value)
+                    },
+                    _ => (),
+                }
+                mut_i += 1u64
+            }
+            out
+        },
+        _ => "".clone(),
+    }
+}
+
+priv fn passkey_default_verification_algorithms() -> Vec<i64> {
+    let ids: Vec<i64> = Vec.new<i64>()
+    ids.push(-8i64)
+    ids.push(-7i64)
+    ids.push(-36i64)
+    ids.push(-37i64)
+    ids.push(-38i64)
+    ids.push(-39i64)
+    ids.push(-257i64)
+    ids.push(-258i64)
+    ids.push(-259i64)
+    ids.push(-65535i64)
+    ids
+}
+
+priv fn passkey_b64_standard_decode(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return Option.None
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        _ => Option.None,
+    };
+    decoded
+}
+
+priv fn passkey_b64_standard_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+priv fn passkey_session_json_text(config: Config, session: Session) -> Option<str> needs { sql.Db } {
+    let out: Option<str> = try {
+        Option.Some(session_json_text(config, session)?)
+    } catch {
+        _ => Option.None,
+    };
+    out
+}
+
+priv fn passkey_user_json_text(config: Config, user: User) -> Option<str> needs { sql.Db } {
+    let out: Option<str> = try {
+        Option.Some(public_user_json_text(config, user)?)
+    } catch {
+        _ => Option.None,
+    };
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handlers
+// ---------------------------------------------------------------------------
+
+pub fn passkey_generate_registration_options(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let require_session: bool =
+        config.passkey.registration.require_session
+    let query: (Option<str>, Option<str>, Option<str>) =
+        match passkey_generate_query(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let attachment: Option<str> = query.0
+    let query_name: Option<str> = query.1
+    let context_value: Option<str> = query.2
+    let session_opt: Option<SessionContext> = Option.None
+    let session_headers: Vec<Header> = Vec.new<Header>()
+    if require_session {
+        let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+            require_session_context(call.clone(), .Fresh)
+        match resolved {
+            .Ok(value) => {
+                session_opt = Option.Some(value.0)
+                session_headers = value.1
+            },
+            .Err(reply) => return reply,
+        }
+    } else {
+        let resolved: (Option<SessionContext>, Vec<Header>) =
+            resolve_session_context(call.clone(), .Session)
+        session_opt = resolved.0
+        session_headers = resolved.1
+    }
+    let resolved_user: Result<PasskeyResolvedUser, Reply> =
+        passkey_resolve_user(config.clone(), session_opt.clone())
+    let user: PasskeyResolvedUser = match resolved_user {
+        .Ok(value) => value,
+        .Err(reply) => return passkey_prepend_headers(reply, session_headers),
+    };
+    let rows_result: Result<Vec<PasskeyRow>, AuthError> = try {
+        Result.Ok(passkey_list_by_user(config.clone(), user.id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let rows: Vec<PasskeyRow> = match rows_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let challenge_bytes_result: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(passkey_challenge_bytes()?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let challenge_bytes: Vec<u8> = match challenge_bytes_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let challenge: str = std.enc.base64_str(challenge_bytes.view_of(), std.enc.Base64.UrlNoPad)
+    let handle_result: Result<str, AuthError> = try {
+        Result.Ok(passkey_new_user_handle()?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user_handle: str = match handle_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let options_json: str = passkey_build_registration_options(
+        config.clone(),
+        challenge.clone(),
+        user_handle,
+        user.clone(),
+        query_name,
+        attachment,
+        rows,
+    );
+    let token_result: Result<str, AuthError> = try {
+        Result.Ok(passkey_challenge_token()?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let token: str = match token_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let value_json: str = passkey_registration_value_json(
+        config.clone(),
+        require_session,
+        session_opt,
+        challenge,
+        user,
+        context_value,
+    );
+    let created: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(passkey_create_verification(
+            config.clone(),
+            token.clone(),
+            value_json,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match created {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    500u16,
+                    "FAILED_TO_CREATE_VERIFICATION".clone(),
+                    "Unable to create verification".clone(),
+                )),
+                session_headers,
+            )
+        },
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    }
+    let cookie_result: Result<Vec<Header>, AuthError> = try {
+        Result.Ok(passkey_set_challenge_cookie(config.clone(), token)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let cookie_headers: Vec<Header> = match cookie_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(options_json))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    let with_cookie: Reply = passkey_prepend_headers(reply, cookie_headers)
+    passkey_prepend_headers(with_cookie, session_headers)
+}
+
+pub fn passkey_generate_authentication_options(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let resolved_session: (Option<SessionContext>, Vec<Header>) =
+        resolve_session_context(call.clone(), .Session)
+    let session_opt: Option<SessionContext> = resolved_session.0
+    let session_headers: Vec<Header> = resolved_session.1
+    let rows: Vec<PasskeyRow> = Vec.new<PasskeyRow>()
+    match session_opt.clone() {
+        .Some(context) => {
+            let listed: Result<Vec<PasskeyRow>, AuthError> = try {
+                Result.Ok(passkey_list_by_user(config.clone(), context.user.id.clone())?)
+            } catch {
+                err => Result.Err(err),
+            };
+            match listed {
+                .Ok(value) => rows = value,
+                .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+            }
+        },
+        .None => (),
+    }
+    let challenge_bytes_result: Result<Vec<u8>, AuthError> = try {
+        Result.Ok(passkey_challenge_bytes()?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let challenge_bytes: Vec<u8> = match challenge_bytes_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let challenge: str = std.enc.base64_str(challenge_bytes.view_of(), std.enc.Base64.UrlNoPad)
+    let options_json: str = passkey_build_authentication_options(
+        config.clone(),
+        challenge.clone(),
+        rows,
+    );
+    let token_result: Result<str, AuthError> = try {
+        Result.Ok(passkey_challenge_token()?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let token: str = match token_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let value_json: str = passkey_authentication_value_json(
+        challenge,
+        session_opt,
+    );
+    let created: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(passkey_create_verification(
+            config.clone(),
+            token.clone(),
+            value_json,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match created {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    500u16,
+                    "FAILED_TO_CREATE_VERIFICATION".clone(),
+                    "Unable to create verification".clone(),
+                )),
+                session_headers,
+            )
+        },
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    }
+    let cookie_result: Result<Vec<Header>, AuthError> = try {
+        Result.Ok(passkey_set_challenge_cookie(config.clone(), token)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let cookie_headers: Vec<Header> = match cookie_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(options_json))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    let with_cookie: Reply = passkey_prepend_headers(reply, cookie_headers)
+    passkey_prepend_headers(with_cookie, session_headers)
+}
+
+priv fn passkey_persist_registration(
+    config: Config,
+    call: Call,
+    session_opt: Option<SessionContext>,
+    create_session: bool,
+    body_name: Option<str>,
+    user_data_id: str,
+    user_data_name: str,
+    user_data_display_name: Option<str>,
+    verification: PasskeyRegistrationResult,
+    transports: str,
+) -> PasskeyPersistOutcome needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { AuthError } {
+    let mut_target_id: str = user_data_id.clone()
+    let mut_resolved_name: Option<str> = body_name.clone()
+    let session_user_id: Option<str> = match session_opt {
+        .Some(context) => Option.Some(context.user.id.clone()),
+        .None => Option.None,
+    };
+    match config.passkey.registration.after_verification.clone() {
+        .Some(action) => {
+            if action.fail {
+                fail passkey_error(
+                    500u16,
+                    "FAILED_TO_VERIFY_REGISTRATION".clone(),
+                    PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone(),
+                )
+            }
+            let mut_created_id: Option<str> = Option.None
+            match action.create_user.clone() {
+                .Some(spec) => {
+                    let created: Result<Option<User>, AuthError> = try {
+                        Result.Ok(passkey_user_insert(
+                            config.clone(),
+                            spec.name.clone(),
+                            spec.email.clone(),
+                        )?)
+                    } catch {
+                        err => Result.Err(err),
+                    };
+                    match created {
+                        .Ok(.Some(user)) => mut_created_id = Option.Some(user.id.clone()),
+                        _ => fail passkey_error(
+                            500u16,
+                            "FAILED_TO_VERIFY_REGISTRATION".clone(),
+                            PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone(),
+                        ),
+                    }
+                },
+                .None => (),
+            }
+            match action.user_id.clone() {
+                .Some(value) => {
+                    if value.is_empty() {
+                        fail passkey_error(
+                            400u16,
+                            "RESOLVED_USER_INVALID".clone(),
+                            PASSKEY_ERR_RESOLVED_USER_INVALID.clone(),
+                        )
+                    }
+                    match session_user_id.clone() {
+                        .Some(session_id) => if session_id != value {
+                            fail passkey_error(
+                                401u16,
+                                "YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY".clone(),
+                                PASSKEY_ERR_NOT_ALLOWED_REGISTER.clone(),
+                            )
+                        },
+                        .None => (),
+                    }
+                    mut_target_id = value
+                },
+                .None => match mut_created_id {
+                    .Some(value) => mut_target_id = value,
+                    .None => (),
+                },
+            }
+            if mut_resolved_name is Option.None {
+                match action.name.clone() {
+                    .Some(value) => {
+                        let trimmed: str = passkey_trim(value)
+                        if !trimmed.is_empty() {
+                            mut_resolved_name = Option.Some(trimmed)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    if mut_target_id.is_empty() {
+        fail passkey_error(
+            400u16,
+            "RESOLVED_USER_INVALID".clone(),
+            PASSKEY_ERR_RESOLVED_USER_INVALID.clone(),
+        )
+    }
+    let _ = (user_data_name.clone(), user_data_display_name.clone());
+    let mut_user: Option<User> = Option.None
+    if create_session {
+        let found: Result<Option<User>, AuthError> = try {
+            Result.Ok(find_user_by_id_with_config(
+                config.clone(),
+                mut_target_id.clone(),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        match found {
+            .Ok(.Some(user)) => mut_user = Option.Some(user),
+            _ => fail passkey_error(
+                500u16,
+                "USER_NOT_FOUND".clone(),
+                PASSKEY_ERR_USER_NOT_FOUND.clone(),
+            ),
+        }
+    }
+    let created_at: str = passkey_now_iso()
+    let inserted_result: Result<PasskeyRow, AuthError> = try {
+        Result.Ok(passkey_insert_row(
+            config.clone(),
+            mut_resolved_name,
+            passkey_b64_standard_encode(verification.public_key.view_of()),
+            mut_target_id.clone(),
+            verification.credential_id.clone(),
+            verification.counter,
+            verification.device_type.clone(),
+            verification.backed_up,
+            transports,
+            created_at,
+            verification.aaguid.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let passkey_row: PasskeyRow = match inserted_result {
+        .Ok(value) => value,
+        .Err(err) => {
+            if err.code == "FAILED_TO_VERIFY_REGISTRATION"
+                || err.code == "RESOLVED_USER_INVALID"
+                || err.code == "USER_NOT_FOUND"
+                || err.code == "YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY"
+            {
+                fail err
+            }
+            fail passkey_error(
+                500u16,
+                "FAILED_TO_VERIFY_REGISTRATION".clone(),
+                PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone(),
+            )
+        },
+    };
+    if !create_session {
+        return PasskeyPersistOutcome {
+            passkey: passkey_row,
+            session: Option.None,
+            user: Option.None,
+        }
+    }
+    let session_result: Result<Session, AuthError> = try {
+        Result.Ok(insert_session_in_tx(
+            mut_target_id.clone(),
+            call.clone(),
+            true,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session: Session = match session_result {
+        .Ok(value) => value,
+        .Err(_) => fail passkey_error(
+            500u16,
+            "UNABLE_TO_CREATE_SESSION".clone(),
+            PASSKEY_ERR_UNABLE_CREATE_SESSION.clone(),
+        ),
+    };
+    PasskeyPersistOutcome {
+        passkey: passkey_row,
+        session: Option.Some(session),
+        user: mut_user,
+    }
+}
+
+priv fn passkey_run_persist(
+    config: Config,
+    call: Call,
+    session_opt: Option<SessionContext>,
+    create_session: bool,
+    body_name: Option<str>,
+    user_data_id: str,
+    user_data_name: str,
+    user_data_display_name: Option<str>,
+    verification: PasskeyRegistrationResult,
+    transports: str,
+) -> Result<PasskeyPersistOutcome, AuthError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if !create_session {
+        let direct: Result<PasskeyPersistOutcome, AuthError> = try {
+            Result.Ok(passkey_persist_registration(
+                config,
+                call,
+                session_opt,
+                false,
+                body_name,
+                user_data_id,
+                user_data_name,
+                user_data_display_name,
+                verification,
+                transports,
+            )?)
+        } catch {
+            AuthError { cause, status, code, message } => Result.Err(AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            }),
+        };
+        return direct
+    }
+    let attempt: Result<PasskeyPersistOutcome, AuthError> = try {
+        let outcome: PasskeyPersistOutcome =
+            sql.tx(|mut tx: sql.Tx| -> PasskeyPersistOutcome {
+                provide { sql.InTx(tx.id()) } {
+                    passkey_persist_registration(
+                        config.clone(),
+                        call.clone(),
+                        session_opt.clone(),
+                        true,
+                        body_name.clone(),
+                        user_data_id.clone(),
+                        user_data_name.clone(),
+                        user_data_display_name.clone(),
+                        verification.clone(),
+                        transports.clone(),
+                    )?
+                }
+            })?;
+        Result.Ok(outcome)
+    } catch {
+        AuthError { cause, status, code, message } => Result.Err(AuthError {
+            cause: cause,
+            status: status,
+            code: code,
+            message: message,
+        }),
+        _ => Result.Err(passkey_error(
+            500u16,
+            "FAILED_TO_VERIFY_REGISTRATION".clone(),
+            PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone(),
+        )),
+    };
+    attempt
+}
+
+pub fn passkey_verify_registration(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let body: PasskeyVerifyRegistrationBody =
+        match passkey_validate_verify_registration_body(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let require_session: bool =
+        config.passkey.registration.require_session
+    let session_opt: Option<SessionContext> = Option.None
+    let session_headers: Vec<Header> = Vec.new<Header>()
+    if require_session {
+        let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+            require_session_context(call.clone(), .Fresh)
+        match resolved {
+            .Ok(value) => {
+                session_opt = Option.Some(value.0)
+                session_headers = value.1
+            },
+            .Err(reply) => return reply,
+        }
+    }
+    let client_data_json: Option<str> =
+        passkey_client_data_json_from_response(body.response.clone())
+    let expected_origins_opt: Option<Vec<str>> =
+        passkey_expected_origins(config.clone(), client_data_json)
+    let expected_origins: Vec<str> = match expected_origins_opt {
+        .Some(value) => {
+            if value.len() == 0u64 {
+                return passkey_prepend_headers(
+                    error_reply(passkey_error(
+                        400u16,
+                        "FAILED_TO_VERIFY_REGISTRATION".clone(),
+                        PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone(),
+                    )),
+                    session_headers,
+                )
+            }
+            value
+        },
+        .None => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    500u16,
+                    "ORIGIN_NOT_CONFIGURED".clone(),
+                    PASSKEY_ERR_ORIGIN_NOT_CONFIGURED.clone(),
+                )),
+                session_headers,
+            )
+        },
+    };
+    let token: str = match passkey_read_challenge_cookie(config.clone(), call.clone()) {
+        .Some(value) => value,
+        .None => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    400u16,
+                    "CHALLENGE_NOT_FOUND".clone(),
+                    PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone(),
+                )),
+                session_headers,
+            )
+        },
+    };
+    let consumed_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(
+            config.clone(),
+            token.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let consumed: Option<Verification> = match consumed_result {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let row: Verification = match consumed {
+        .Some(value) => value,
+        .None => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    400u16,
+                    "CHALLENGE_NOT_FOUND".clone(),
+                    PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone(),
+                )),
+                session_headers,
+            )
+        },
+    };
+    let stored: PasskeyStoredChallenge =
+        match passkey_parse_stored_challenge(row.value.clone()) {
+            .Some(value) => value,
+            .None => {
+                return passkey_prepend_headers(
+                    error_reply(passkey_error(
+                        400u16,
+                        "CHALLENGE_NOT_FOUND".clone(),
+                        PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone(),
+                    )),
+                    session_headers,
+                )
+            },
+        };
+    if stored.challenge_type != "registration" {
+        return passkey_prepend_headers(
+            error_reply(passkey_error(
+                400u16,
+                "CHALLENGE_NOT_FOUND".clone(),
+                PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone(),
+            )),
+            session_headers,
+        )
+    }
+    if !require_session {
+        let resolved: (Option<SessionContext>, Vec<Header>) =
+            resolve_session_context(call.clone(), .Session)
+        session_opt = resolved.0
+        session_headers = resolved.1
+    }
+    let session_token: Option<str> = match session_opt.clone() {
+        .Some(context) => Option.Some(context.session.token.clone()),
+        .None => Option.None,
+    };
+    if !require_session {
+        let mut_source_ok: bool = false
+        match stored.source_type.clone() {
+            .Some(value) => {
+                if value == "resolver" {
+                    mut_source_ok = true
+                } else if value == "session" {
+                    match stored.source_token_hash.clone() {
+                        .Some(expected_hash) => match session_token.clone() {
+                            .Some(token_value) => if passkey_session_token_hash(token_value)
+                                == expected_hash
+                            {
+                                mut_source_ok = true
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        if !mut_source_ok {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    401u16,
+                    "SESSION_REQUIRED".clone(),
+                    PASSKEY_ERR_SESSION_REQUIRED.clone(),
+                )),
+                session_headers,
+            )
+        }
+    }
+    match session_opt.clone() {
+        .Some(context) => {
+            if context.user.id != stored.user_id {
+                return passkey_prepend_headers(
+                    error_reply(passkey_error(
+                        401u16,
+                        "YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY".clone(),
+                        PASSKEY_ERR_NOT_ALLOWED_REGISTER.clone(),
+                    )),
+                    session_headers,
+                )
+            }
+        },
+        .None => (),
+    }
+    let supported_algorithms: Vec<i64> =
+        match config.passkey.registration.supported_algorithm_ids.clone() {
+            .Some(ids) => ids,
+            .None => passkey_default_verification_algorithms(),
+        };
+    let require_uv: bool =
+        config.passkey.authenticator_selection.user_verification == Option.Some("required".clone())
+    let verification_opt: Option<PasskeyRegistrationResult> =
+        passkey_webauthn_verify_registration(
+            body.response.clone(),
+            stored.expected_challenge.clone(),
+            expected_origins,
+            passkey_rp_id(config.clone()),
+            require_uv,
+            supported_algorithms,
+        )
+    let verification: PasskeyRegistrationResult = match verification_opt {
+        .Some(value) => value,
+        .None => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    400u16,
+                    "FAILED_TO_VERIFY_REGISTRATION".clone(),
+                    PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone(),
+                )),
+                session_headers,
+            )
+        },
+    };
+    let transports: str = passkey_response_transports(body.response.clone())
+    let persisted: Result<PasskeyPersistOutcome, AuthError> =
+        passkey_run_persist(
+            config.clone(),
+            call.clone(),
+            session_opt,
+            body.create_session,
+            body.name,
+            stored.user_id,
+            stored.user_name,
+            stored.user_display_name,
+            verification,
+            transports,
+        )
+    let outcome: PasskeyPersistOutcome = match persisted {
+        .Ok(value) => value,
+        .Err(err) => {
+            let preserve: bool = err.code == "FAILED_TO_VERIFY_REGISTRATION"
+                || err.code == "RESOLVED_USER_INVALID"
+                || err.code == "USER_NOT_FOUND"
+                || err.code == "YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY"
+                || err.code == "UNABLE_TO_CREATE_SESSION"
+            let final_err: AuthError = if preserve {
+                err
+            } else {
+                passkey_error(
+                    500u16,
+                    "FAILED_TO_VERIFY_REGISTRATION".clone(),
+                    PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone(),
+                )
+            };
+            return passkey_prepend_headers(error_reply(final_err), session_headers)
+        },
+    };
+    let passkey_json: str = passkey_row_json(outcome.passkey.clone())
+    match (outcome.session.clone(), outcome.user.clone()) {
+        (.Some(session), .Some(user)) => {
+            let session_json: str =
+                match passkey_session_json_text(config.clone(), session.clone()) {
+                    .Some(value) => value,
+                    .None => {
+                        return passkey_prepend_headers(
+                            error_reply(passkey_storage_error()),
+                            session_headers,
+                        )
+                    },
+                };
+            let user_json: str =
+                match passkey_user_json_text(config.clone(), user.clone()) {
+                    .Some(value) => value,
+                    .None => {
+                        return passkey_prepend_headers(
+                            error_reply(passkey_storage_error()),
+                            session_headers,
+                        )
+                    },
+                };
+            let body_json: str =
+                "${passkey_json[0u64..passkey_json.len() - 1u64]},\"session\":${session_json},\"user\":${user_json}}"
+            let cookie_headers: Result<Vec<Header>, AuthError> =
+                lifecycle_session_cookie_headers(
+                    call.clone(),
+                    config.clone(),
+                    session,
+                    user,
+                    Option.None,
+                    Option.None,
+                )
+            let headers: Vec<Header> = match cookie_headers {
+                .Ok(value) => value,
+                .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+            };
+            let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body_json))
+                .with_added_header("Content-Type".clone(), "application/json".clone())
+            let with_cookie: Reply = passkey_prepend_headers(reply, headers)
+            passkey_prepend_headers(with_cookie, session_headers)
+        },
+        _ => {
+            let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(passkey_json))
+                .with_added_header("Content-Type".clone(), "application/json".clone())
+            passkey_prepend_headers(reply, session_headers)
+        },
+    }
+}
+
+pub fn passkey_verify_authentication(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let body: PasskeyVerifyAuthenticationBody =
+        match passkey_validate_verify_authentication_body(call.clone()) {
+            .Ok(value) => value,
+            .Err(reply) => return reply,
+        };
+    let client_data_json: Option<str> =
+        passkey_client_data_json_from_response(body.response.clone())
+    let expected_origins_opt: Option<Vec<str>> =
+        passkey_expected_origins(config.clone(), client_data_json)
+    let expected_origins: Vec<str> = match expected_origins_opt {
+        .Some(value) => {
+            if value.len() == 0u64 {
+                return error_reply(passkey_error(
+                    400u16,
+                    "AUTHENTICATION_FAILED".clone(),
+                    PASSKEY_ERR_AUTHENTICATION_FAILED.clone(),
+                ))
+            }
+            value
+        },
+        .None => {
+            return error_reply(passkey_error(
+                500u16,
+                "ORIGIN_NOT_CONFIGURED".clone(),
+                PASSKEY_ERR_ORIGIN_NOT_CONFIGURED.clone(),
+            ))
+        },
+    };
+    let token: str = match passkey_read_challenge_cookie(config.clone(), call.clone()) {
+        .Some(value) => value,
+        .None => {
+            return error_reply(passkey_error(
+                400u16,
+                "CHALLENGE_NOT_FOUND".clone(),
+                PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone(),
+            ))
+        },
+    };
+    let consumed_result: Result<Option<Verification>, AuthError> = try {
+        Result.Ok(consume_verification_with_config(
+            config.clone(),
+            token.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let consumed: Option<Verification> = match consumed_result {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let row: Verification = match consumed {
+        .Some(value) => value,
+        .None => {
+            return error_reply(passkey_error(
+                400u16,
+                "CHALLENGE_NOT_FOUND".clone(),
+                PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone(),
+            ))
+        },
+    };
+    let stored: PasskeyStoredChallenge =
+        match passkey_parse_stored_challenge(row.value.clone()) {
+            .Some(value) => value,
+            .None => {
+                return error_reply(passkey_error(
+                    400u16,
+                    "CHALLENGE_NOT_FOUND".clone(),
+                    PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone(),
+                ))
+            },
+        };
+    if stored.challenge_type != "authentication" {
+        return error_reply(passkey_error(
+            400u16,
+            "CHALLENGE_NOT_FOUND".clone(),
+            PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone(),
+        ))
+    }
+    let credential_id: str = match passkey_json_str(body.response.clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => {
+            return error_reply(passkey_error(
+                401u16,
+                "PASSKEY_NOT_FOUND".clone(),
+                PASSKEY_ERR_PASSKEY_NOT_FOUND.clone(),
+            ))
+        },
+    };
+    if credential_id.is_empty() {
+        return error_reply(passkey_error(
+            401u16,
+            "PASSKEY_NOT_FOUND".clone(),
+            PASSKEY_ERR_PASSKEY_NOT_FOUND.clone(),
+        ))
+    }
+    let found: Result<Option<PasskeyRow>, AuthError> = try {
+        Result.Ok(passkey_find_by_credential(
+            config.clone(),
+            credential_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let passkey_row: PasskeyRow = match found {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return error_reply(passkey_error(
+                401u16,
+                "PASSKEY_NOT_FOUND".clone(),
+                PASSKEY_ERR_PASSKEY_NOT_FOUND.clone(),
+            ))
+        },
+        .Err(err) => return error_reply(err),
+    };
+    let public_key: Vec<u8> =
+        match passkey_b64_standard_decode(passkey_row.public_key.clone()) {
+            .Some(value) => value,
+            .None => {
+                return error_reply(passkey_error(
+                    400u16,
+                    "AUTHENTICATION_FAILED".clone(),
+                    PASSKEY_ERR_AUTHENTICATION_FAILED.clone(),
+                ))
+            },
+        };
+    let require_uv: bool =
+        config.passkey.authenticator_selection.user_verification == Option.Some("required".clone())
+    let verified: PasskeyAuthVerification = passkey_webauthn_verify_authentication(
+        body.response.clone(),
+        stored.expected_challenge.clone(),
+        expected_origins,
+        passkey_rp_id(config.clone()),
+        require_uv,
+        passkey_row.credential_id.clone(),
+        public_key,
+        passkey_row.counter,
+    );
+    let mut_new_counter: i64 = 0i64
+    match verified {
+        .Invalid => {
+            return error_reply(passkey_error(
+                400u16,
+                "AUTHENTICATION_FAILED".clone(),
+                PASSKEY_ERR_AUTHENTICATION_FAILED.clone(),
+            ))
+        },
+        .SignatureInvalid => {
+            return error_reply(passkey_error(
+                401u16,
+                "AUTHENTICATION_FAILED".clone(),
+                PASSKEY_ERR_AUTHENTICATION_FAILED.clone(),
+            ))
+        },
+        .Verified { new_counter, .. } => mut_new_counter = new_counter,
+    }
+    if config.passkey.authentication.after_verification_fail {
+        return error_reply(passkey_error(
+            400u16,
+            "AUTHENTICATION_FAILED".clone(),
+            PASSKEY_ERR_AUTHENTICATION_FAILED.clone(),
+        ))
+    }
+    let updated: Result<(), AuthError> = try {
+        passkey_update_counter(
+            config.clone(),
+            passkey_row.id.clone(),
+            mut_new_counter,
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    };
+    match updated {
+        .Ok(()) => (),
+        .Err(_) => {
+            return error_reply(passkey_error(
+                400u16,
+                "AUTHENTICATION_FAILED".clone(),
+                PASSKEY_ERR_AUTHENTICATION_FAILED.clone(),
+            ))
+        },
+    }
+    let session_result: Result<Session, AuthError> = try {
+        Result.Ok(issue_session(passkey_row.user_id.clone(), call.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let session: Session = match session_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return error_reply(passkey_error(
+                500u16,
+                "UNABLE_TO_CREATE_SESSION".clone(),
+                PASSKEY_ERR_UNABLE_CREATE_SESSION.clone(),
+            ))
+        },
+    };
+    let user_result: Result<Option<User>, AuthError> = try {
+        Result.Ok(find_user_by_id_with_config(
+            config.clone(),
+            passkey_row.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let user: User = match user_result {
+        .Ok(.Some(value)) => value,
+        _ => {
+            return Reply.json(500u16, PasskeyMessageOutput {
+                message: PASSKEY_ERR_USER_NOT_FOUND.clone(),
+            })
+        },
+    };
+    let session_json: str =
+        match passkey_session_json_text(config.clone(), session.clone()) {
+            .Some(value) => value,
+            .None => return error_reply(passkey_storage_error()),
+        };
+    let user_json: str = match passkey_user_json_text(config.clone(), user.clone()) {
+        .Some(value) => value,
+        .None => return error_reply(passkey_storage_error()),
+    };
+    let body_json: str = "{\"session\":${session_json},\"user\":${user_json}}"
+    let cookie_headers: Result<Vec<Header>, AuthError> =
+        lifecycle_session_cookie_headers(
+            call.clone(),
+            config.clone(),
+            session,
+            user,
+            Option.None,
+            Option.None,
+        )
+    let headers: Vec<Header> = match cookie_headers {
+        .Ok(value) => value,
+        .Err(err) => return error_reply(err),
+    };
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body_json))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    passkey_prepend_headers(reply, headers)
+}
+
+pub fn passkey_list(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call.clone(), .Session)
+    let (context, session_headers): (SessionContext, Vec<Header>) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let listed: Result<Vec<PasskeyRow>, AuthError> = try {
+        Result.Ok(passkey_list_by_user(config, context.user.id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let rows: Vec<PasskeyRow> = match listed {
+        .Ok(value) => value,
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    let out: str = "["
+    let mut_first: bool = true
+    for row in rows {
+        if !mut_first {
+            out.push(",")
+        }
+        mut_first = false
+        out.push(passkey_row_json(row))
+    }
+    out.push("]")
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(out))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    passkey_prepend_headers(reply, session_headers)
+}
+
+pub fn passkey_delete(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let body: PasskeyDeleteBody = match passkey_validate_delete_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call.clone(), .Session)
+    let (context, session_headers): (SessionContext, Vec<Header>) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let found: Result<Option<PasskeyRow>, AuthError> = try {
+        Result.Ok(passkey_find_by_id(config.clone(), body.id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let row: PasskeyRow = match found {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    404u16,
+                    "PASSKEY_NOT_FOUND".clone(),
+                    PASSKEY_ERR_PASSKEY_NOT_FOUND.clone(),
+                )),
+                session_headers,
+            )
+        },
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    if row.user_id != context.user.id {
+        return passkey_prepend_headers(Reply.empty(401u16), session_headers)
+    }
+    let deleted: Result<(), AuthError> = try {
+        passkey_delete_row(config, row.id.clone())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    };
+    match deleted {
+        .Ok(()) => (),
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    }
+    let reply: Reply = Reply.json(200u16, PasskeyStatusOutput { status: true })
+    passkey_prepend_headers(reply, session_headers)
+}
+
+pub fn passkey_update(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let config: Config = call.config.clone()
+    let body: PasskeyUpdateBody = match passkey_validate_update_body(call.clone()) {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let resolved: Result<(SessionContext, Vec<Header>), Reply> =
+        require_session_context(call.clone(), .Session)
+    let (context, session_headers): (SessionContext, Vec<Header>) = match resolved {
+        .Ok(value) => value,
+        .Err(reply) => return reply,
+    };
+    let found: Result<Option<PasskeyRow>, AuthError> = try {
+        Result.Ok(passkey_find_by_id(config.clone(), body.id.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let row: PasskeyRow = match found {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    404u16,
+                    "PASSKEY_NOT_FOUND".clone(),
+                    PASSKEY_ERR_PASSKEY_NOT_FOUND.clone(),
+                )),
+                session_headers,
+            )
+        },
+        .Err(err) => return passkey_prepend_headers(error_reply(err), session_headers),
+    };
+    if row.user_id != context.user.id {
+        return passkey_prepend_headers(
+            error_reply(passkey_error(
+                401u16,
+                "YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY".clone(),
+                PASSKEY_ERR_NOT_ALLOWED_REGISTER.clone(),
+            )),
+            session_headers,
+        )
+    }
+    let updated: Result<Option<PasskeyRow>, AuthError> = try {
+        Result.Ok(passkey_update_name(
+            config.clone(),
+            body.id.clone(),
+            body.name.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let updated_row: PasskeyRow = match updated {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    500u16,
+                    "FAILED_TO_UPDATE_PASSKEY".clone(),
+                    PASSKEY_ERR_FAILED_UPDATE_PASSKEY.clone(),
+                )),
+                session_headers,
+            )
+        },
+        .Err(_) => {
+            return passkey_prepend_headers(
+                error_reply(passkey_error(
+                    500u16,
+                    "FAILED_TO_UPDATE_PASSKEY".clone(),
+                    PASSKEY_ERR_FAILED_UPDATE_PASSKEY.clone(),
+                )),
+                session_headers,
+            )
+        },
+    };
+    let body_json: str = "{\"passkey\":${passkey_row_json(updated_row)}}"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(body_json))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    passkey_prepend_headers(reply, session_headers)
+}
+
+// ---------------------------------------------------------------------------
+// Authenticator metadata helpers (best-effort AAGUID provider labels)
+// ---------------------------------------------------------------------------
+
+pub fn passkey_authenticator_name(aaguid: Option<str>) -> Option<str> {
+    let raw: str = match aaguid {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let normalized: str = passkey_ascii_lower(passkey_trim(raw))
+    if normalized.is_empty() || normalized == "00000000-0000-0000-0000-000000000000" {
+        return Option.None
+    }
+    if normalized == "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4" {
+        return Option.Some("Google Password Manager".clone())
+    }
+    if normalized == "fbfc3007-154e-4ecc-8c0b-6e020557d7bd" {
+        return Option.Some("Apple Passwords".clone())
+    }
+    if normalized == "dd4ec289-e01d-41c9-bb89-70fa845d4bf2" {
+        return Option.Some("iCloud Keychain (Managed)".clone())
+    }
+    if normalized == "08987058-cadc-4b81-b6e1-30de50dcbe96"
+        || normalized == "9ddd1817-af5a-4672-a2b9-3e3dd95000a9"
+        || normalized == "6028b017-b1d4-4c02-b4b3-afcdafc96bb2"
+    {
+        return Option.Some("Windows Hello".clone())
+    }
+    if normalized == "bada5566-a7aa-401f-bd96-45619a55120d" {
+        return Option.Some("1Password".clone())
+    }
+    if normalized == "d548826e-79b4-db40-a3d8-11116f7e8349" {
+        return Option.Some("Bitwarden".clone())
+    }
+    if normalized == "531126d6-e717-415c-9320-3d9aa6981239" {
+        return Option.Some("Dashlane".clone())
+    }
+    if normalized == "b78a0a55-6ef8-d246-a042-ba0f6d55050c" {
+        return Option.Some("LastPass".clone())
+    }
+    if normalized == "b84e4048-15dc-4dd0-8640-f4f60813c8af" {
+        return Option.Some("NordPass".clone())
+    }
+    if normalized == "50726f74-6f6e-5061-7373-50726f746f6e" {
+        return Option.Some("Proton Pass".clone())
+    }
+    if normalized == "0ea242b4-43c4-4a1b-8b17-dd6d0b6baec6" {
+        return Option.Some("Keeper".clone())
+    }
+    if normalized == "53414d53-554e-4700-0000-000000000000" {
+        return Option.Some("Samsung Pass".clone())
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Feature registration and handler contract
+// ---------------------------------------------------------------------------
+
+pub fn passkey_operation(op_id: str) -> bool {
+    op_id == "generatePasskeyRegistrationOptions"
+        || op_id == "verifyPasskeyRegistration"
+        || op_id == "generatePasskeyAuthenticationOptions"
+        || op_id == "verifyPasskeyAuthentication"
+        || op_id == "listPasskeys"
+        || op_id == "deletePasskey"
+        || op_id == "updatePasskey"
+}
+
+pub fn passkey_handle_op(op_id: str, call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
+    CacheSigner,
+} {
+    if op_id == "generatePasskeyRegistrationOptions" {
+        passkey_generate_registration_options(call)
+    } else if op_id == "verifyPasskeyRegistration" {
+        passkey_verify_registration(call)
+    } else if op_id == "generatePasskeyAuthenticationOptions" {
+        passkey_generate_authentication_options(call)
+    } else if op_id == "verifyPasskeyAuthentication" {
+        passkey_verify_authentication(call)
+    } else if op_id == "listPasskeys" {
+        passkey_list(call)
+    } else if op_id == "deletePasskey" {
+        passkey_delete(call)
+    } else if op_id == "updatePasskey" {
+        passkey_update(call)
+    } else {
+        error_reply(passkey_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "Not found".clone(),
+        ))
+    }
+}
+
+pub fn passkey_handle(call: Call) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    VerificationHooks,
+    VerificationCleanup,
+    CacheSigner,
+} {
+    let relative: str = relative_path(call.path.clone(), call.base_path.clone())
+    let op_id: str = if relative == "/passkey/generate-register-options" {
+        "generatePasskeyRegistrationOptions".clone()
+    } else if relative == "/passkey/verify-registration" {
+        "verifyPasskeyRegistration".clone()
+    } else if relative == "/passkey/generate-authenticate-options" {
+        "generatePasskeyAuthenticationOptions".clone()
+    } else if relative == "/passkey/verify-authentication" {
+        "verifyPasskeyAuthentication".clone()
+    } else if relative == "/passkey/list-user-passkeys" {
+        "listPasskeys".clone()
+    } else if relative == "/passkey/delete-passkey" {
+        "deletePasskey".clone()
+    } else if relative == "/passkey/update-passkey" {
+        "updatePasskey".clone()
+    } else {
+        "".clone()
+    };
+    if op_id.is_empty() {
+        return error_reply(passkey_error(
+            404u16,
+            "NOT_FOUND".clone(),
+            "Not found".clone(),
+        ))
+    }
+    passkey_handle_op(op_id, call)
+}
+
+priv fn passkey_schema_type(field_type: FieldType) -> str {
+    match field_type {
+        .String | .Uuid | .Json | .StringArray | .NumberArray => "text".clone(),
+        .Integer | .BigInt => "integer".clone(),
+        .Boolean => "boolean".clone(),
+        .Date => "timestamp with time zone".clone(),
+    }
+}
+
+priv fn passkey_error_spec(code: str, status: u16, message: str) -> ErrorSpec {
+    ErrorSpec {
+        code: code.clone(),
+        status: status,
+        message: message.clone(),
+    }
+}
+
+pub fn passkey_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.passkey || !config.passkey.enabled {
+        fail passkey_error(
+            400u16,
+            "invalid_feature".clone(),
+            "passkey feature is not enabled".clone(),
+        )
+    }
+    let require_session: bool = config.passkey.registration.require_session
+    let register_policy: Policy = if require_session { .Fresh } else { .Public }
+    let register_errors: Vec<ErrorSpec> = [
+        passkey_error_spec("UNAUTHORIZED".clone(), 401u16, "Unauthorized".clone()),
+        passkey_error_spec("SESSION_NOT_FRESH".clone(), 403u16, "Session is not fresh".clone()),
+        passkey_error_spec("RESOLVE_USER_REQUIRED".clone(), 400u16, PASSKEY_ERR_RESOLVE_USER_REQUIRED.clone()),
+        passkey_error_spec("RESOLVED_USER_INVALID".clone(), 400u16, PASSKEY_ERR_RESOLVED_USER_INVALID.clone()),
+        passkey_error_spec("FAILED_TO_CREATE_VERIFICATION".clone(), 500u16, "Unable to create verification".clone()),
+        passkey_error_spec("VALIDATION_ERROR".clone(), 400u16, "Validation Error".clone()),
+    ]
+    let verify_register_errors: Vec<ErrorSpec> = [
+        passkey_error_spec("UNAUTHORIZED".clone(), 401u16, "Unauthorized".clone()),
+        passkey_error_spec("SESSION_NOT_FRESH".clone(), 403u16, "Session is not fresh".clone()),
+        passkey_error_spec("ORIGIN_NOT_CONFIGURED".clone(), 500u16, PASSKEY_ERR_ORIGIN_NOT_CONFIGURED.clone()),
+        passkey_error_spec("CHALLENGE_NOT_FOUND".clone(), 400u16, PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone()),
+        passkey_error_spec("FAILED_TO_VERIFY_REGISTRATION".clone(), 400u16, PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone()),
+        passkey_error_spec("FAILED_TO_VERIFY_REGISTRATION".clone(), 500u16, PASSKEY_ERR_FAILED_VERIFY_REGISTRATION.clone()),
+        passkey_error_spec("SESSION_REQUIRED".clone(), 401u16, PASSKEY_ERR_SESSION_REQUIRED.clone()),
+        passkey_error_spec("YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY".clone(), 401u16, PASSKEY_ERR_NOT_ALLOWED_REGISTER.clone()),
+        passkey_error_spec("RESOLVED_USER_INVALID".clone(), 400u16, PASSKEY_ERR_RESOLVED_USER_INVALID.clone()),
+        passkey_error_spec("USER_NOT_FOUND".clone(), 500u16, PASSKEY_ERR_USER_NOT_FOUND.clone()),
+        passkey_error_spec("UNABLE_TO_CREATE_SESSION".clone(), 500u16, PASSKEY_ERR_UNABLE_CREATE_SESSION.clone()),
+        passkey_error_spec("VALIDATION_ERROR".clone(), 400u16, "Validation Error".clone()),
+    ]
+    let generate_auth_errors: Vec<ErrorSpec> = [
+        passkey_error_spec("FAILED_TO_CREATE_VERIFICATION".clone(), 500u16, "Unable to create verification".clone()),
+        passkey_error_spec("VALIDATION_ERROR".clone(), 400u16, "Validation Error".clone()),
+    ]
+    let verify_auth_errors: Vec<ErrorSpec> = [
+        passkey_error_spec("ORIGIN_NOT_CONFIGURED".clone(), 500u16, PASSKEY_ERR_ORIGIN_NOT_CONFIGURED.clone()),
+        passkey_error_spec("CHALLENGE_NOT_FOUND".clone(), 400u16, PASSKEY_ERR_CHALLENGE_NOT_FOUND.clone()),
+        passkey_error_spec("PASSKEY_NOT_FOUND".clone(), 401u16, PASSKEY_ERR_PASSKEY_NOT_FOUND.clone()),
+        passkey_error_spec("AUTHENTICATION_FAILED".clone(), 400u16, PASSKEY_ERR_AUTHENTICATION_FAILED.clone()),
+        passkey_error_spec("AUTHENTICATION_FAILED".clone(), 401u16, PASSKEY_ERR_AUTHENTICATION_FAILED.clone()),
+        passkey_error_spec("UNABLE_TO_CREATE_SESSION".clone(), 500u16, PASSKEY_ERR_UNABLE_CREATE_SESSION.clone()),
+        passkey_error_spec("USER_NOT_FOUND".clone(), 500u16, PASSKEY_ERR_USER_NOT_FOUND.clone()),
+        passkey_error_spec("VALIDATION_ERROR".clone(), 400u16, "Validation Error".clone()),
+    ]
+    let list_errors: Vec<ErrorSpec> = [
+        passkey_error_spec("UNAUTHORIZED".clone(), 401u16, "Unauthorized".clone()),
+    ]
+    let delete_errors: Vec<ErrorSpec> = [
+        passkey_error_spec("UNAUTHORIZED".clone(), 401u16, "Unauthorized".clone()),
+        passkey_error_spec("PASSKEY_NOT_FOUND".clone(), 404u16, PASSKEY_ERR_PASSKEY_NOT_FOUND.clone()),
+        passkey_error_spec("VALIDATION_ERROR".clone(), 400u16, "Validation Error".clone()),
+    ]
+    let update_errors: Vec<ErrorSpec> = [
+        passkey_error_spec("UNAUTHORIZED".clone(), 401u16, "Unauthorized".clone()),
+        passkey_error_spec("PASSKEY_NOT_FOUND".clone(), 404u16, PASSKEY_ERR_PASSKEY_NOT_FOUND.clone()),
+        passkey_error_spec("YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY".clone(), 401u16, PASSKEY_ERR_NOT_ALLOWED_REGISTER.clone()),
+        passkey_error_spec("FAILED_TO_UPDATE_PASSKEY".clone(), 500u16, PASSKEY_ERR_FAILED_UPDATE_PASSKEY.clone()),
+        passkey_error_spec("VALIDATION_ERROR".clone(), 400u16, "Validation Error".clone()),
+    ]
+    let generate_register_op: Operation = Operation {
+        id: "generatePasskeyRegistrationOptions".clone(),
+        method: .Get,
+        path: "/passkey/generate-register-options".clone(),
+        visibility: .Public,
+        policy: register_policy,
+        input_type: "PasskeyGenerateRegistrationOptionsInput".clone(),
+        output_type: "PasskeyRegistrationOptionsOutput".clone(),
+        handler: .Builtin,
+        errors: register_errors,
+        ..Operation.default("generatePasskeyRegistrationOptions", .Get, "/passkey/generate-register-options")
+    }
+    let verify_register_op: Operation = Operation {
+        id: "verifyPasskeyRegistration".clone(),
+        method: .Post,
+        path: "/passkey/verify-registration".clone(),
+        visibility: .Public,
+        policy: register_policy,
+        input_type: "PasskeyVerifyRegistrationInput".clone(),
+        output_type: "PasskeyVerifyRegistrationOutput".clone(),
+        handler: .Builtin,
+        errors: verify_register_errors,
+        ..Operation.default("verifyPasskeyRegistration", .Post, "/passkey/verify-registration")
+    }
+    let generate_auth_op: Operation = Operation {
+        id: "generatePasskeyAuthenticationOptions".clone(),
+        method: .Get,
+        path: "/passkey/generate-authenticate-options".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "PasskeyGenerateAuthenticationOptionsInput".clone(),
+        output_type: "PasskeyAuthenticationOptionsOutput".clone(),
+        handler: .Builtin,
+        errors: generate_auth_errors,
+        ..Operation.default("generatePasskeyAuthenticationOptions", .Get, "/passkey/generate-authenticate-options")
+    }
+    let verify_auth_op: Operation = Operation {
+        id: "verifyPasskeyAuthentication".clone(),
+        method: .Post,
+        path: "/passkey/verify-authentication".clone(),
+        visibility: .Public,
+        policy: .Public,
+        input_type: "PasskeyVerifyAuthenticationInput".clone(),
+        output_type: "PasskeyVerifyAuthenticationOutput".clone(),
+        handler: .Builtin,
+        errors: verify_auth_errors,
+        ..Operation.default("verifyPasskeyAuthentication", .Post, "/passkey/verify-authentication")
+    }
+    let list_op: Operation = Operation {
+        id: "listPasskeys".clone(),
+        method: .Get,
+        path: "/passkey/list-user-passkeys".clone(),
+        visibility: .Public,
+        policy: .Session,
+        input_type: "PasskeyListInput".clone(),
+        output_type: "PasskeyRecordOutput".clone(),
+        handler: .Builtin,
+        errors: list_errors,
+        ..Operation.default("listPasskeys", .Get, "/passkey/list-user-passkeys")
+    }
+    let delete_op: Operation = Operation {
+        id: "deletePasskey".clone(),
+        method: .Post,
+        path: "/passkey/delete-passkey".clone(),
+        visibility: .Public,
+        policy: .Session,
+        input_type: "PasskeyDeleteInput".clone(),
+        output_type: "PasskeyStatusOutput".clone(),
+        handler: .Builtin,
+        errors: delete_errors,
+        ..Operation.default("deletePasskey", .Post, "/passkey/delete-passkey")
+    }
+    let update_op: Operation = Operation {
+        id: "updatePasskey".clone(),
+        method: .Post,
+        path: "/passkey/update-passkey".clone(),
+        visibility: .Public,
+        policy: .Session,
+        input_type: "PasskeyUpdateInput".clone(),
+        output_type: "PasskeyUpdateOutput".clone(),
+        handler: .Builtin,
+        errors: update_errors,
+        ..Operation.default("updatePasskey", .Post, "/passkey/update-passkey")
+    }
+    let record_fields: Vec<PublicField> = [
+        PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+        PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+        PublicField { name: "publicKey".clone(), type_name: "str".clone(), optional: false },
+        PublicField { name: "userId".clone(), type_name: "str".clone(), optional: false },
+        PublicField { name: "credentialID".clone(), type_name: "str".clone(), optional: false },
+        PublicField { name: "counter".clone(), type_name: "number".clone(), optional: false },
+        PublicField { name: "deviceType".clone(), type_name: "str".clone(), optional: false },
+        PublicField { name: "backedUp".clone(), type_name: "bool".clone(), optional: false },
+        PublicField { name: "transports".clone(), type_name: "str".clone(), optional: true },
+        PublicField { name: "createdAt".clone(), type_name: "str".clone(), optional: true },
+        PublicField { name: "aaguid".clone(), type_name: "str".clone(), optional: true },
+    ]
+    let types: Vec<PublicType> = [
+        PublicType {
+            name: "PasskeyGenerateRegistrationOptionsInput".clone(),
+            fields: [
+                PublicField { name: "authenticatorAttachment".clone(), type_name: "str".clone(), optional: true },
+                PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+                PublicField { name: "context".clone(), type_name: "str".clone(), optional: true },
+            ],
+        },
+        PublicType {
+            name: "PasskeyRegistrationOptionsOutput".clone(),
+            fields: [
+                PublicField { name: "challenge".clone(), type_name: "str".clone(), optional: false },
+                PublicField { name: "rp".clone(), type_name: "json".clone(), optional: false },
+                PublicField { name: "user".clone(), type_name: "json".clone(), optional: false },
+                PublicField { name: "pubKeyCredParams".clone(), type_name: "json".clone(), optional: false },
+                PublicField { name: "timeout".clone(), type_name: "number".clone(), optional: false },
+                PublicField { name: "attestation".clone(), type_name: "str".clone(), optional: false },
+                PublicField { name: "excludeCredentials".clone(), type_name: "json".clone(), optional: false },
+                PublicField { name: "authenticatorSelection".clone(), type_name: "json".clone(), optional: false },
+                PublicField { name: "extensions".clone(), type_name: "json".clone(), optional: false },
+                PublicField { name: "hints".clone(), type_name: "json".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "PasskeyGenerateAuthenticationOptionsInput".clone(),
+            fields: Vec.new<PublicField>(),
+        },
+        PublicType {
+            name: "PasskeyAuthenticationOptionsOutput".clone(),
+            fields: [
+                PublicField { name: "rpId".clone(), type_name: "str".clone(), optional: false },
+                PublicField { name: "challenge".clone(), type_name: "str".clone(), optional: false },
+                PublicField { name: "allowCredentials".clone(), type_name: "json".clone(), optional: true },
+                PublicField { name: "timeout".clone(), type_name: "number".clone(), optional: false },
+                PublicField { name: "userVerification".clone(), type_name: "str".clone(), optional: false },
+                PublicField { name: "extensions".clone(), type_name: "json".clone(), optional: true },
+            ],
+        },
+        PublicType {
+            name: "PasskeyVerifyRegistrationInput".clone(),
+            fields: [
+                PublicField { name: "response".clone(), type_name: "json".clone(), optional: false },
+                PublicField { name: "name".clone(), type_name: "str".clone(), optional: true },
+                PublicField { name: "createSession".clone(), type_name: "bool".clone(), optional: true },
+            ],
+        },
+        PublicType {
+            name: "PasskeyVerifyRegistrationOutput".clone(),
+            fields: record_fields.clone(),
+        },
+        PublicType {
+            name: "PasskeyVerifyAuthenticationInput".clone(),
+            fields: [
+                PublicField { name: "response".clone(), type_name: "json".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "PasskeyVerifyAuthenticationOutput".clone(),
+            fields: [
+                PublicField { name: "session".clone(), type_name: "json".clone(), optional: false },
+                PublicField { name: "user".clone(), type_name: "json".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "PasskeyListInput".clone(),
+            fields: Vec.new<PublicField>(),
+        },
+        PublicType {
+            name: "PasskeyRecordOutput".clone(),
+            fields: record_fields.clone(),
+        },
+        PublicType {
+            name: "PasskeyDeleteInput".clone(),
+            fields: [
+                PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "PasskeyStatusOutput".clone(),
+            fields: [
+                PublicField { name: "status".clone(), type_name: "bool".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "PasskeyUpdateInput".clone(),
+            fields: [
+                PublicField { name: "id".clone(), type_name: "str".clone(), optional: false },
+                PublicField { name: "name".clone(), type_name: "str".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "PasskeyUpdateOutput".clone(),
+            fields: [
+                PublicField { name: "passkey".clone(), type_name: "json".clone(), optional: false },
+            ],
+        },
+    ]
+    let resolved: ResolvedModel = match resolved_model(config.clone(), "passkey".clone()) {
+        .Some(value) => value,
+        .None => fail passkey_error(
+            400u16,
+            "invalid_feature".clone(),
+            "passkey model is unavailable".clone(),
+        ),
+    };
+    let schema_fields: Vec<SchemaField> = Vec.new<SchemaField>()
+    for field in resolved.fields.clone() {
+        schema_fields.push(SchemaField {
+            name: field.column.clone(),
+            data_type: passkey_schema_type(field.field_type),
+            nullable: field.nullable,
+        })
+    }
+    let schema_exts: Vec<SchemaExtension> = [
+        SchemaExtension {
+            table: resolved.table.clone(),
+            fields: schema_fields,
+        },
+    ]
+    Feature {
+        name: "passkey".clone(),
+        capabilities: [.Database, .Clock, .Random],
+        schema_extensions: schema_exts,
+        public_types: types,
+        operations: [
+            generate_register_op,
+            verify_register_op,
+            generate_auth_op,
+            verify_auth_op,
+            list_op,
+            delete_op,
+            update_op,
+        ],
+        ..Feature.new("passkey")
+    }
+}

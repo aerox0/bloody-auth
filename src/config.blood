@@ -58,6 +58,45 @@ pub const DEFAULT_EMAIL_OTP_TEMPLATE: str = "email.email_otp"
 pub const DEFAULT_PHONE_NUMBER_OTP_TEMPLATE: str = "sms.phone_number_otp"
 pub const DEFAULT_PHONE_NUMBER_RESET_TEMPLATE: str = "sms.phone_number_reset"
 pub const DEFAULT_MAGIC_LINK_EXPIRES_IN_SECONDS: u64 = 300u64
+pub const DEFAULT_ONE_TIME_TOKEN_EXPIRES_IN_MINUTES: u64 = 3u64
+pub const DEFAULT_PASSKEY_TABLE: str = "passkey"
+pub const DEFAULT_PASSKEY_COOKIE_NAME: str = "better-auth-passkey"
+pub const DEFAULT_SIWE_TABLE: str = "walletAddress"
+pub const SIWE_VERIFICATION_IDENTIFIER_PREFIX: str = "siwe:"
+pub const SIWE_NONCE_EXPIRY_SECONDS: u64 = 900u64
+pub const SIWE_NONCE_MIN_LENGTH: u64 = 8u64
+pub const SIWE_NONCE_MAX_LENGTH: u64 = 250u64
+pub const SIWE_DEFAULT_NONCE_LENGTH: u64 = 17u64
+pub const SIWE_EMAIL_CLAIM_TTL_SECONDS: u64 = 60u64
+pub const DEFAULT_DEVICE_AUTHORIZATION_TABLE: str = "deviceCode"
+pub const DEVICE_AUTHORIZATION_DEFAULT_EXPIRES_IN_MS: i64 = 1_800_000i64
+pub const DEVICE_AUTHORIZATION_DEFAULT_INTERVAL_MS: i64 = 5000i64
+pub const DEVICE_AUTHORIZATION_DEFAULT_DEVICE_CODE_LENGTH: u64 = 40u64
+pub const DEVICE_AUTHORIZATION_DEFAULT_USER_CODE_LENGTH: u64 = 8u64
+pub const DEVICE_AUTHORIZATION_CODE_MAX_LENGTH: u64 = 191u64
+pub const DEVICE_AUTHORIZATION_MAX_DURATION_MS: i64 = 315_576_000_000i64
+pub const PASSKEY_CHALLENGE_MAX_AGE_SECONDS: u64 = 300u64
+pub const PASSKEY_DEFAULT_TIMEOUT_MS: u64 = 60000u64
+pub const DEFAULT_JWKS_TABLE: str = "jwks"
+pub const DEFAULT_JWKS_PATH: str = "/jwks"
+pub const DEFAULT_JWT_EXPIRATION_SPAN: str = "15m"
+pub const DEFAULT_JWT_GRACE_PERIOD_SECONDS: u64 = 2_592_000u64
+pub const DEFAULT_JWT_MODULUS_LENGTH: u64 = 3072u64
+pub const MIN_JWT_MODULUS_LENGTH: u64 = 2048u64
+pub const MAX_JWT_MODULUS_LENGTH: u64 = 8192u64
+pub const MAX_JWT_ROTATION_SECONDS: u64 = 315_576_000u64
+pub const DEFAULT_API_KEY_TABLE: str = "apikey"
+pub const DEFAULT_API_KEY_HEADER: str = "x-api-key"
+pub const DEFAULT_API_KEY_KEY_LENGTH: u64 = 64u64
+pub const DEFAULT_API_KEY_MAX_PREFIX_LENGTH: u64 = 32u64
+pub const DEFAULT_API_KEY_MIN_PREFIX_LENGTH: u64 = 1u64
+pub const DEFAULT_API_KEY_MAX_NAME_LENGTH: u64 = 32u64
+pub const DEFAULT_API_KEY_MIN_NAME_LENGTH: u64 = 1u64
+pub const DEFAULT_API_KEY_RATE_LIMIT_TIME_WINDOW_MS: u64 = 86_400_000u64
+pub const DEFAULT_API_KEY_RATE_LIMIT_MAX_REQUESTS: u64 = 10u64
+pub const DEFAULT_API_KEY_MAX_EXPIRES_IN_DAYS: u64 = 365u64
+pub const DEFAULT_API_KEY_MIN_EXPIRES_IN_DAYS: u64 = 1u64
+pub const DEFAULT_API_KEY_START_CHARACTERS_LENGTH: u64 = 6u64
 pub const DEFAULT_MAGIC_LINK_ALLOWED_ATTEMPTS: u64 = 1u64
 pub const DEFAULT_MAGIC_LINK_RATE_LIMIT_WINDOW_SECONDS: u64 = 60u64
 pub const DEFAULT_MAGIC_LINK_RATE_LIMIT_MAX_REQUESTS: u64 = 5u64
@@ -459,10 +498,11 @@ pub fn OneTapSettings.default() -> OneTapSettings {
 @derive(Eq)
 pub struct OAuthPopupSettings {
     pub enabled: bool,
-    /// Manual host configuration flag mirroring upstream `hasPlugin("bearer")`
-    /// behavior when set. Blood does not implement the bearer plugin yet; hosts
-    /// may set this true once a bearer-equivalent authentication path is
-    /// registered (not automatic plugin detection).
+    /// Legacy manual host override mirroring upstream `hasPlugin("bearer")`.
+    /// The real bearer feature (`features.bearer && bearer.enabled`) is now
+    /// authoritative and suppresses the missing-bearer warning automatically;
+    /// this flag remains as an explicit manual override for configurations
+    /// that intentionally register an external bearer-equivalent path.
     pub bearer_plugin_enabled: bool,
 }
 
@@ -471,6 +511,24 @@ pub fn OAuthPopupSettings.default() -> OAuthPopupSettings {
         enabled: false,
         bearer_plugin_enabled: false,
     }
+}
+
+@derive(Eq)
+pub struct BearerSettings {
+    pub enabled: bool,
+    pub require_signature: bool,
+}
+
+pub fn BearerSettings.default() -> BearerSettings {
+    BearerSettings {
+        enabled: false,
+        require_signature: false,
+    }
+}
+
+/// Whether the pinned `bearer` plugin is registered for this deployment.
+pub fn bearer_plugin_active(config: Config) -> bool {
+    config.features.bearer && config.bearer.enabled
 }
 
 /// Matched `oauthProxy` plugin options. `secret` is a dedicated key ring for
@@ -817,6 +875,18 @@ pub struct Features {
     pub generic_oauth: bool = false,
     pub oauth_popup: bool = false,
     pub oauth_proxy: bool = false,
+    pub bearer: bool = false,
+    pub one_time_token: bool = false,
+    pub api_key: bool = false,
+    pub jwt: bool = false,
+    pub passkey: bool = false,
+    pub siwe: bool = false,
+    pub device_authorization: bool = false,
+    pub oauth_provider: bool = false,
+    pub mcp: bool = false,
+    pub cimd: bool = false,
+    pub sso: bool = false,
+    pub scim: bool = false,
     pub admin: bool = false,
     pub anonymous: bool = false,
     pub username: bool = false,
@@ -976,6 +1046,1084 @@ pub fn MagicLinkSettings.default() -> MagicLinkSettings {
         send_magic_link_template: "".clone(),
         send_magic_link_effects: Vec.new<str>(),
     }
+}
+
+/// How the one-time-token verification identifier stores the token. Upstream
+/// supports plain, hashed (SHA-256 base64url no padding) and a custom hasher
+/// callback; the callback maps to a deterministic SHA-256 lowercase-hex
+/// declarative equivalent.
+@derive(Copy, Eq)
+pub enum OneTimeTokenStoreMode {
+    Plain,
+    Hashed,
+    CustomHashSha256Hex,
+}
+
+/// Matched `one-time-token` plugin options. Upstream `generateToken` and
+/// `storeToken` custom-hasher callbacks map to declarative generators and
+/// deterministic storage modes; no arbitrary JavaScript is executed.
+@derive(Eq)
+pub struct OneTimeTokenSettings {
+    pub enabled: bool,
+    pub expires_in_minutes: u64,
+    pub disable_client_request: bool,
+    pub disable_set_session_cookie: bool,
+    pub store_token: OneTimeTokenStoreMode,
+    pub generate_kind: ValueGeneratorKind,
+    pub generate_value: str,
+    pub set_ott_header_on_new_session: bool,
+}
+
+pub fn OneTimeTokenSettings.default() -> OneTimeTokenSettings {
+    OneTimeTokenSettings {
+        enabled: false,
+        expires_in_minutes: DEFAULT_ONE_TIME_TOKEN_EXPIRES_IN_MINUTES,
+        disable_client_request: false,
+        disable_set_session_cookie: false,
+        store_token: .Plain,
+        generate_kind: .Default,
+        generate_value: "".clone(),
+        set_ott_header_on_new_session: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum JwtAlgorithm {
+    EdDsa,
+    Es256,
+    Es512,
+    Ps256,
+    Rs256,
+}
+
+pub fn jwt_algorithm_name(alg: JwtAlgorithm) -> str {
+    match alg {
+        .EdDsa => "EdDSA".clone(),
+        .Es256 => "ES256".clone(),
+        .Es512 => "ES512".clone(),
+        .Ps256 => "PS256".clone(),
+        .Rs256 => "RS256".clone(),
+    }
+}
+
+pub fn jwt_algorithm_parse(text: str) -> Option<JwtAlgorithm> {
+    if text == "EdDSA" {
+        Option.Some(.EdDsa)
+    } else if text == "ES256" {
+        Option.Some(.Es256)
+    } else if text == "ES512" {
+        Option.Some(.Es512)
+    } else if text == "PS256" {
+        Option.Some(.Ps256)
+    } else if text == "RS256" {
+        Option.Some(.Rs256)
+    } else {
+        Option.None
+    }
+}
+
+@derive(Eq)
+pub struct JwtKeyPairConfig {
+    pub alg: JwtAlgorithm,
+    pub crv: Option<str>,
+    pub modulus_length: Option<u64>,
+}
+
+pub fn JwtKeyPairConfig.default() -> JwtKeyPairConfig {
+    JwtKeyPairConfig {
+        alg: .EdDsa,
+        crv: Option.None,
+        modulus_length: Option.None,
+    }
+}
+
+@derive(Eq)
+pub struct JwtAudience {
+    pub values: Vec<str>,
+    pub as_array: bool,
+}
+
+@derive(Eq)
+pub enum JwtExpiration {
+    Seconds { value: i64 },
+    Span { value: str },
+}
+
+/// Matched `jwt` plugin options. Upstream JavaScript callbacks (`definePayload`,
+/// `getSubject`, `jwt.sign`, adapter hooks) map to typed declarative settings or
+/// are rejected; keys are managed locally or referenced through `remote_url`.
+@derive(Eq)
+pub struct JwtSettings {
+    pub enabled: bool,
+    pub session_cookie_cache: bool,
+    pub disable_setting_jwt_header: bool,
+    pub key_pair_config: JwtKeyPairConfig,
+    pub key_pair_alg_explicit: bool,
+    pub key_pair_configs: Vec<JwtKeyPairConfig>,
+    pub disable_private_key_encryption: bool,
+    pub rotation_interval: Option<u64>,
+    pub grace_period: Option<u64>,
+    pub remote_url: Option<str>,
+    pub jwks_path: str,
+    pub issuer: Option<str>,
+    pub audience: Option<JwtAudience>,
+    pub expiration_time: Option<JwtExpiration>,
+    pub define_payload_json: Option<str>,
+    pub subject_source: str,
+}
+
+pub fn JwtSettings.default() -> JwtSettings {
+    JwtSettings {
+        enabled: false,
+        session_cookie_cache: false,
+        disable_setting_jwt_header: false,
+        key_pair_config: JwtKeyPairConfig.default(),
+        key_pair_alg_explicit: false,
+        key_pair_configs: Vec.new<JwtKeyPairConfig>(),
+        disable_private_key_encryption: false,
+        rotation_interval: Option.None,
+        grace_period: Option.None,
+        remote_url: Option.None,
+        jwks_path: DEFAULT_JWKS_PATH.clone(),
+        issuer: Option.None,
+        audience: Option.None,
+        expiration_time: Option.None,
+        define_payload_json: Option.None,
+        subject_source: "user.id".clone(),
+    }
+}
+
+/// Passkey origin option: derive from the server origin/trustedOrigins when
+/// unset, or use the configured origin(s) verbatim when explicitly provided.
+@derive(Eq)
+pub enum PasskeyOriginMode {
+    Derived,
+    Configured { origins: Vec<str> },
+}
+
+@derive(Eq)
+pub struct PasskeyAuthenticatorSelection {
+    pub authenticator_attachment: Option<str>,
+    pub resident_key: Option<str>,
+    pub require_resident_key: Option<bool>,
+    pub user_verification: Option<str>,
+}
+
+pub fn PasskeyAuthenticatorSelection.default() -> PasskeyAuthenticatorSelection {
+    PasskeyAuthenticatorSelection {
+        authenticator_attachment: Option.None,
+        resident_key: Option.None,
+        require_resident_key: Option.None,
+        user_verification: Option.None,
+    }
+}
+
+/// Typed replacement for `registration.resolveUser`. Arbitrary JavaScript
+/// callbacks are rejected; fixtures select a bounded declarative lookup.
+@derive(Eq)
+pub enum PasskeyResolveUser {
+    None,
+    Fixed { id: str, name: str, display_name: Option<str> },
+    ExistingEmail { email: str },
+    ExistingId { id: str },
+}
+
+@derive(Eq)
+pub struct PasskeyCreateUser {
+    pub name: str,
+    pub email: str,
+}
+
+/// Typed replacement for `registration.afterVerification`: optional user id
+/// override, label fallback, fixture user creation, or controlled failure.
+@derive(Eq)
+pub struct PasskeyAfterVerification {
+    pub user_id: Option<str>,
+    pub name: Option<str>,
+    pub create_user: Option<PasskeyCreateUser>,
+    pub fail: bool,
+}
+
+@derive(Eq)
+pub struct PasskeyRegistrationSettings {
+    pub supported_algorithm_ids: Option<Vec<i64>>,
+    pub require_session: bool,
+    pub resolve_user: PasskeyResolveUser,
+    pub after_verification: Option<PasskeyAfterVerification>,
+    pub extensions_json: Option<str>,
+}
+
+pub fn PasskeyRegistrationSettings.default() -> PasskeyRegistrationSettings {
+    PasskeyRegistrationSettings {
+        supported_algorithm_ids: Option.None,
+        require_session: true,
+        resolve_user: .None,
+        after_verification: Option.None,
+        extensions_json: Option.None,
+    }
+}
+
+@derive(Eq)
+pub struct PasskeyAuthenticationSettings {
+    pub extensions_json: Option<str>,
+    pub after_verification_fail: bool,
+}
+
+pub fn PasskeyAuthenticationSettings.default() -> PasskeyAuthenticationSettings {
+    PasskeyAuthenticationSettings {
+        extensions_json: Option.None,
+        after_verification_fail: false,
+    }
+}
+
+/// Matched `@better-auth/passkey` v1.7.31 plugin options. Only the pinned
+/// option set is accepted; JavaScript callbacks map to typed declarative
+/// settings and unknown options are rejected at profile/config startup.
+@derive(Eq)
+pub struct PasskeySettings {
+    pub enabled: bool,
+    pub rp_id: Option<str>,
+    pub rp_name: Option<str>,
+    pub origin: PasskeyOriginMode,
+    pub authenticator_selection: PasskeyAuthenticatorSelection,
+    pub challenge_cookie_name: str,
+    pub registration: PasskeyRegistrationSettings,
+    pub authentication: PasskeyAuthenticationSettings,
+}
+
+pub fn PasskeySettings.default() -> PasskeySettings {
+    PasskeySettings {
+        enabled: false,
+        rp_id: Option.None,
+        rp_name: Option.None,
+        origin: .Derived,
+        authenticator_selection: PasskeyAuthenticatorSelection.default(),
+        challenge_cookie_name: DEFAULT_PASSKEY_COOKIE_NAME.clone(),
+        registration: PasskeyRegistrationSettings.default(),
+        authentication: PasskeyAuthenticationSettings.default(),
+    }
+}
+
+/// One typed ENS lookup fixture record for SIWE new-user naming. Replaces the
+/// upstream `ensLookup` JavaScript callback with declarative address-bound
+/// records; no external network or arbitrary callback runs.
+@derive(Eq)
+pub struct SiweEnsRecord {
+    pub wallet_address: str,
+    pub name: Option<str>,
+    pub avatar: Option<str>,
+}
+
+/// Matched `siwe` v1.7.31 plugin options. Upstream `getNonce` and
+/// `verifyMessage` callbacks map to a declarative nonce generator and the pure
+/// Blood EIP-191/secp256k1 verifier; `ensLookup` maps to typed records.
+@derive(Eq)
+pub struct SiweSettings {
+    pub enabled: bool,
+    pub domain: str,
+    pub email_domain_name: Option<str>,
+    pub anonymous: bool,
+    pub nonce_kind: ValueGeneratorKind,
+    pub nonce_value: str,
+    pub ens_records: Vec<SiweEnsRecord>,
+}
+
+pub fn SiweSettings.default() -> SiweSettings {
+    SiweSettings {
+        enabled: false,
+        domain: "".clone(),
+        email_domain_name: Option.None,
+        anonymous: true,
+        nonce_kind: .Default,
+        nonce_value: "".clone(),
+        ens_records: Vec.new<SiweEnsRecord>(),
+    }
+}
+
+/// Typed declarative replacements for the device-authorization plugin's
+/// `generateDeviceCode` / `generateUserCode` callbacks.
+@derive(Copy, Eq)
+pub enum DeviceAuthorizationGeneratorKind {
+    Default,
+    Fixed,
+    Sequence,
+}
+
+/// Matched `device-authorization` v1.7.31 plugin options. Upstream
+/// `validateClient`, `generateDeviceCode`, `generateUserCode` and
+/// `onDeviceAuthRequest` callbacks map to a typed client allowlist, bounded
+/// declarative generators and probe-only effect names.
+@derive(Eq)
+pub struct DeviceAuthorizationSettings {
+    pub enabled: bool,
+    pub expires_in_ms: i64,
+    pub interval_ms: i64,
+    pub device_code_length: u64,
+    pub user_code_length: u64,
+    pub device_code_kind: DeviceAuthorizationGeneratorKind,
+    pub device_code_value: str,
+    pub device_code_values: Vec<str>,
+    pub user_code_kind: DeviceAuthorizationGeneratorKind,
+    pub user_code_value: str,
+    pub user_code_values: Vec<str>,
+    pub clients: Option<Vec<str>>,
+    pub verification_uri: Option<str>,
+    pub on_request_effects: Vec<str>,
+    pub oauth_provider_device_grant: bool,
+}
+
+pub fn DeviceAuthorizationSettings.default() -> DeviceAuthorizationSettings {
+    DeviceAuthorizationSettings {
+        enabled: false,
+        expires_in_ms: DEVICE_AUTHORIZATION_DEFAULT_EXPIRES_IN_MS,
+        interval_ms: DEVICE_AUTHORIZATION_DEFAULT_INTERVAL_MS,
+        device_code_length: DEVICE_AUTHORIZATION_DEFAULT_DEVICE_CODE_LENGTH,
+        user_code_length: DEVICE_AUTHORIZATION_DEFAULT_USER_CODE_LENGTH,
+        device_code_kind: .Default,
+        device_code_value: "".clone(),
+        device_code_values: Vec.new<str>(),
+        user_code_kind: .Default,
+        user_code_value: "".clone(),
+        user_code_values: Vec.new<str>(),
+        clients: Option.None,
+        verification_uri: Option.None,
+        on_request_effects: Vec.new<str>(),
+        oauth_provider_device_grant: false,
+    }
+}
+
+
+/// Matched MCP resource-server options. The MCP feature composes the OAuth
+/// provider, binds issued tokens to `resource`, serves RFC 9728 protected
+/// resource metadata, and guards the configured MCP endpoint.
+@derive(Eq)
+pub struct McpSettings {
+    pub enabled: bool,
+    pub resource: Option<str>,
+    pub path: str,
+    pub name: str,
+    pub version: str,
+    pub required_scopes: Vec<str>,
+    pub challenge_scopes: Vec<str>,
+    pub issuer: Option<str>,
+    pub jwks_url: Option<str>,
+    pub refresh_token_reuse_interval_seconds: Option<u64>,
+}
+
+pub fn McpSettings.default() -> McpSettings {
+    McpSettings {
+        enabled: false,
+        resource: Option.None,
+        path: "/mcp".clone(),
+        name: "bloody-auth-mcp".clone(),
+        version: "1.0.0".clone(),
+        required_scopes: Vec.new<str>(),
+        challenge_scopes: Vec.new<str>(),
+        issuer: Option.None,
+        jwks_url: Option.None,
+        refresh_token_reuse_interval_seconds: Option.None,
+    }
+}
+
+/// Matched Client ID Metadata Document (CIMD) draft-02 discovery options.
+/// Network access is provided by the host `http.Client` service; arbitrary
+/// JavaScript fetch/callback options are rejected in favour of typed policy.
+@derive(Eq)
+pub struct CimdSettings {
+    pub enabled: bool,
+    pub metadata_profile: Option<str>,
+    pub metadata_revalidation_interval_seconds: u64,
+    pub metadata_stale_if_error_seconds: Option<u64>,
+    pub max_cache_entries: u64,
+    pub origin_bound_fields: Vec<str>,
+    pub minimum_fetch_interval_seconds: u64,
+    pub maximum_concurrent_fetches: u64,
+    pub maximum_concurrent_fetches_per_origin: u64,
+    pub maximum_fetches_per_minute: u64,
+    pub maximum_fetches_per_origin_per_minute: u64,
+    pub allowed_origins: Option<Vec<str>>,
+    pub allow_cross_origin_jwks: bool,
+    pub cross_origin_jwks_origins: Vec<str>,
+    pub client_store_enabled: bool,
+}
+
+pub fn CimdSettings.default() -> CimdSettings {
+    let origin_fields: Vec<str> = Vec.new<str>()
+    origin_fields.push("post_logout_redirect_uris".clone())
+    CimdSettings {
+        enabled: false,
+        metadata_profile: Option.None,
+        metadata_revalidation_interval_seconds: 3600u64,
+        metadata_stale_if_error_seconds: Option.None,
+        max_cache_entries: 1000u64,
+        origin_bound_fields: origin_fields,
+        minimum_fetch_interval_seconds: 1u64,
+        maximum_concurrent_fetches: 16u64,
+        maximum_concurrent_fetches_per_origin: 4u64,
+        maximum_fetches_per_minute: 120u64,
+        maximum_fetches_per_origin_per_minute: 30u64,
+        allowed_origins: Option.None,
+        allow_cross_origin_jwks: false,
+        cross_origin_jwks_origins: Vec.new<str>(),
+        client_store_enabled: true,
+    }
+}
+
+@derive(Eq)
+pub struct DefaultSsoProvider {
+    pub provider_id: str,
+    pub domain: str,
+    pub issuer: str,
+    pub client_id: str,
+    pub client_secret: Option<str>,
+    pub authorization_endpoint: Option<str>,
+    pub token_endpoint: Option<str>,
+    pub jwks_endpoint: Option<str>,
+    pub user_info_endpoint: Option<str>,
+    pub discovery_endpoint: Option<str>,
+    pub token_endpoint_authentication: Option<str>,
+    pub pkce: Option<bool>,
+    pub scopes: Option<Vec<str>>,
+    pub override_user_info: Option<bool>,
+}
+
+/// Matched SSO options. Secrets stay in provider configuration rows and are
+/// never rendered in diagnostics. Arbitrary JavaScript callbacks are replaced
+/// by typed settings and host services.
+@derive(Eq)
+pub struct SsoSettings {
+    pub enabled: bool,
+    pub domain_verification_enabled: bool,
+    pub domain_verification_token_prefix: str,
+    pub providers_limit: u64,
+    pub disable_implicit_sign_up: bool,
+    pub trust_email_verified: bool,
+    pub default_override_user_info: bool,
+    pub provision_user_on_every_login: bool,
+    pub organization_provisioning_disabled: bool,
+    pub organization_provisioning_default_role: str,
+    pub redirect_uri: Option<str>,
+    pub dns_resolver: Option<str>,
+    pub saml_enable_single_logout: bool,
+    pub saml_allow_idp_initiated: bool,
+    pub saml_enable_in_response_to_validation: bool,
+    pub saml_request_ttl: u64,
+    pub saml_logout_request_ttl: u64,
+    pub saml_clock_skew: u64,
+    pub saml_require_timestamps: bool,
+    pub saml_max_response_size: u64,
+    pub saml_max_metadata_size: u64,
+    pub saml_want_logout_request_signed: bool,
+    pub saml_want_logout_response_signed: bool,
+    pub saml_idp_initiated_callback_url: Option<str>,
+    pub saml_algorithms_on_deprecated: str,
+    pub saml_allowed_signature_algorithms: Vec<str>,
+    pub saml_allowed_digest_algorithms: Vec<str>,
+    pub saml_allowed_key_encryption_algorithms: Vec<str>,
+    pub saml_allowed_data_encryption_algorithms: Vec<str>,
+    pub default_sso: Vec<DefaultSsoProvider>,
+    pub resolve_user_mode: str,
+    pub resolve_user_scim_connection_id: Option<str>,
+    pub resolve_user_reject_code: Option<str>,
+    pub resolve_user_reject_message: Option<str>,
+}
+
+pub fn SsoSettings.default() -> SsoSettings {
+    SsoSettings {
+        enabled: false,
+        domain_verification_enabled: false,
+        domain_verification_token_prefix: "better-auth-token".clone(),
+        providers_limit: 10u64,
+        disable_implicit_sign_up: false,
+        trust_email_verified: false,
+        default_override_user_info: false,
+        provision_user_on_every_login: false,
+        organization_provisioning_disabled: false,
+        organization_provisioning_default_role: "member".clone(),
+        redirect_uri: Option.None,
+        dns_resolver: Option.None,
+        saml_enable_single_logout: false,
+        saml_allow_idp_initiated: false,
+        saml_enable_in_response_to_validation: true,
+        saml_request_ttl: 300_000u64,
+        saml_logout_request_ttl: 300_000u64,
+        saml_clock_skew: 300_000u64,
+        saml_require_timestamps: false,
+        saml_max_response_size: 262_144u64,
+        saml_max_metadata_size: 102_400u64,
+        saml_want_logout_request_signed: false,
+        saml_want_logout_response_signed: false,
+        saml_idp_initiated_callback_url: Option.None,
+        saml_algorithms_on_deprecated: "warn".clone(),
+        saml_allowed_signature_algorithms: Vec.new<str>(),
+        saml_allowed_digest_algorithms: Vec.new<str>(),
+        saml_allowed_key_encryption_algorithms: Vec.new<str>(),
+        saml_allowed_data_encryption_algorithms: Vec.new<str>(),
+        default_sso: Vec.new<DefaultSsoProvider>(),
+        resolve_user_mode: "default".clone(),
+        resolve_user_scim_connection_id: Option.None,
+        resolve_user_reject_code: Option.None,
+        resolve_user_reject_message: Option.None,
+    }
+}
+
+@derive(Eq)
+pub struct ScimCredentialConfig {
+    pub id: str,
+    pub token: str,
+    pub scopes: Vec<str>,
+    pub expires_at_unix_ms: Option<i64>,
+}
+
+@derive(Eq)
+pub struct ScimConnectionConfig {
+    pub id: str,
+    pub provisioning_domain_id: Option<str>,
+    pub credentials: Vec<ScimCredentialConfig>,
+}
+
+@derive(Eq)
+pub struct ScimDynamicCredentialConfig {
+    pub token: str,
+    pub kind: str,
+    pub connection_id: Option<str>,
+    pub provisioning_domain_id: Option<str>,
+    pub credential_id: Option<str>,
+    pub scopes: Vec<str>,
+    pub expires_at_unix_ms: Option<i64>,
+    pub resolved_connection_id: Option<str>,
+    pub resolved_provisioning_domain_id: Option<str>,
+}
+
+@derive(Eq)
+pub struct ScimRoleMappingConfig {
+    pub group_external_id: Option<str>,
+    pub group_display_name: Option<str>,
+    pub roles: Vec<str>,
+}
+
+/// Typed SCIM 2.0 service-provider options replacing upstream JavaScript
+/// connection, identity, projection and compatibility callbacks.
+@derive(Eq)
+pub struct ScimSettings {
+    pub enabled: bool,
+    pub connections: Vec<ScimConnectionConfig>,
+    pub managed_connections_enabled: bool,
+    pub managed_credential_hash_secret: Option<str>,
+    pub managed_max_active_credentials: u64,
+    pub managed_last_used_write_interval_seconds: u64,
+    pub dynamic_auth_enabled: bool,
+    pub dynamic_credentials: Vec<ScimDynamicCredentialConfig>,
+    pub identity_resolve_mode: str,
+    pub identity_link_profile: str,
+    pub identity_link_emails: Vec<str>,
+    pub identity_reject_code: Option<str>,
+    pub identity_reject_message: Option<str>,
+    pub organization_projection_enabled: bool,
+    pub organization_membership_source: str,
+    pub organization_default_role: str,
+    pub role_mappings: Vec<ScimRoleMappingConfig>,
+    pub entra_accept_legacy_group_schema: bool,
+}
+
+pub fn ScimSettings.default() -> ScimSettings {
+    ScimSettings {
+        enabled: false,
+        connections: Vec.new<ScimConnectionConfig>(),
+        managed_connections_enabled: false,
+        managed_credential_hash_secret: Option.None,
+        managed_max_active_credentials: 5u64,
+        managed_last_used_write_interval_seconds: 300u64,
+        dynamic_auth_enabled: false,
+        dynamic_credentials: Vec.new<ScimDynamicCredentialConfig>(),
+        identity_resolve_mode: "create".clone(),
+        identity_link_profile: "preserve".clone(),
+        identity_link_emails: Vec.new<str>(),
+        identity_reject_code: Option.None,
+        identity_reject_message: Option.None,
+        organization_projection_enabled: false,
+        organization_membership_source: "groups".clone(),
+        organization_default_role: "member".clone(),
+        role_mappings: Vec.new<ScimRoleMappingConfig>(),
+        entra_accept_legacy_group_schema: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OAuthProviderRedirectMode {
+    Never,
+    Always,
+    WhenNoActiveOrganization,
+}
+
+@derive(Copy, Eq)
+pub enum OAuthProviderReferenceMode {
+    None,
+    ActiveOrganization,
+    Static,
+}
+
+@derive(Copy, Eq)
+pub enum OAuthProviderClientSecretStore {
+    Hashed,
+    Encrypted,
+}
+
+@derive(Eq)
+pub struct OAuthProviderInitialAccessToken {
+    pub token: str,
+    pub reference_id: Option<str>,
+}
+
+/// Typed declarative form of one configured `oauthProvider.resources` entry.
+@derive(Eq)
+pub struct OAuthProviderResourceInput {
+    pub identifier: str,
+    pub name: Option<str>,
+    pub access_token_ttl: Option<u64>,
+    pub refresh_token_ttl: Option<u64>,
+    pub signing_algorithm: Option<str>,
+    pub signing_key_id: Option<str>,
+    pub allowed_scopes: Option<Vec<str>>,
+    pub custom_claims_json: Option<str>,
+    pub dpop_bound_access_tokens_required: Option<bool>,
+    pub disabled: Option<bool>,
+    pub metadata_json: Option<str>,
+}
+
+/// Matched `@better-auth/oauth-provider` v1.7.31 plugin options. Upstream
+/// JavaScript callbacks map to typed declarative settings (redirect origin
+/// allowlists, flow rules, privilege allowlists, static initial-access
+/// tokens); arbitrary callbacks and unknown options are rejected.
+@derive(Eq)
+pub struct OAuthProviderSettings {
+    pub enabled: bool,
+    pub login_page: str,
+    pub consent_page: str,
+    pub scopes: Vec<str>,
+    pub require_openid: bool,
+    pub allow_dynamic_client_registration: bool,
+    pub allow_unauthenticated_client_registration: bool,
+    pub allow_public_client_prelogin: bool,
+    pub disable_jwt_plugin: bool,
+    pub grant_types: Vec<str>,
+    pub allow_insecure_redirect_origins: Vec<str>,
+    pub validate_redirect_origins: Vec<str>,
+    pub pairwise_secret: Option<str>,
+    pub client_registration_default_scopes: Option<Vec<str>>,
+    pub client_registration_allowed_scopes: Option<Vec<str>>,
+    pub client_registration_require_pkce: bool,
+    pub client_registration_default_application_type: str,
+    pub client_registration_client_secret_expiration: Option<u64>,
+    pub prefix_client_secret: Option<str>,
+    pub store_client_secret: OAuthProviderClientSecretStore,
+    pub store_client_secret_explicit: bool,
+    pub advertised_scopes_supported: Option<Vec<str>>,
+    pub advertised_claims_supported: Option<Vec<str>>,
+    pub advertised_token_endpoint_auth_methods_supported: Option<Vec<str>>,
+    pub client_reference_mode: OAuthProviderReferenceMode,
+    pub client_reference_value: Option<str>,
+    pub client_privileges_enabled: bool,
+    pub client_privileges_allowed_emails: Vec<str>,
+    pub client_privileges_allowed_roles: Vec<str>,
+    pub client_privileges_configure_scopes: bool,
+    pub trusted_client_ids: Vec<str>,
+    pub allow_client_key_rotation: bool,
+    pub assertion_max_lifetime_seconds: u64,
+    pub assertion_clock_tolerance_seconds: u64,
+    pub code_expires_in_seconds: u64,
+    pub access_token_expires_in_seconds: u64,
+    pub m2m_access_token_expires_in_seconds: u64,
+    pub id_token_expires_in_seconds: u64,
+    pub refresh_token_expires_in_seconds: u64,
+    pub refresh_token_reuse_interval_seconds: u64,
+    pub prefix_opaque_access_token: Option<str>,
+    pub prefix_refresh_token: Option<str>,
+    pub dpop_proof_max_age_seconds: u64,
+    pub dpop_signing_algorithms: Vec<str>,
+    pub signup_page: Option<str>,
+    pub signup_should_redirect: bool,
+    pub signup_redirect_page: Option<str>,
+    pub select_account_page: Option<str>,
+    pub select_account_should_redirect: bool,
+    pub post_login_page: Option<str>,
+    pub post_login_should_redirect: OAuthProviderRedirectMode,
+    pub post_login_consent_reference_id: str,
+    pub initial_access_tokens: Vec<OAuthProviderInitialAccessToken>,
+    pub resources: Vec<OAuthProviderResourceInput>,
+    pub resource_seed_mode: str,
+    pub resource_seed_scope: str,
+    pub enforce_per_client_resources: bool,
+    pub client_registration_default_resources: Vec<str>,
+    pub client_registration_allowed_resources: Vec<str>,
+    pub identifier_validator_allowed_prefixes: Vec<str>,
+    pub identifier_validator_denied_prefixes: Vec<str>,
+    pub resource_privileges_enabled: bool,
+    pub resource_privileges_allowed_emails: Vec<str>,
+    pub resource_privileges_allowed_roles: Vec<str>,
+    pub resource_privileges_actions: Vec<str>,
+}
+
+pub fn OAuthProviderSettings.default() -> OAuthProviderSettings {
+    let scopes: Vec<str> = Vec.new<str>()
+    scopes.push("openid".clone())
+    scopes.push("profile".clone())
+    scopes.push("email".clone())
+    scopes.push("offline_access".clone())
+    let grants: Vec<str> = Vec.new<str>()
+    grants.push("authorization_code".clone())
+    grants.push("client_credentials".clone())
+    grants.push("refresh_token".clone())
+    OAuthProviderSettings {
+        enabled: false,
+        login_page: "/login".clone(),
+        consent_page: "/consent".clone(),
+        scopes: scopes,
+        require_openid: false,
+        allow_dynamic_client_registration: false,
+        allow_unauthenticated_client_registration: false,
+        allow_public_client_prelogin: false,
+        disable_jwt_plugin: false,
+        grant_types: grants,
+        allow_insecure_redirect_origins: Vec.new<str>(),
+        validate_redirect_origins: Vec.new<str>(),
+        pairwise_secret: Option.None,
+        client_registration_default_scopes: Option.None,
+        client_registration_allowed_scopes: Option.None,
+        client_registration_require_pkce: true,
+        client_registration_default_application_type: "web".clone(),
+        client_registration_client_secret_expiration: Option.None,
+        prefix_client_secret: Option.None,
+        store_client_secret: .Hashed,
+        store_client_secret_explicit: false,
+        advertised_scopes_supported: Option.None,
+        advertised_claims_supported: Option.None,
+        advertised_token_endpoint_auth_methods_supported: Option.None,
+        client_reference_mode: .None,
+        client_reference_value: Option.None,
+        client_privileges_enabled: false,
+        client_privileges_allowed_emails: Vec.new<str>(),
+        client_privileges_allowed_roles: Vec.new<str>(),
+        client_privileges_configure_scopes: true,
+        trusted_client_ids: Vec.new<str>(),
+        allow_client_key_rotation: false,
+        assertion_max_lifetime_seconds: 300u64,
+        assertion_clock_tolerance_seconds: 0u64,
+        code_expires_in_seconds: 600u64,
+        access_token_expires_in_seconds: 3600u64,
+        m2m_access_token_expires_in_seconds: 3600u64,
+        id_token_expires_in_seconds: 36000u64,
+        refresh_token_expires_in_seconds: 2592000u64,
+        refresh_token_reuse_interval_seconds: 0u64,
+        prefix_opaque_access_token: Option.None,
+        prefix_refresh_token: Option.None,
+        dpop_proof_max_age_seconds: 300u64,
+        dpop_signing_algorithms: {
+            let algs: Vec<str> = Vec.new<str>()
+            algs.push("EdDSA".clone())
+            algs.push("ES256".clone())
+            algs.push("ES512".clone())
+            algs.push("PS256".clone())
+            algs.push("RS256".clone())
+            algs
+        },
+        signup_page: Option.None,
+        signup_should_redirect: false,
+        signup_redirect_page: Option.None,
+        select_account_page: Option.None,
+        select_account_should_redirect: false,
+        post_login_page: Option.None,
+        post_login_should_redirect: .Never,
+        post_login_consent_reference_id: "none".clone(),
+        initial_access_tokens: Vec.new<OAuthProviderInitialAccessToken>(),
+        resources: Vec.new<OAuthProviderResourceInput>(),
+        resource_seed_mode: "insertOnly".clone(),
+        resource_seed_scope: "adapter".clone(),
+        enforce_per_client_resources: true,
+        client_registration_default_resources: Vec.new<str>(),
+        client_registration_allowed_resources: Vec.new<str>(),
+        identifier_validator_allowed_prefixes: Vec.new<str>(),
+        identifier_validator_denied_prefixes: Vec.new<str>(),
+        resource_privileges_enabled: false,
+        resource_privileges_allowed_emails: Vec.new<str>(),
+        resource_privileges_allowed_roles: Vec.new<str>(),
+        resource_privileges_actions: Vec.new<str>(),
+    }
+}
+
+pub fn oauth_provider_store_client_secret(
+    settings: OAuthProviderSettings,
+) -> OAuthProviderClientSecretStore {
+    if settings.store_client_secret_explicit {
+        settings.store_client_secret
+    } else if settings.disable_jwt_plugin {
+        .Encrypted
+    } else {
+        .Hashed
+    }
+}
+
+/// Parse the pinned Better Auth `TimeString` formats used by the
+/// device-authorization `expiresIn` and `interval` options. Positive bounded
+/// durations only; sign/ago forms are rejected by returning None.
+pub fn device_authorization_parse_time_ms(text: str) -> Option<i64> {
+    if text.is_empty() || text.len > 128u64 {
+        return Option.None
+    }
+    let trimmed: str = text.trim().clone()
+    let index: u64 = 0u64
+    if index < trimmed.len {
+        let first: u8 = trimmed.byte(index)
+        if first == 43u8 || first == 45u8 {
+            if first == 45u8 {
+                return Option.None
+            }
+            index += 1u64
+            if index < trimmed.len && trimmed.byte(index) == 32u8 {
+                index += 1u64
+            }
+        }
+    }
+    let number_start: u64 = index
+    let digits: u64 = 0u64
+    let dots: u64 = 0u64
+    while index < trimmed.len {
+        let b: u8 = trimmed.byte(index)
+        if b >= 48u8 && b <= 57u8 {
+            digits += 1u64
+        } else if b == 46u8 {
+            if digits == 0u64 || dots > 0u64 {
+                return Option.None
+            }
+            dots += 1u64
+        } else {
+            break
+        }
+        index += 1u64
+    }
+    if digits == 0u64 || index == number_start {
+        return Option.None
+    }
+    if index < trimmed.len && trimmed.byte(index) == 46u8 {
+        return Option.None
+    }
+    let number_text: str = trimmed[number_start..index].clone()
+    while index < trimmed.len && trimmed.byte(index) == 32u8 {
+        index += 1u64
+    }
+    let unit_start: u64 = index
+    while index < trimmed.len {
+        let b: u8 = trimmed.byte(index)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !alpha {
+            break
+        }
+        index += 1u64
+    }
+    if index == unit_start {
+        return Option.None
+    }
+    let unit: str = credential_ascii_lower(
+        trimmed[unit_start..index].clone(),
+    )
+    let remainder: str = trimmed[index..trimmed.len].trim().clone()
+    if !remainder.is_empty() {
+        let lower_remainder: str =
+            credential_ascii_lower(remainder.clone())
+        if lower_remainder != "ago" && lower_remainder != "from now" {
+            return Option.None
+        }
+        return Option.None
+    }
+    let unit_ms: f64 = if unit == "y" || unit == "yr" || unit == "yrs"
+        || unit == "year" || unit == "years"
+    {
+        31_557_600_000.0
+    } else if unit == "mo" || unit == "month" || unit == "months" {
+        2_592_000_000.0
+    } else if unit == "w" || unit == "week" || unit == "weeks" {
+        604_800_000.0
+    } else if unit == "d" || unit == "day" || unit == "days" {
+        86_400_000.0
+    } else if unit == "h" || unit == "hr" || unit == "hrs"
+        || unit == "hour" || unit == "hours"
+    {
+        3_600_000.0
+    } else if unit == "m" || unit == "min" || unit == "mins"
+        || unit == "minute" || unit == "minutes"
+    {
+        60_000.0
+    } else if unit == "s" || unit == "sec" || unit == "secs"
+        || unit == "second" || unit == "seconds"
+    {
+        1_000.0
+    } else {
+        return Option.None
+    };
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(number_text)?)
+    } catch {
+        _ => Option.None,
+    };
+    let number: f64 = match parsed {
+        .Some(value) => value,
+        .None => return Option.None,
+    };
+    let result: f64 = number * unit_ms
+    if !result.is_finite() || result < 1.0
+        || result > DEVICE_AUTHORIZATION_MAX_DURATION_MS.to_f64()
+    {
+        return Option.None
+    }
+    let floored: i64 = result.to_i64()
+    if floored < 1i64 {
+        return Option.None
+    }
+    Option.Some(floored)
+}
+
+pub fn passkey_supported_algorithm_ids() -> Vec<i64> {
+    let ids: Vec<i64> = Vec.new<i64>()
+    ids.push(-8i64)
+    ids.push(-7i64)
+    ids.push(-36i64)
+    ids.push(-37i64)
+    ids.push(-38i64)
+    ids.push(-39i64)
+    ids.push(-257i64)
+    ids.push(-258i64)
+    ids.push(-259i64)
+    ids.push(-65535i64)
+    ids.push(-35i64)
+    ids
+}
+
+pub fn passkey_default_offered_algorithm_ids() -> Vec<i64> {
+    let ids: Vec<i64> = Vec.new<i64>()
+    ids.push(-8i64)
+    ids.push(-7i64)
+    ids.push(-257i64)
+    ids
+}
+
+/// Parse Better Auth `TimeString` spans (`"15m"`, `"1 hour"`, `"-5m"`,
+/// `"2 hours ago"`) and return rounded seconds, matching `sec()` in
+/// `packages/better-auth/src/utils/time.ts`.
+pub fn jwt_time_span_seconds(text: str) -> Option<i64> {
+    let lower: str = credential_ascii_lower(text.clone())
+    if lower.is_empty() || lower.len > 128u64 {
+        return Option.None
+    }
+    let mut_pos: u64 = 0u64
+    let mut_prefix: str = ""
+    let first: u8 = lower.byte(0u64)
+    if first == 43u8 || first == 45u8 {
+        mut_prefix = if first == 45u8 { "-".clone() } else { "+".clone() }
+        mut_pos = 1u64
+        if mut_pos < lower.len && lower.byte(mut_pos) == 32u8 {
+            mut_pos += 1u64
+        }
+    }
+    let num_start: u64 = mut_pos
+    let mut_digits: u64 = 0u64
+    let mut_dot: bool = false
+    let mut_frac_digits: u64 = 0u64
+    while mut_pos < lower.len {
+        let b: u8 = lower.byte(mut_pos)
+        if b >= 48u8 && b <= 57u8 {
+            if mut_dot {
+                mut_frac_digits += 1u64
+            } else {
+                mut_digits += 1u64
+            }
+            mut_pos += 1u64
+        } else if b == 46u8 && !mut_dot && mut_digits > 0u64 {
+            mut_dot = true
+            mut_pos += 1u64
+        } else {
+            break
+        }
+    }
+    if mut_digits == 0u64 || (mut_dot && mut_frac_digits == 0u64) {
+        return Option.None
+    }
+    let number_text: str = lower[num_start..mut_pos].clone()
+    if mut_pos < lower.len && lower.byte(mut_pos) == 32u8 {
+        mut_pos += 1u64
+    }
+    let unit_start: u64 = mut_pos
+    while mut_pos < lower.len {
+        let b: u8 = lower.byte(mut_pos)
+        if (b >= 97u8 && b <= 122u8) {
+            mut_pos += 1u64
+        } else {
+            break
+        }
+    }
+    if mut_pos == unit_start {
+        return Option.None
+    }
+    let unit: str = lower[unit_start..mut_pos].clone()
+    let mut_suffix: str = ""
+    if mut_pos < lower.len {
+        if lower.byte(mut_pos) != 32u8 {
+            return Option.None
+        }
+        let rest: str = lower[mut_pos + 1u64..lower.len].clone()
+        if rest != "ago" && rest != "from now" {
+            return Option.None
+        }
+        mut_suffix = rest
+    }
+    if !mut_prefix.is_empty() && !mut_suffix.is_empty() {
+        return Option.None
+    }
+    let parsed_number: Option<f64> = try {
+        Option.Some(std.num.parse_f64(number_text)?)
+    } catch {
+        _ => Option.None,
+    };
+    let n: f64 = match parsed_number {
+        .Some(value) => if value.is_finite() { value } else { return Option.None },
+        .None => return Option.None,
+    };
+    let unit_ms: f64 = if unit == "years" || unit == "year" || unit == "yrs"
+        || unit == "yr" || unit == "y"
+    {
+        365.25 * 86_400_000.0
+    } else if unit == "months" || unit == "month" || unit == "mo" {
+        30.0 * 86_400_000.0
+    } else if unit == "weeks" || unit == "week" || unit == "w" {
+        7.0 * 86_400_000.0
+    } else if unit == "days" || unit == "day" || unit == "d" {
+        86_400_000.0
+    } else if unit == "hours" || unit == "hour" || unit == "hrs" || unit == "hr"
+        || unit == "h"
+    {
+        3_600_000.0
+    } else if unit == "minutes" || unit == "minute" || unit == "mins"
+        || unit == "min" || unit == "m"
+    {
+        60_000.0
+    } else if unit == "seconds" || unit == "second" || unit == "secs"
+        || unit == "sec" || unit == "s"
+    {
+        1_000.0
+    } else {
+        return Option.None
+    };
+    let mut_ms: f64 = n * unit_ms
+    if mut_prefix == "-" || mut_suffix == "ago" {
+        mut_ms = -mut_ms
+    }
+    let seconds_f: f64 = mut_ms / 1_000.0
+    let rounded: f64 = std.f64.floor(seconds_f + 0.5)
+    if !rounded.is_finite() || rounded > 9_000_000_000_000.0
+        || rounded < -9_000_000_000_000.0
+    {
+        return Option.None
+    }
+    Option.Some(rounded.to_i64())
 }
 
 @derive(Copy, Eq)
@@ -1379,6 +2527,130 @@ pub fn OrganizationSettings.default() -> OrganizationSettings {
         teams_allow_removing_all_teams: false,
         dynamic_access_control_enabled: false,
         dynamic_maximum_roles_per_organization: Option.None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ApiKeyStorageMode {
+    Database,
+    SecondaryStorage,
+}
+
+@derive(Copy, Eq)
+pub enum ApiKeyReferences {
+    User,
+    Organization,
+}
+
+@derive(Copy, Eq)
+pub enum ApiKeyGeneratorKind {
+    Default,
+    Fixed,
+    Prefix,
+    Suffix,
+}
+
+/// One matched `api-key` plugin configuration. Upstream JavaScript callbacks
+/// are rejected at the profile/TOML boundary; custom key generation maps to a
+/// declarative generator and permissions map to typed statements.
+@derive(Eq)
+pub struct ApiKeyConfiguration {
+    pub config_id: Option<str>,
+    pub api_key_headers: Vec<str>,
+    pub disable_key_hashing: bool,
+    pub starting_characters_should_store: bool,
+    pub starting_characters_length: u64,
+    pub default_key_length: u64,
+    pub default_prefix: Option<str>,
+    pub maximum_prefix_length: u64,
+    pub minimum_prefix_length: u64,
+    pub require_name: bool,
+    pub maximum_name_length: u64,
+    pub minimum_name_length: u64,
+    pub enable_metadata: bool,
+    pub key_expiration_default_expires_in: Option<u64>,
+    pub key_expiration_disable_custom_expires_time: bool,
+    pub key_expiration_max_expires_in: u64,
+    pub key_expiration_min_expires_in: u64,
+    pub rate_limit_enabled: bool,
+    pub rate_limit_time_window: u64,
+    pub rate_limit_max_requests: u64,
+    pub enable_session_for_api_keys: bool,
+    pub default_permissions: Option<Vec<AccessStatement>>,
+    pub key_generator_kind: ApiKeyGeneratorKind,
+    pub key_generator_value: str,
+    pub storage: ApiKeyStorageMode,
+    pub fallback_to_database: bool,
+    pub defer_updates: bool,
+    pub references: ApiKeyReferences,
+}
+
+pub fn ApiKeyConfiguration.default() -> ApiKeyConfiguration {
+    let headers: Vec<str> = Vec.new<str>()
+    headers.push(DEFAULT_API_KEY_HEADER.clone())
+    ApiKeyConfiguration {
+        config_id: Option.None,
+        api_key_headers: headers,
+        disable_key_hashing: false,
+        starting_characters_should_store: true,
+        starting_characters_length: DEFAULT_API_KEY_START_CHARACTERS_LENGTH,
+        default_key_length: DEFAULT_API_KEY_KEY_LENGTH,
+        default_prefix: Option.None,
+        maximum_prefix_length: DEFAULT_API_KEY_MAX_PREFIX_LENGTH,
+        minimum_prefix_length: DEFAULT_API_KEY_MIN_PREFIX_LENGTH,
+        require_name: false,
+        maximum_name_length: DEFAULT_API_KEY_MAX_NAME_LENGTH,
+        minimum_name_length: DEFAULT_API_KEY_MIN_NAME_LENGTH,
+        enable_metadata: false,
+        key_expiration_default_expires_in: Option.None,
+        key_expiration_disable_custom_expires_time: false,
+        key_expiration_max_expires_in: DEFAULT_API_KEY_MAX_EXPIRES_IN_DAYS,
+        key_expiration_min_expires_in: DEFAULT_API_KEY_MIN_EXPIRES_IN_DAYS,
+        rate_limit_enabled: true,
+        rate_limit_time_window: DEFAULT_API_KEY_RATE_LIMIT_TIME_WINDOW_MS,
+        rate_limit_max_requests: DEFAULT_API_KEY_RATE_LIMIT_MAX_REQUESTS,
+        enable_session_for_api_keys: false,
+        default_permissions: Option.None,
+        key_generator_kind: .Default,
+        key_generator_value: "".clone(),
+        storage: .Database,
+        fallback_to_database: false,
+        defer_updates: false,
+        references: .User,
+    }
+}
+
+/// Matched `api-key` plugin options. Multiple configurations require unique
+/// explicit `config_id` values; a single configuration may omit it.
+@derive(Eq)
+pub struct ApiKeySettings {
+    pub enabled: bool,
+    pub configurations: Vec<ApiKeyConfiguration>,
+}
+
+pub fn ApiKeySettings.default() -> ApiKeySettings {
+    ApiKeySettings {
+        enabled: false,
+        configurations: Vec.new<ApiKeyConfiguration>(),
+    }
+}
+
+/// Schema defaults for the `apikey` table rate-limit columns mirror upstream:
+/// a single configuration contributes its defaults; multiple configurations
+/// use the upstream fallbacks.
+pub fn api_key_default_rate_limit_max(config: Config) -> u64 {
+    if config.api_key.configurations.len() == 1u64 {
+        config.api_key.configurations[0u64].rate_limit_max_requests
+    } else {
+        DEFAULT_API_KEY_RATE_LIMIT_MAX_REQUESTS
+    }
+}
+
+pub fn api_key_default_rate_limit_time_window(config: Config) -> u64 {
+    if config.api_key.configurations.len() == 1u64 {
+        config.api_key.configurations[0u64].rate_limit_time_window
+    } else {
+        DEFAULT_API_KEY_RATE_LIMIT_TIME_WINDOW_MS
     }
 }
 
@@ -2682,6 +3954,363 @@ pub fn apply_organization_models(config: Config) -> Config {
     }
 }
 
+pub fn api_key_model_config(table: str) -> ModelConfig {
+    ModelConfig {
+        model: "apikey".clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware api-key model contribution while preserving any
+/// configured `apikey` table/field mappings.
+pub fn apply_api_key_model_entries(models: Vec<ModelConfig>) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have: bool = false
+    for entry in models {
+        if entry.model == "apikey" {
+            mut_have = true
+        }
+        out.push(entry.clone())
+    }
+    if !mut_have {
+        out.push(api_key_model_config(DEFAULT_API_KEY_TABLE.clone()))
+    }
+    out
+}
+
+/// Apply the config-aware api-key model mappings when the feature is enabled.
+pub fn apply_api_key_models(config: Config) -> Config {
+    if !config.features.api_key {
+        return config.clone()
+    }
+    Config {
+        models: apply_api_key_model_entries(config.models.clone()),
+        ..config.clone()
+    }
+}
+
+pub fn jwt_model_config(table: str) -> ModelConfig {
+    ModelConfig {
+        model: "jwks".clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware jwks model contribution while preserving any
+/// configured `jwks` table/field mappings.
+pub fn apply_jwt_model_entries(models: Vec<ModelConfig>) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have: bool = false
+    for entry in models {
+        if entry.model == "jwks" {
+            mut_have = true
+        }
+        out.push(entry.clone())
+    }
+    if !mut_have {
+        out.push(jwt_model_config(DEFAULT_JWKS_TABLE.clone()))
+    }
+    out
+}
+
+pub fn passkey_model_config(table: str) -> ModelConfig {
+    ModelConfig {
+        model: "passkey".clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware passkey model contribution while preserving any
+/// configured `passkey` table/field mappings.
+pub fn apply_passkey_model_entries(models: Vec<ModelConfig>) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have: bool = false
+    for entry in models {
+        if entry.model == "passkey" {
+            mut_have = true
+        }
+        out.push(entry.clone())
+    }
+    if !mut_have {
+        out.push(passkey_model_config(DEFAULT_PASSKEY_TABLE.clone()))
+    }
+    out
+}
+
+/// Apply the config-aware passkey model mappings when the feature is enabled.
+pub fn apply_passkey_models(config: Config) -> Config {
+    if !config.features.passkey {
+        return config.clone()
+    }
+    Config {
+        models: apply_passkey_model_entries(config.models.clone()),
+        ..config.clone()
+    }
+}
+
+pub fn siwe_model_config(table: str) -> ModelConfig {
+    ModelConfig {
+        model: "walletAddress".clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware walletAddress model contribution while preserving any
+/// configured `walletAddress` table/field mappings.
+pub fn apply_siwe_model_entries(models: Vec<ModelConfig>) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have: bool = false
+    for entry in models {
+        if entry.model == "walletAddress" {
+            mut_have = true
+        }
+        out.push(entry.clone())
+    }
+    if !mut_have {
+        out.push(siwe_model_config(DEFAULT_SIWE_TABLE.clone()))
+    }
+    out
+}
+
+/// Apply the config-aware SIWE wallet model mappings when enabled.
+pub fn apply_siwe_models(config: Config) -> Config {
+    if !config.features.siwe {
+        return config.clone()
+    }
+    Config {
+        models: apply_siwe_model_entries(config.models.clone()),
+        ..config.clone()
+    }
+}
+
+pub fn device_authorization_model_config(table: str) -> ModelConfig {
+    ModelConfig {
+        model: "deviceCode".clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware deviceCode model contribution while preserving any
+/// configured `deviceCode` table/field mappings.
+pub fn apply_device_authorization_model_entries(
+    models: Vec<ModelConfig>,
+) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have: bool = false
+    for entry in models {
+        if entry.model == "deviceCode" {
+            mut_have = true
+        }
+        out.push(entry.clone())
+    }
+    if !mut_have {
+        out.push(
+            device_authorization_model_config(
+                DEFAULT_DEVICE_AUTHORIZATION_TABLE.clone(),
+            ),
+        )
+    }
+    out
+}
+
+/// Apply the config-aware deviceCode model mappings when enabled.
+pub fn apply_device_authorization_models(config: Config) -> Config {
+    if !config.features.device_authorization {
+        return config.clone()
+    }
+    Config {
+        models: apply_device_authorization_model_entries(
+            config.models.clone(),
+        ),
+        ..config.clone()
+    }
+}
+
+pub fn oauth_provider_model_config(table: str, model: str) -> ModelConfig {
+    ModelConfig {
+        model: model.clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware oauthClient/oauthConsent/oauthClientAssertion model
+/// contributions while preserving configured table/field mappings.
+pub fn apply_oauth_provider_model_entries(
+    models: Vec<ModelConfig>,
+) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have_client: bool = false
+    let mut_have_consent: bool = false
+    let mut_have_assertion: bool = false
+    let mut_have_refresh: bool = false
+    let mut_have_access: bool = false
+    let mut_have_resource: bool = false
+    let mut_have_client_resource: bool = false
+    for entry in models {
+        if entry.model == "oauthClient" {
+            mut_have_client = true
+        } else if entry.model == "oauthConsent" {
+            mut_have_consent = true
+        } else if entry.model == "oauthClientAssertion" {
+            mut_have_assertion = true
+        } else if entry.model == "oauthRefreshToken" {
+            mut_have_refresh = true
+        } else if entry.model == "oauthAccessToken" {
+            mut_have_access = true
+        } else if entry.model == "oauthResource" {
+            mut_have_resource = true
+        } else if entry.model == "oauthClientResource" {
+            mut_have_client_resource = true
+        }
+        out.push(entry.clone())
+    }
+    if !mut_have_client {
+        out.push(oauth_provider_model_config(
+            "oauthClient".clone(),
+            "oauthClient".clone(),
+        ))
+    }
+    if !mut_have_consent {
+        out.push(oauth_provider_model_config(
+            "oauthConsent".clone(),
+            "oauthConsent".clone(),
+        ))
+    }
+    if !mut_have_assertion {
+        out.push(oauth_provider_model_config(
+            "oauthClientAssertion".clone(),
+            "oauthClientAssertion".clone(),
+        ))
+    }
+    if !mut_have_refresh {
+        out.push(oauth_provider_model_config(
+            "oauthRefreshToken".clone(),
+            "oauthRefreshToken".clone(),
+        ))
+    }
+    if !mut_have_access {
+        out.push(oauth_provider_model_config(
+            "oauthAccessToken".clone(),
+            "oauthAccessToken".clone(),
+        ))
+    }
+    if !mut_have_resource {
+        out.push(oauth_provider_model_config(
+            "oauthResource".clone(),
+            "oauthResource".clone(),
+        ))
+    }
+    if !mut_have_client_resource {
+        out.push(oauth_provider_model_config(
+            "oauthClientResource".clone(),
+            "oauthClientResource".clone(),
+        ))
+    }
+    out
+}
+
+pub fn sso_provider_model_config(table: str) -> ModelConfig {
+    ModelConfig {
+        model: "ssoProvider".clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware ssoProvider model contribution while preserving any
+/// configured table/field mappings.
+pub fn apply_sso_model_entries(
+    models: Vec<ModelConfig>,
+) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_have: bool = false
+    for entry in models {
+        if entry.model == "ssoProvider" {
+            mut_have = true
+        }
+        out.push(entry.clone())
+    }
+    if !mut_have {
+        out.push(sso_provider_model_config("ssoProvider".clone()))
+    }
+    out
+}
+
+
+pub fn scim_model_config(table: str, model: str) -> ModelConfig {
+    ModelConfig {
+        model: model.clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply the config-aware SCIM model contributions while preserving any
+/// configured table/field mappings. Managed connection tables are conditional
+/// on the managed connection catalog being configured.
+pub fn apply_scim_model_entries(
+    models: Vec<ModelConfig>,
+    settings: ScimSettings,
+) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let base_models: [str; 7] = [
+        "scimConnectionBinding".clone(),
+        "scimIdentityTombstone".clone(),
+        "scimSubject".clone(),
+        "scimUser".clone(),
+        "scimProjectionGrant".clone(),
+        "scimGroup".clone(),
+        "scimGroupMember".clone(),
+    ]
+    for entry in models {
+        out.push(entry.clone())
+    }
+    for model in base_models {
+        let mut_have: bool = false
+        for entry in out.clone() {
+            if entry.model == model {
+                mut_have = true
+            }
+        }
+        if !mut_have {
+            out.push(scim_model_config(model.clone(), model))
+        }
+    }
+    if settings.managed_connections_enabled {
+        let managed_models: [str; 3] = [
+            "scimManagedConnection".clone(),
+            "scimManagedCredential".clone(),
+            "scimManagedConnectionEvent".clone(),
+        ]
+        for model in managed_models {
+            let mut_have: bool = false
+            for entry in out.clone() {
+                if entry.model == model {
+                    mut_have = true
+                }
+            }
+            if !mut_have {
+                out.push(scim_model_config(model.clone(), model))
+            }
+        }
+    }
+    out
+}
+
 /// Request-local copy of the browser policy and limit settings. It never
 /// carries keys, cookies or other secrets.
 @derive(Eq)
@@ -2810,6 +4439,18 @@ pub struct Config {
     pub generic_oauth: GenericOAuthSettings = GenericOAuthSettings.default(),
     pub oauth_popup: OAuthPopupSettings = OAuthPopupSettings.default(),
     pub oauth_proxy: OAuthProxySettings = OAuthProxySettings.default(),
+    pub bearer: BearerSettings = BearerSettings.default(),
+    pub one_time_token: OneTimeTokenSettings = OneTimeTokenSettings.default(),
+    pub api_key: ApiKeySettings = ApiKeySettings.default(),
+    pub jwt: JwtSettings = JwtSettings.default(),
+    pub passkey: PasskeySettings = PasskeySettings.default(),
+    pub siwe: SiweSettings = SiweSettings.default(),
+    pub device_authorization: DeviceAuthorizationSettings = DeviceAuthorizationSettings.default(),
+    pub oauth_provider: OAuthProviderSettings = OAuthProviderSettings.default(),
+    pub mcp: McpSettings = McpSettings.default(),
+    pub cimd: CimdSettings = CimdSettings.default(),
+    pub sso: SsoSettings = SsoSettings.default(),
+    pub scim: ScimSettings = ScimSettings.default(),
     pub admin: AdminSettings = AdminSettings.default(),
     pub anonymous: AnonymousSettings = AnonymousSettings.default(),
     pub username: UsernameSettings = UsernameSettings.default(),
@@ -2902,6 +4543,18 @@ pub fn Config.default() -> Config {
         generic_oauth: GenericOAuthSettings.default(),
         oauth_popup: OAuthPopupSettings.default(),
         oauth_proxy: OAuthProxySettings.default(),
+        bearer: BearerSettings.default(),
+        one_time_token: OneTimeTokenSettings.default(),
+        api_key: ApiKeySettings.default(),
+        jwt: JwtSettings.default(),
+        passkey: PasskeySettings.default(),
+        siwe: SiweSettings.default(),
+        device_authorization: DeviceAuthorizationSettings.default(),
+        oauth_provider: OAuthProviderSettings.default(),
+        mcp: McpSettings.default(),
+        cimd: CimdSettings.default(),
+        sso: SsoSettings.default(),
+        scim: ScimSettings.default(),
         admin: AdminSettings.default(),
         anonymous: AnonymousSettings.default(),
         username: UsernameSettings.default(),
@@ -5666,6 +7319,591 @@ priv fn same_str_vec(left: Vec<str>, right: Vec<str>) -> bool {
     true
 }
 
+priv fn validate_sso(config: Config) -> () fails { AuthError } {
+    let settings: SsoSettings = config.sso
+    if config.features.sso != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_have_provider: bool = false
+    for entry in config.models {
+        if entry.model == "ssoProvider" {
+            mut_have_provider = true
+        }
+    }
+    if !settings.enabled {
+        if mut_have_provider || settings != SsoSettings.default() {
+            fail invalid_config()
+        }
+        return
+    }
+    if !mut_have_provider {
+        fail invalid_config()
+    }
+    let prefix: str = settings.domain_verification_token_prefix.clone()
+    if prefix.is_empty() || prefix.len > 48u64 {
+        fail invalid_config()
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        let b: u8 = prefix.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 45u8 {
+            fail invalid_config()
+        }
+        i += 1u64
+    }
+    if settings.providers_limit > 1000u64 {
+        fail invalid_config()
+    }
+    if settings.organization_provisioning_default_role != "member"
+        && settings.organization_provisioning_default_role != "admin"
+    {
+        fail invalid_config()
+    }
+    if settings.resolve_user_mode != "default"
+        && settings.resolve_user_mode != "scim_active_link"
+    {
+        fail invalid_config()
+    }
+    if settings.resolve_user_mode == "scim_active_link" {
+        if !config.features.scim || !config.scim.enabled {
+            fail invalid_config()
+        }
+        match settings.resolve_user_scim_connection_id.clone() {
+            .Some(connection_id) => if connection_id.is_empty()
+                || connection_id.len > 255u64
+            {
+                fail invalid_config()
+            },
+            .None => fail invalid_config(),
+        }
+    } else if settings.resolve_user_scim_connection_id is Option.Some { .. } {
+        fail invalid_config()
+    }
+    match settings.resolve_user_reject_code.clone() {
+        .Some(value) => if value.is_empty() || value.len > 255u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.resolve_user_reject_message.clone() {
+        .Some(value) => if value.is_empty() || value.len > 255u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.redirect_uri.clone() {
+        .Some(uri) => if uri.is_empty() || uri.len > 512u64
+            || !valid_error_url(uri)
+        {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.dns_resolver.clone() {
+        .Some(value) => if value.is_empty() || value.len > 512u64
+            || value.contains(" ".clone()) || value.contains("\n".clone())
+            || value.contains("\r".clone())
+        {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    if settings.saml_request_ttl == 0u64 || settings.saml_request_ttl > 86_400_000u64
+        || settings.saml_logout_request_ttl == 0u64
+        || settings.saml_logout_request_ttl > 86_400_000u64
+        || settings.saml_clock_skew > 3_600_000u64
+        || settings.saml_max_response_size < 1024u64
+        || settings.saml_max_response_size > 16_777_216u64
+        || settings.saml_max_metadata_size < 1024u64
+        || settings.saml_max_metadata_size > 16_777_216u64
+    {
+        fail invalid_config()
+    }
+    if settings.saml_algorithms_on_deprecated != "reject"
+        && settings.saml_algorithms_on_deprecated != "warn"
+        && settings.saml_algorithms_on_deprecated != "allow"
+    {
+        fail invalid_config()
+    }
+    for algorithm_list in [
+        settings.saml_allowed_signature_algorithms.clone(),
+        settings.saml_allowed_digest_algorithms.clone(),
+        settings.saml_allowed_key_encryption_algorithms.clone(),
+        settings.saml_allowed_data_encryption_algorithms.clone(),
+    ] {
+        if algorithm_list.len() > 64u64 {
+            fail invalid_config()
+        }
+        for entry in algorithm_list {
+            if entry.is_empty() || entry.len > 256u64
+                || entry.contains("\n".clone()) || entry.contains("\r".clone())
+            {
+                fail invalid_config()
+            }
+        }
+    }
+    match settings.saml_idp_initiated_callback_url.clone() {
+        .Some(url) => if url.is_empty() || url.len > 2048u64
+            || url.contains("#".clone()) || !valid_error_url(url)
+        {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    let mut_seen_default: Vec<str> = Vec.new<str>()
+    for entry in settings.default_sso.clone() {
+        if entry.provider_id.is_empty() || entry.domain.is_empty()
+            || !valid_oauth_issuer(entry.issuer.clone())
+            || entry.client_id.is_empty()
+            || mut_seen_default.contains(entry.provider_id.clone())
+        {
+            fail invalid_config()
+        }
+        mut_seen_default.push(entry.provider_id.clone())
+        let secret_ok: bool = match entry.client_secret.clone() {
+            .Some(value) => !value.is_empty(),
+            .None => false,
+        };
+        if !secret_ok {
+            fail invalid_config()
+        }
+        match entry.token_endpoint_authentication.clone() {
+            .Some(method) => if method != "client_secret_basic"
+                && method != "client_secret_post"
+            {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        for endpoint in [
+            entry.authorization_endpoint.clone(),
+            entry.token_endpoint.clone(),
+            entry.jwks_endpoint.clone(),
+            entry.user_info_endpoint.clone(),
+            entry.discovery_endpoint.clone(),
+        ] {
+            match endpoint {
+                .Some(url) => if url.is_empty() || !valid_oauth_issuer(url) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+priv fn scim_valid_identifier(value: str) -> bool {
+    if value.is_empty() || value.len > 255u64 || value != value.trim() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn scim_valid_scopes(scopes: Vec<str>) -> bool {
+    let seen: Vec<str> = Vec.new<str>()
+    for scope in scopes {
+        if scope != "scim.users.read"
+            && scope != "scim.users.write"
+            && scope != "scim.groups.read"
+            && scope != "scim.groups.write"
+        {
+            return false
+        }
+        if seen.contains(scope.clone()) {
+            return false
+        }
+        seen.push(scope.clone())
+    }
+    true
+}
+
+priv fn scim_has_model(config: Config, model: str) -> bool {
+    for entry in config.models {
+        if entry.model == model {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_scim(config: Config) -> () fails { AuthError } {
+    let settings: ScimSettings = config.scim
+    if config.features.scim != settings.enabled {
+        fail invalid_config()
+    }
+    let base_models: [str; 7] = [
+        "scimConnectionBinding".clone(),
+        "scimIdentityTombstone".clone(),
+        "scimSubject".clone(),
+        "scimUser".clone(),
+        "scimProjectionGrant".clone(),
+        "scimGroup".clone(),
+        "scimGroupMember".clone(),
+    ]
+    let managed_models: [str; 3] = [
+        "scimManagedConnection".clone(),
+        "scimManagedCredential".clone(),
+        "scimManagedConnectionEvent".clone(),
+    ]
+    if !settings.enabled {
+        if settings != ScimSettings.default() {
+            fail invalid_config()
+        }
+        for model in base_models {
+            if scim_has_model(config.clone(), model.clone()) {
+                fail invalid_config()
+            }
+        }
+        for model in managed_models {
+            if scim_has_model(config.clone(), model.clone()) {
+                fail invalid_config()
+            }
+        }
+        return
+    }
+    for model in base_models {
+        if !scim_has_model(config.clone(), model.clone()) {
+            fail invalid_config()
+        }
+    }
+    for model in managed_models {
+        if scim_has_model(config.clone(), model.clone()) != settings.managed_connections_enabled {
+            fail invalid_config()
+        }
+    }
+    if settings.connections.len() == 0u64
+        && !settings.dynamic_auth_enabled
+        && !settings.managed_connections_enabled
+    {
+        fail invalid_config()
+    }
+    let seen_connections: Vec<str> = Vec.new<str>()
+    let seen_tokens: Vec<str> = Vec.new<str>()
+    for connection in settings.connections.clone() {
+        if !scim_valid_identifier(connection.id.clone())
+            || seen_connections.contains(connection.id.clone())
+            || connection.id.starts_with("ba_scim_connection_".clone())
+        {
+            fail invalid_config()
+        }
+        seen_connections.push(connection.id.clone())
+        match connection.provisioning_domain_id.clone() {
+            .Some(domain) => if !scim_valid_identifier(domain) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        if connection.credentials.len() == 0u64 && !settings.dynamic_auth_enabled {
+            fail invalid_config()
+        }
+        let seen_credentials: Vec<str> = Vec.new<str>()
+        for credential in connection.credentials.clone() {
+            if !scim_valid_identifier(credential.id.clone())
+                || seen_credentials.contains(credential.id.clone())
+                || credential.token.is_empty()
+                || credential.token.contains(" ".clone())
+                || credential.token.contains("\t".clone())
+                || credential.token.contains("\n".clone())
+                || credential.token.contains("\r".clone())
+                || seen_tokens.contains(credential.token.clone())
+                || !scim_valid_scopes(credential.scopes.clone())
+            {
+                fail invalid_config()
+            }
+            seen_credentials.push(credential.id.clone())
+            seen_tokens.push(credential.token.clone())
+        }
+    }
+    if settings.managed_connections_enabled {
+        match settings.managed_credential_hash_secret.clone() {
+            .Some(secret) => if secret.len < 32u64 {
+                fail invalid_config()
+            },
+            .None => fail invalid_config(),
+        }
+        if settings.managed_max_active_credentials < 1u64
+            || settings.managed_max_active_credentials > 100u64
+        {
+            fail invalid_config()
+        }
+    } else {
+        match settings.managed_credential_hash_secret.clone() {
+            .Some(_) => fail invalid_config(),
+            .None => (),
+        }
+    }
+    if settings.dynamic_auth_enabled {
+        if settings.dynamic_credentials.len() == 0u64 {
+            fail invalid_config()
+        }
+        for credential in settings.dynamic_credentials.clone() {
+            if credential.token.is_empty()
+                || credential.token.contains(" ".clone())
+                || credential.token.contains("\n".clone())
+                || credential.token.contains("\r".clone())
+                || seen_tokens.contains(credential.token.clone())
+                || !scim_valid_scopes(credential.scopes.clone())
+            {
+                fail invalid_config()
+            }
+            seen_tokens.push(credential.token.clone())
+            if credential.kind != "declared"
+                && credential.kind != "resolved"
+                && credential.kind != "invalid"
+                && credential.kind != "ambiguous"
+                && credential.kind != "throw"
+                && credential.kind != "null"
+            {
+                fail invalid_config()
+            }
+            match credential.connection_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match credential.provisioning_domain_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match credential.credential_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match credential.resolved_connection_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match credential.resolved_provisioning_domain_id.clone() {
+                .Some(value) => if !scim_valid_identifier(value) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+        }
+    } else if settings.dynamic_credentials.len() > 0u64 {
+        fail invalid_config()
+    }
+    if settings.identity_resolve_mode != "create"
+        && settings.identity_resolve_mode != "link_by_email"
+        && settings.identity_resolve_mode != "reject"
+    {
+        fail invalid_config()
+    }
+    if settings.identity_link_profile != "manage"
+        && settings.identity_link_profile != "preserve"
+    {
+        fail invalid_config()
+    }
+    if settings.identity_link_emails.len() > 64u64 {
+        fail invalid_config()
+    }
+    for email in settings.identity_link_emails.clone() {
+        if email.is_empty() || email.len > 254u64 || email.contains(" ".clone()) {
+            fail invalid_config()
+        }
+    }
+    if settings.organization_projection_enabled {
+        if !config.features.organization || !config.organization.enabled {
+            fail invalid_config()
+        }
+        if settings.organization_membership_source != "groups" {
+            fail invalid_config()
+        }
+        if settings.organization_default_role.is_empty()
+            || settings.organization_default_role.len > 64u64
+            || settings.organization_default_role.contains(",".clone())
+        {
+            fail invalid_config()
+        }
+    } else if settings.organization_membership_source != "groups"
+        || settings.organization_default_role != "member"
+        || settings.role_mappings.len() > 0u64
+    {
+        fail invalid_config()
+    }
+    for mapping in settings.role_mappings.clone() {
+        if mapping.group_external_id is Option.None
+            && mapping.group_display_name is Option.None
+        {
+            fail invalid_config()
+        }
+        if mapping.roles.len() == 0u64 || mapping.roles.len() > 16u64 {
+            fail invalid_config()
+        }
+        for role in mapping.roles.clone() {
+            if role.is_empty()
+                || role.len > 64u64
+                || role.contains(",".clone())
+                || role.contains("\n".clone())
+                || role.contains("\r".clone())
+            {
+                fail invalid_config()
+            }
+        }
+    }
+}
+
+priv fn validate_mcp(config: Config) -> () fails { AuthError } {
+    let settings: McpSettings = config.mcp
+    if config.features.mcp != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        if settings != McpSettings.default() {
+            fail invalid_config()
+        }
+        return
+    }
+    if !config.features.oauth_provider || !config.oauth_provider.enabled {
+        fail invalid_config()
+    }
+    match settings.resource.clone() {
+        .Some(resource) => {
+            if mcp_resource_error(resource) != Option.None {
+                fail invalid_config()
+            }
+        },
+        .None => fail invalid_config(),
+    }
+    if settings.path.is_empty()
+        || !settings.path.starts_with("/")
+        || settings.path.contains("?")
+        || settings.path.contains("#")
+        || settings.path.contains(" ")
+    {
+        fail invalid_config()
+    }
+    if settings.name.trim().is_empty() || settings.name.len > 256u64 {
+        fail invalid_config()
+    }
+    if settings.version.trim().is_empty() || settings.version.len > 128u64 {
+        fail invalid_config()
+    }
+    for scope in settings.required_scopes.clone() {
+        if !valid_oauth_scope(scope) {
+            fail invalid_config()
+        }
+    }
+    for scope in settings.challenge_scopes.clone() {
+        if !valid_oauth_scope(scope) {
+            fail invalid_config()
+        }
+    }
+    match settings.issuer.clone() {
+        .Some(issuer) => if issuer.is_empty() || oauthp_url_parse(issuer) is Option.None {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.jwks_url.clone() {
+        .Some(url) => if url.is_empty() || oauthp_url_parse(url) is Option.None {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.refresh_token_reuse_interval_seconds {
+        .Some(seconds) => if seconds > 86_400u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    let effective_reuse: u64 = oauthp_effective_refresh_token_reuse_interval_seconds(config.clone())
+    if effective_reuse > config.oauth_provider.refresh_token_expires_in_seconds {
+        fail invalid_config()
+    }
+}
+
+priv fn validate_cimd(config: Config) -> () fails { AuthError } {
+    let settings: CimdSettings = config.cimd
+    if config.features.cimd != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        if settings != CimdSettings.default() {
+            fail invalid_config()
+        }
+        return
+    }
+    if !config.features.oauth_provider || !config.oauth_provider.enabled {
+        fail invalid_config()
+    }
+    match settings.metadata_profile.clone() {
+        .Some(profile) => if profile != "mcp-2026-07-28" {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    if settings.metadata_revalidation_interval_seconds > 31_536_000u64 {
+        fail invalid_config()
+    }
+    match settings.metadata_stale_if_error_seconds {
+        .Some(seconds) => if seconds > 86_400u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    if settings.max_cache_entries == 0u64 || settings.max_cache_entries > 100_000u64 {
+        fail invalid_config()
+    }
+    if settings.minimum_fetch_interval_seconds > 86_400u64 {
+        fail invalid_config()
+    }
+    if settings.maximum_concurrent_fetches == 0u64
+        || settings.maximum_concurrent_fetches > 1024u64
+        || settings.maximum_concurrent_fetches_per_origin == 0u64
+        || settings.maximum_concurrent_fetches_per_origin > 1024u64
+        || settings.maximum_fetches_per_minute == 0u64
+        || settings.maximum_fetches_per_minute > 100_000u64
+        || settings.maximum_fetches_per_origin_per_minute == 0u64
+        || settings.maximum_fetches_per_origin_per_minute > 100_000u64
+    {
+        fail invalid_config()
+    }
+    for field in settings.origin_bound_fields.clone() {
+        if field.trim().is_empty() || field.len > 128u64 || field.contains(" ") {
+            fail invalid_config()
+        }
+    }
+    match settings.allowed_origins.clone() {
+        .Some(list) => {
+            for origin in list {
+                if !valid_origin(origin.clone()) {
+                    fail invalid_config()
+                }
+            }
+        },
+        .None => (),
+    }
+    if settings.allow_cross_origin_jwks && settings.cross_origin_jwks_origins.len() == 0u64 {
+        fail invalid_config()
+    }
+    for origin in settings.cross_origin_jwks_origins.clone() {
+        if !valid_origin(origin.clone()) {
+            fail invalid_config()
+        }
+    }
+    if !settings.client_store_enabled {
+        fail invalid_config()
+    }
+}
+
 priv fn validate_captcha(config: Config) -> () fails { AuthError } {
     let settings: CaptchaSettings = config.captcha
     if config.features.captcha != settings.enabled {
@@ -6264,6 +8502,416 @@ priv fn validate_oauth_popup(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn validate_bearer(config: Config) -> () fails { AuthError } {
+    let settings: BearerSettings = config.bearer
+    if config.features.bearer != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled && settings.require_signature {
+        fail invalid_config()
+    }
+}
+
+priv fn validate_one_time_token(config: Config) -> () fails { AuthError } {
+    let settings: OneTimeTokenSettings = config.one_time_token
+    if config.features.one_time_token != settings.enabled {
+        fail invalid_config()
+    }
+    if !settings.enabled {
+        let defaults: OneTimeTokenSettings = OneTimeTokenSettings.default()
+        if settings.expires_in_minutes != defaults.expires_in_minutes
+            || settings.disable_client_request != defaults.disable_client_request
+            || settings.disable_set_session_cookie != defaults.disable_set_session_cookie
+            || settings.store_token != defaults.store_token
+            || settings.generate_kind != defaults.generate_kind
+            || !settings.generate_value.is_empty()
+            || settings.set_ott_header_on_new_session != defaults.set_ott_header_on_new_session
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    match settings.generate_kind {
+        .Default => if !settings.generate_value.is_empty() {
+            fail invalid_config()
+        },
+        .Fixed | .Prefix | .Suffix => if settings.generate_value.is_empty()
+            || !valid_bounded_option_text(settings.generate_value.clone(), 1024u64)
+        {
+            fail invalid_config()
+        },
+    }
+}
+
+priv fn valid_api_key_identifier(text: str) -> bool {
+    if text.is_empty() || text.len > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 95u8 && b != 45u8 && b != 46u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_api_key_header_name(text: str) -> bool {
+    if text.is_empty() || text.len > 256u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 95u8 && b != 45u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_api_key_permissions(permissions: Vec<AccessStatement>) -> bool {
+    let seen: Vec<str> = Vec.new<str>()
+    for statement in permissions {
+        if statement.resource.is_empty()
+            || statement.resource.len > 128u64
+            || seen.contains(statement.resource.clone())
+        {
+            return false
+        }
+        seen.push(statement.resource.clone())
+        for action in statement.actions {
+            if action.is_empty() || action.len > 128u64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn validate_api_key_configuration(configuration: ApiKeyConfiguration) -> () fails { AuthError } {
+    match configuration.config_id.clone() {
+        .Some(id) => if !valid_api_key_identifier(id) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    if configuration.api_key_headers.len() == 0u64
+        || configuration.api_key_headers.len() > 16u64
+    {
+        fail invalid_config()
+    }
+    for header in configuration.api_key_headers {
+        if !valid_api_key_header_name(header) {
+            fail invalid_config()
+        }
+    }
+    if configuration.default_key_length == 0u64
+        || configuration.default_key_length > 4096u64
+        || configuration.starting_characters_length > 4096u64
+        || configuration.minimum_prefix_length > configuration.maximum_prefix_length
+        || configuration.maximum_prefix_length > 1024u64
+        || configuration.minimum_name_length > configuration.maximum_name_length
+        || configuration.maximum_name_length > 1024u64
+    {
+        fail invalid_config()
+    }
+    match configuration.default_prefix.clone() {
+        .Some(prefix) => if !valid_bounded_option_text(prefix, 1024u64) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    if configuration.key_expiration_min_expires_in == 0u64
+        || configuration.key_expiration_max_expires_in == 0u64
+        || configuration.key_expiration_min_expires_in > configuration.key_expiration_max_expires_in
+        || configuration.key_expiration_max_expires_in > 36500u64
+    {
+        fail invalid_config()
+    }
+    match configuration.key_expiration_default_expires_in {
+        .Some(seconds) => if seconds == 0u64 || seconds > 315_576_000u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    if configuration.rate_limit_time_window == 0u64
+        || configuration.rate_limit_time_window > 315_576_000_000u64
+        || configuration.rate_limit_max_requests > 1_000_000u64
+    {
+        fail invalid_config()
+    }
+    match configuration.default_permissions.clone() {
+        .Some(permissions) => if !valid_api_key_permissions(permissions) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match configuration.key_generator_kind {
+        .Default => if !configuration.key_generator_value.is_empty() {
+            fail invalid_config()
+        },
+        .Fixed | .Prefix | .Suffix => if configuration.key_generator_value.is_empty()
+            || !valid_bounded_option_text(configuration.key_generator_value.clone(), 1024u64)
+        {
+            fail invalid_config()
+        },
+    }
+    if !(configuration.storage is ApiKeyStorageMode.Database)
+        || configuration.fallback_to_database
+        || configuration.defer_updates
+    {
+        fail invalid_config()
+    }
+}
+
+priv fn validate_api_key(config: Config) -> () fails { AuthError } {
+    let settings: ApiKeySettings = config.api_key
+    if config.features.api_key != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_model: Option<ModelConfig> = Option.None
+    for entry in config.models {
+        if entry.model == "apikey" {
+            mut_model = Option.Some(entry.clone())
+        }
+    }
+    if !settings.enabled {
+        if mut_model is Option.Some { .. }
+            || settings.configurations.len() != 0u64
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if mut_model is Option.None {
+        fail invalid_config()
+    }
+    if settings.configurations.len() == 0u64 {
+        fail invalid_config()
+    }
+    let seen_ids: Vec<str> = Vec.new<str>()
+    let multiple: bool = settings.configurations.len() > 1u64
+    for configuration in settings.configurations {
+        if multiple && configuration.config_id is Option.None {
+            fail invalid_config()
+        }
+        match configuration.config_id.clone() {
+            .Some(id) => {
+                if seen_ids.contains(id.clone()) {
+                    fail invalid_config()
+                }
+                seen_ids.push(id)
+            },
+            .None => (),
+        }
+        validate_api_key_configuration(configuration)?
+    }
+}
+
+priv fn valid_jwt_option_text(text: str, max_len: u64) -> bool {
+    if text.is_empty() || text.len > max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_jwt_jwks_path(text: str) -> bool {
+    if text.is_empty() || text.len > 512u64 || !text.starts_with("/") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 63u8 || b == 35u8 {
+            return false
+        }
+        i += 1u64
+    }
+    if text.contains("..") {
+        return false
+    }
+    true
+}
+
+priv fn validate_jwt_key_pair_config(configuration: JwtKeyPairConfig) -> () fails { AuthError } {
+    match configuration.alg {
+        .EdDsa => {
+            match configuration.crv.clone() {
+                .Some(crv) => if crv != "Ed25519" {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            if configuration.modulus_length is Option.Some { .. } {
+                fail invalid_config()
+            }
+        },
+        .Es256 | .Es512 => {
+            if configuration.crv is Option.Some { .. }
+                || configuration.modulus_length is Option.Some { .. }
+            {
+                fail invalid_config()
+            }
+        },
+        .Ps256 | .Rs256 => {
+            if configuration.crv is Option.Some { .. } {
+                fail invalid_config()
+            }
+            match configuration.modulus_length {
+                .Some(bits) => if bits < MIN_JWT_MODULUS_LENGTH
+                    || bits > MAX_JWT_MODULUS_LENGTH
+                    || (bits % 8u64) != 0u64
+                {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+        },
+    }
+}
+
+priv fn validate_jwt(config: Config) -> () fails { AuthError } {
+    let settings: JwtSettings = config.jwt
+    if config.features.jwt != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_model: Option<ModelConfig> = Option.None
+    for entry in config.models {
+        if entry.model == "jwks" {
+            mut_model = Option.Some(entry.clone())
+        }
+    }
+    if !settings.enabled {
+        if mut_model is Option.Some { .. }
+            || settings != JwtSettings.default()
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if mut_model is Option.None {
+        fail invalid_config()
+    }
+    if settings.session_cookie_cache
+        && !(config.session_cache.strategy is SessionCacheStrategy.Jwt)
+    {
+        fail invalid_config()
+    }
+    if !valid_jwt_jwks_path(settings.jwks_path.clone()) {
+        fail invalid_config()
+    }
+    validate_jwt_key_pair_config(settings.key_pair_config.clone())?
+    if !settings.key_pair_alg_explicit
+        && settings.key_pair_config != JwtKeyPairConfig.default()
+    {
+        fail invalid_config()
+    }
+    if settings.key_pair_configs.len() > 16u64 {
+        fail invalid_config()
+    }
+    for configuration in settings.key_pair_configs {
+        validate_jwt_key_pair_config(configuration)?
+    }
+    match settings.rotation_interval {
+        .Some(seconds) => if seconds > MAX_JWT_ROTATION_SECONDS {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.grace_period {
+        .Some(seconds) => if seconds > MAX_JWT_ROTATION_SECONDS {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.remote_url.clone() {
+        .Some(url) => {
+            if !valid_jwt_option_text(url, 2048u64)
+                || !settings.key_pair_alg_explicit
+            {
+                fail invalid_config()
+            }
+        },
+        .None => (),
+    }
+    match settings.issuer.clone() {
+        .Some(issuer) => if !valid_jwt_option_text(issuer, 2048u64) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.audience.clone() {
+        .Some(audience) => {
+            if audience.values.len() == 0u64 || audience.values.len() > 16u64 {
+                fail invalid_config()
+            }
+            for value in audience.values {
+                if !valid_jwt_option_text(value, 2048u64) {
+                    fail invalid_config()
+                }
+            }
+        },
+        .None => (),
+    }
+    match settings.expiration_time.clone() {
+        .Some(expiration) => match expiration {
+            .Seconds { value } => if value < -9_000_000_000_000i64
+                || value > 9_000_000_000_000i64
+            {
+                fail invalid_config()
+            },
+            .Span { value } => if jwt_time_span_seconds(value.clone()) is Option.None {
+                fail invalid_config()
+            },
+        },
+        .None => (),
+    }
+    match settings.define_payload_json.clone() {
+        .Some(text) => {
+            if text.len > 16_384u64 {
+                fail invalid_config()
+            }
+            let parsed: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(text)?)
+            } catch {
+                _ => Option.None,
+            };
+            match parsed {
+                .Some(value) => if !(value is .Object { .. }) {
+                    fail invalid_config()
+                },
+                .None => fail invalid_config(),
+            }
+        },
+        .None => (),
+    }
+    if settings.subject_source != "user.id"
+        && settings.subject_source != "user.email"
+        && settings.subject_source != "user.name"
+        && settings.subject_source != "session.token"
+        && settings.subject_source != "session.id"
+        && settings.subject_source != "session.userId"
+    {
+        fail invalid_config()
+    }
+}
+
 priv fn validate_oauth_proxy(config: Config) -> () fails { AuthError } {
     let settings: OAuthProxySettings = config.oauth_proxy
     if config.features.oauth_proxy != settings.enabled {
@@ -6605,6 +9253,996 @@ priv fn validate_generic_oauth(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_passkey_text(text: str, max_len: u64) -> bool {
+    if text.is_empty() || text.len > max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_passkey_origin_text(text: str) -> bool {
+    if text.len > 2048u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_passkey_cookie_name(text: str) -> bool {
+    if text.is_empty() || text.len > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 33u8 || b == 127u8 || b == 59u8 || b == 61u8 || b == 44u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_passkey_json_object(text: str) -> bool {
+    if text.is_empty() || text.len > 16_384u64 {
+        return false
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(value) => value is .Object { .. },
+        .None => false,
+    }
+}
+
+priv fn validate_passkey(config: Config) -> () fails { AuthError } {
+    let settings: PasskeySettings = config.passkey
+    if config.features.passkey != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_model: Option<ModelConfig> = Option.None
+    for entry in config.models {
+        if entry.model == "passkey" {
+            mut_model = Option.Some(entry.clone())
+        }
+    }
+    if !settings.enabled {
+        if mut_model is Option.Some { .. }
+            || settings != PasskeySettings.default()
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if mut_model is Option.None {
+        fail invalid_config()
+    }
+    match settings.rp_id.clone() {
+        .Some(value) => if !valid_passkey_text(value, 253u64) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.rp_name.clone() {
+        .Some(value) => if !valid_passkey_text(value, 256u64) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.origin.clone() {
+        .Derived => (),
+        .Configured { origins } => {
+            if origins.len() > 16u64 {
+                fail invalid_config()
+            }
+            for origin in origins {
+                if !valid_passkey_origin_text(origin) {
+                    fail invalid_config()
+                }
+            }
+        },
+    }
+    if !valid_passkey_cookie_name(settings.challenge_cookie_name.clone()) {
+        fail invalid_config()
+    }
+    let selection: PasskeyAuthenticatorSelection =
+        settings.authenticator_selection.clone()
+    match selection.authenticator_attachment.clone() {
+        .Some(value) => if value != "platform" && value != "cross-platform" {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match selection.resident_key.clone() {
+        .Some(value) => if value != "discouraged" && value != "preferred"
+            && value != "required"
+        {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match selection.user_verification.clone() {
+        .Some(value) => if value != "discouraged" && value != "preferred"
+            && value != "required"
+        {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.registration.supported_algorithm_ids.clone() {
+        .Some(ids) => {
+            let allowed: Vec<i64> = passkey_supported_algorithm_ids()
+            if ids.len() == 0u64 || ids.len() > 16u64 {
+                fail invalid_config()
+            }
+            let seen: Vec<i64> = Vec.new<i64>()
+            for id in ids {
+                if !allowed.contains(id) || seen.contains(id) {
+                    fail invalid_config()
+                }
+                seen.push(id)
+            }
+        },
+        .None => (),
+    }
+    match settings.registration.resolve_user.clone() {
+        .None => (),
+        .Fixed { id, name, display_name } => {
+            if !valid_passkey_text(id, 256u64) || !valid_passkey_text(name, 256u64) {
+                fail invalid_config()
+            }
+            match display_name {
+                .Some(value) => if !valid_passkey_text(value, 256u64) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+        },
+        .ExistingEmail { email } => if !valid_passkey_text(email, 512u64) {
+            fail invalid_config()
+        },
+        .ExistingId { id } => if !valid_passkey_text(id, 256u64) {
+            fail invalid_config()
+        },
+    }
+    if !settings.registration.require_session
+        && settings.registration.resolve_user is .None
+    {
+        // Matches pinned runtime RESOLVE_USER_REQUIRED: startup accepts the
+        // configuration and requests fail closed with BAD_REQUEST.
+    }
+    match settings.registration.after_verification.clone() {
+        .None => (),
+        .Some(action) => {
+            match action.user_id.clone() {
+                .Some(value) => if !valid_passkey_text(value, 256u64) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match action.name.clone() {
+                .Some(value) => if !valid_passkey_text(value, 256u64) {
+                    fail invalid_config()
+                },
+                .None => (),
+            }
+            match action.create_user.clone() {
+                .Some(user) => {
+                    if !valid_passkey_text(user.name, 256u64)
+                        || !valid_passkey_text(user.email, 512u64)
+                    {
+                        fail invalid_config()
+                    }
+                },
+                .None => (),
+            }
+        },
+    }
+    match settings.registration.extensions_json.clone() {
+        .Some(text) => if !valid_passkey_json_object(text) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.authentication.extensions_json.clone() {
+        .Some(text) => if !valid_passkey_json_object(text) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+}
+
+priv fn valid_siwe_text(text: str, max_len: u64) -> bool {
+    if text.is_empty() || text.len > max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn valid_siwe_printable(text: str, max_len: u64) -> bool {
+    if text.is_empty() || text.len > max_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_siwe(config: Config) -> () fails { AuthError } {
+    let settings: SiweSettings = config.siwe
+    if config.features.siwe != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_model: Option<ModelConfig> = Option.None
+    for entry in config.models {
+        if entry.model == "walletAddress" {
+            mut_model = Option.Some(entry.clone())
+        }
+    }
+    if !settings.enabled {
+        if mut_model is Option.Some { .. }
+            || settings != SiweSettings.default()
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if mut_model is Option.None {
+        fail invalid_config()
+    }
+    if !valid_siwe_text(settings.domain.clone(), 2048u64) {
+        fail invalid_config()
+    }
+    match settings.email_domain_name.clone() {
+        .Some(value) => {
+            if !valid_siwe_text(value.clone(), 253u64)
+                || value.contains("@".clone())
+            {
+                fail invalid_config()
+            }
+        },
+        .None => (),
+    }
+    if settings.nonce_value.len > 4096u64 {
+        fail invalid_config()
+    }
+    let i: u64 = 0u64
+    while i < settings.nonce_value.len {
+        let b: u8 = settings.nonce_value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail invalid_config()
+        }
+        i += 1u64
+    }
+    if settings.nonce_kind is ValueGeneratorKind.Default
+        && !settings.nonce_value.is_empty()
+    {
+        fail invalid_config()
+    }
+    if settings.ens_records.len() > 64u64 {
+        fail invalid_config()
+    }
+    for record in settings.ens_records {
+        if !siwe_address_hex_valid(record.wallet_address.clone()) {
+            fail invalid_config()
+        }
+        match record.name.clone() {
+            .Some(value) => if !valid_siwe_printable(value, 256u64) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match record.avatar.clone() {
+            .Some(value) => if !valid_siwe_printable(value, 2048u64) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn valid_device_authorization_generator(
+    kind: DeviceAuthorizationGeneratorKind,
+    value: str,
+    values: Vec<str>,
+) -> bool {
+    match kind {
+        .Default => value.is_empty() && values.len() == 0u64,
+        .Fixed => {
+            values.len() == 0u64 && !value.is_empty() && value.len <= 4096u64
+        },
+        .Sequence => {
+            if !value.is_empty() || values.len() == 0u64
+                || values.len() > 64u64
+            {
+                return false
+            }
+            for entry in values {
+                if entry.len > 4096u64 {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn validate_device_authorization(config: Config) -> () fails { AuthError } {
+    let settings: DeviceAuthorizationSettings = config.device_authorization
+    if config.features.device_authorization != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_model: Option<ModelConfig> = Option.None
+    for entry in config.models {
+        if entry.model == "deviceCode" {
+            mut_model = Option.Some(entry.clone())
+        }
+    }
+    if !settings.enabled {
+        if mut_model is Option.Some { .. }
+            || settings != DeviceAuthorizationSettings.default()
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if mut_model is Option.None {
+        fail invalid_config()
+    }
+    if settings.oauth_provider_device_grant
+        && !(config.features.oauth_provider && config.oauth_provider.enabled)
+    {
+        fail invalid_config()
+    }
+    if settings.expires_in_ms < 1i64
+        || settings.expires_in_ms > DEVICE_AUTHORIZATION_MAX_DURATION_MS
+    {
+        fail invalid_config()
+    }
+    if settings.interval_ms < 1i64
+        || settings.interval_ms > DEVICE_AUTHORIZATION_MAX_DURATION_MS
+    {
+        fail invalid_config()
+    }
+    if settings.device_code_length == 0u64
+        || settings.device_code_length > DEVICE_AUTHORIZATION_CODE_MAX_LENGTH
+        || settings.user_code_length == 0u64
+        || settings.user_code_length > DEVICE_AUTHORIZATION_CODE_MAX_LENGTH
+    {
+        fail invalid_config()
+    }
+    if !valid_device_authorization_generator(
+        settings.device_code_kind,
+        settings.device_code_value.clone(),
+        settings.device_code_values.clone(),
+    ) || !valid_device_authorization_generator(
+        settings.user_code_kind,
+        settings.user_code_value.clone(),
+        settings.user_code_values.clone(),
+    ) {
+        fail invalid_config()
+    }
+    match settings.clients.clone() {
+        .None => (),
+        .Some(clients) => {
+            if clients.len() > 64u64 {
+                fail invalid_config()
+            }
+            let seen: Vec<str> = Vec.new<str>()
+            for client in clients {
+                if client.is_empty()
+                    || client.len > 256u64
+                    || delivery_has_control(client.clone(), false)
+                    || seen.contains(client.clone())
+                {
+                    fail invalid_config()
+                }
+                seen.push(client.clone())
+            }
+        },
+    }
+    match settings.verification_uri.clone() {
+        .None => (),
+        .Some(uri) => if uri.len > 2048u64
+            || delivery_has_control(uri, false)
+        {
+            fail invalid_config()
+        },
+    }
+    if !valid_effect_names(settings.on_request_effects.clone()) {
+        fail invalid_config()
+    }
+}
+
+priv fn prefix_ascii_printable(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 33u8 || b > 126u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
+    let settings: OAuthProviderSettings = config.oauth_provider
+    if config.features.oauth_provider != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_client: bool = false
+    let mut_consent: bool = false
+    let mut_assertion: bool = false
+    let mut_refresh: bool = false
+    let mut_access: bool = false
+    let mut_resource: bool = false
+    let mut_client_resource: bool = false
+    for entry in config.models {
+        if entry.model == "oauthClient" {
+            mut_client = true
+        } else if entry.model == "oauthConsent" {
+            mut_consent = true
+        } else if entry.model == "oauthClientAssertion" {
+            mut_assertion = true
+        } else if entry.model == "oauthRefreshToken" {
+            mut_refresh = true
+        } else if entry.model == "oauthAccessToken" {
+            mut_access = true
+        } else if entry.model == "oauthResource" {
+            mut_resource = true
+        } else if entry.model == "oauthClientResource" {
+            mut_client_resource = true
+        }
+    }
+    if !settings.enabled {
+        if mut_client || mut_consent || mut_assertion || mut_refresh || mut_access
+            || mut_resource || mut_client_resource
+            || settings != OAuthProviderSettings.default()
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if !mut_client || !mut_consent || !mut_assertion || !mut_refresh || !mut_access
+        || !mut_resource || !mut_client_resource
+    {
+        fail invalid_config()
+    }
+    if !settings.disable_jwt_plugin {
+        if !config.features.jwt || !config.jwt.enabled {
+            fail invalid_config()
+        }
+        match config.jwt.issuer.clone() {
+            .Some(issuer) => {
+                if issuer.is_empty() || oauthp_url_parse(issuer.clone()) is Option.None {
+                    fail invalid_config()
+                }
+            },
+            .None => (),
+        }
+    }
+    if settings.login_page.trim().is_empty()
+        || settings.consent_page.trim().is_empty()
+    {
+        fail invalid_config()
+    }
+    if settings.scopes.len() == 0u64 {
+        fail invalid_config()
+    }
+    let mut_scopes: Vec<str> = Vec.new<str>()
+    for scope in settings.scopes.clone() {
+        if scope.is_empty()
+            || scope.len > 256u64
+            || scope.contains(" ".clone())
+            || mut_scopes.contains(scope.clone())
+        {
+            fail invalid_config()
+        }
+        mut_scopes.push(scope.clone())
+    }
+    if settings.require_openid && !mut_scopes.contains("openid".clone()) {
+        fail invalid_config()
+    }
+    if settings.grant_types.len() == 0u64 {
+        fail invalid_config()
+    }
+    let mut_grants: Vec<str> = Vec.new<str>()
+    for grant in settings.grant_types.clone() {
+        if grant != "authorization_code"
+            && grant != "client_credentials"
+            && grant != "refresh_token"
+        {
+            fail invalid_config()
+        }
+        if mut_grants.contains(grant.clone()) {
+            fail invalid_config()
+        }
+        mut_grants.push(grant.clone())
+    }
+    if mut_grants.contains("refresh_token".clone())
+        && !mut_grants.contains("authorization_code".clone())
+    {
+        fail invalid_config()
+    }
+    for origin in settings.allow_insecure_redirect_origins.clone() {
+        if !valid_origin(origin) {
+            fail invalid_config()
+        }
+    }
+    for origin in settings.validate_redirect_origins.clone() {
+        if !valid_origin(origin) || !origin.starts_with("https://") {
+            fail invalid_config()
+        }
+    }
+    match settings.pairwise_secret.clone() {
+        .Some(secret) => if secret.len < 32u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.client_registration_default_scopes.clone() {
+        .Some(list) => {
+            if list.len() == 0u64 {
+                fail invalid_config()
+            }
+            for scope in list {
+                if !mut_scopes.contains(scope.clone()) {
+                    fail invalid_config()
+                }
+            }
+        },
+        .None => (),
+    }
+    match settings.client_registration_allowed_scopes.clone() {
+        .Some(list) => {
+            if list.len() == 0u64 {
+                fail invalid_config()
+            }
+            for scope in list {
+                if !mut_scopes.contains(scope.clone()) {
+                    fail invalid_config()
+                }
+            }
+        },
+        .None => (),
+    }
+    if settings.client_registration_default_application_type != "web"
+        && settings.client_registration_default_application_type != "native"
+        && settings.client_registration_default_application_type != "infer"
+    {
+        fail invalid_config()
+    }
+    if settings.post_login_consent_reference_id != "none"
+        && settings.post_login_consent_reference_id != "active_organization"
+    {
+        fail invalid_config()
+    }
+    match settings.client_registration_client_secret_expiration {
+        .Some(seconds) => if seconds == 0u64 || seconds > 315_576_000u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    let effective_store: OAuthProviderClientSecretStore =
+        oauth_provider_store_client_secret(settings.clone())
+    if settings.disable_jwt_plugin && effective_store is OAuthProviderClientSecretStore.Hashed {
+        fail invalid_config()
+    }
+    if !settings.disable_jwt_plugin && effective_store is OAuthProviderClientSecretStore.Encrypted {
+        fail invalid_config()
+    }
+    match settings.advertised_scopes_supported.clone() {
+        .Some(list) => {
+            if list.len() == 0u64 {
+                fail invalid_config()
+            }
+            for scope in list {
+                if !mut_scopes.contains(scope.clone()) {
+                    fail invalid_config()
+                }
+            }
+        },
+        .None => (),
+    }
+    match settings.advertised_claims_supported.clone() {
+        .Some(list) => if list.len() == 0u64 {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    match settings.advertised_token_endpoint_auth_methods_supported.clone() {
+        .Some(list) => {
+            if list.len() == 0u64 {
+                fail invalid_config()
+            }
+            let mut_seen: Vec<str> = Vec.new<str>()
+            for method in list {
+                if method != "none"
+                    && method != "client_secret_basic"
+                    && method != "client_secret_post"
+                    && method != "private_key_jwt"
+                {
+                    fail invalid_config()
+                }
+                if mut_seen.contains(method.clone()) {
+                    fail invalid_config()
+                }
+                mut_seen.push(method.clone())
+            }
+        },
+        .None => (),
+    }
+    match settings.client_reference_mode {
+        .Static => {
+            match settings.client_reference_value.clone() {
+                .Some(value) => if value.is_empty() {
+                    fail invalid_config()
+                },
+                .None => fail invalid_config(),
+            }
+        },
+        _ => if settings.client_reference_value.clone() is Option.Some { .. } {
+            fail invalid_config()
+        },
+    }
+    for email in settings.client_privileges_allowed_emails.clone() {
+        if email.is_empty() {
+            fail invalid_config()
+        }
+    }
+    for role in settings.client_privileges_allowed_roles.clone() {
+        if role.is_empty() {
+            fail invalid_config()
+        }
+    }
+    let mut_trusted: Vec<str> = Vec.new<str>()
+    for client_id in settings.trusted_client_ids.clone() {
+        if client_id.is_empty() || mut_trusted.contains(client_id.clone()) {
+            fail invalid_config()
+        }
+        mut_trusted.push(client_id.clone())
+    }
+    if settings.allow_client_key_rotation
+        && config.id_generation is IdGeneration.Serial
+    {
+        fail invalid_config()
+    }
+    if settings.assertion_max_lifetime_seconds == 0u64
+        || settings.assertion_max_lifetime_seconds > 86400u64
+        || settings.code_expires_in_seconds == 0u64
+        || settings.code_expires_in_seconds > 315_576_000u64
+        || settings.access_token_expires_in_seconds == 0u64
+        || settings.access_token_expires_in_seconds > 315_576_000u64
+        || settings.m2m_access_token_expires_in_seconds == 0u64
+        || settings.m2m_access_token_expires_in_seconds > 315_576_000u64
+        || settings.id_token_expires_in_seconds == 0u64
+        || settings.id_token_expires_in_seconds > 315_576_000u64
+        || settings.refresh_token_expires_in_seconds == 0u64
+        || settings.refresh_token_expires_in_seconds > 315_576_000u64
+        || settings.refresh_token_reuse_interval_seconds > settings.refresh_token_expires_in_seconds
+        || settings.dpop_proof_max_age_seconds == 0u64
+        || settings.dpop_proof_max_age_seconds > 86400u64
+    {
+        fail invalid_config()
+    }
+    if settings.dpop_signing_algorithms.len() == 0u64 {
+        fail invalid_config()
+    }
+    let mut_dpop_algs: Vec<str> = Vec.new<str>()
+    for alg in settings.dpop_signing_algorithms.clone() {
+        if alg != "EdDSA"
+            && alg != "ES256"
+            && alg != "ES512"
+            && alg != "PS256"
+            && alg != "RS256"
+        {
+            fail invalid_config()
+        }
+        if mut_dpop_algs.contains(alg.clone()) {
+            fail invalid_config()
+        }
+        mut_dpop_algs.push(alg.clone())
+    }
+    match settings.prefix_opaque_access_token.clone() {
+        .Some(prefix) => {
+            if prefix.is_empty()
+                || prefix.len > 64u64
+                || !prefix_ascii_printable(prefix.clone())
+            {
+                fail invalid_config()
+            }
+        },
+        .None => (),
+    }
+    match settings.prefix_refresh_token.clone() {
+        .Some(prefix) => {
+            if prefix.is_empty()
+                || prefix.len > 64u64
+                || !prefix_ascii_printable(prefix.clone())
+            {
+                fail invalid_config()
+            }
+        },
+        .None => (),
+    }
+    if settings.post_login_page.clone() is Option.None
+        && (settings.post_login_should_redirect != OAuthProviderRedirectMode.Never
+            || settings.post_login_consent_reference_id != "none")
+    {
+        fail invalid_config()
+    }
+    if settings.post_login_page.clone() is Option.Some { .. }
+        && settings.post_login_page.clone().unwrap_or("".clone()).is_empty()
+    {
+        fail invalid_config()
+    }
+    if settings.initial_access_tokens.len() > 64u64 {
+        fail invalid_config()
+    }
+    let mut_tokens: Vec<str> = Vec.new<str>()
+    for entry in settings.initial_access_tokens.clone() {
+        if entry.token.is_empty() || mut_tokens.contains(entry.token.clone()) {
+            fail invalid_config()
+        }
+        match entry.reference_id.clone() {
+            .Some(value) => if value.is_empty() {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        mut_tokens.push(entry.token.clone())
+    }
+    let mut_resource_ids: Vec<str> = Vec.new<str>()
+    if settings.resources.len() > 64u64 {
+        fail invalid_config()
+    }
+    for entry in settings.resources.clone() {
+        let identifier: str = entry.identifier.clone()
+        if identifier.is_empty()
+            || identifier.len > 8192u64
+            || delivery_has_control(identifier.clone(), false)
+        {
+            fail invalid_config()
+        }
+        let parsed_resource: Option<OAuthUrlParts> = oauthp_url_parse(identifier.clone())
+        match parsed_resource {
+            .Some(parts) => {
+                if parts.scheme == "javascript"
+                    || parts.scheme == "data"
+                    || parts.scheme == "vbscript"
+                    || identifier.contains("#".clone())
+                {
+                    fail invalid_config()
+                }
+            },
+            .None => fail invalid_config(),
+        }
+        if mut_resource_ids.contains(identifier.clone()) {
+            fail invalid_config()
+        }
+        mut_resource_ids.push(identifier.clone())
+        match entry.name.clone() {
+            .Some(value) => if value.is_empty() || value.len > 512u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.access_token_ttl.clone() {
+            .Some(value) => if value == 0u64 || value > 315_576_000u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.refresh_token_ttl.clone() {
+            .Some(value) => if value == 0u64 || value > 315_576_000u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.signing_algorithm.clone() {
+            .Some(alg) => if alg != "EdDSA"
+                && alg != "ES256"
+                && alg != "ES512"
+                && alg != "PS256"
+                && alg != "RS256"
+            {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.signing_key_id.clone() {
+            .Some(value) => if value.is_empty() || value.len > 512u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.allowed_scopes.clone() {
+            .Some(scopes) => {
+                if scopes.len() > 64u64 {
+                    fail invalid_config()
+                }
+                let seen_scopes: Vec<str> = Vec.new<str>()
+                for scope in scopes {
+                    if !valid_oauth_scope(scope.clone())
+                        || seen_scopes.contains(scope.clone())
+                    {
+                        fail invalid_config()
+                    }
+                    seen_scopes.push(scope.clone())
+                }
+            },
+            .None => (),
+        }
+        match entry.custom_claims_json.clone() {
+            .Some(raw) => if raw.len > 65536u64 || !valid_json_object_text(raw) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match entry.metadata_json.clone() {
+            .Some(raw) => if raw.len > 65536u64 || !valid_json_object_text(raw) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+    }
+    if settings.resource_seed_mode != "insertOnly"
+        && settings.resource_seed_mode != "merge"
+        && settings.resource_seed_mode != "overwrite"
+    {
+        fail invalid_config()
+    }
+    if settings.resource_seed_scope != "adapter"
+        && settings.resource_seed_scope != "process"
+    {
+        fail invalid_config()
+    }
+    if settings.client_registration_default_resources.len() > 64u64
+        || settings.client_registration_allowed_resources.len() > 64u64
+    {
+        fail invalid_config()
+    }
+    let mut_seen_defaults: Vec<str> = Vec.new<str>()
+    for identifier in settings.client_registration_default_resources.clone() {
+        if identifier.is_empty()
+            || identifier.len > 8192u64
+            || delivery_has_control(identifier.clone(), false)
+            || mut_seen_defaults.contains(identifier.clone())
+            || !mut_resource_ids.contains(identifier.clone())
+        {
+            fail invalid_config()
+        }
+        mut_seen_defaults.push(identifier.clone())
+    }
+    let mut_seen_allowed: Vec<str> = Vec.new<str>()
+    for identifier in settings.client_registration_allowed_resources.clone() {
+        if identifier.is_empty()
+            || identifier.len > 8192u64
+            || delivery_has_control(identifier.clone(), false)
+            || mut_seen_allowed.contains(identifier.clone())
+            || !mut_resource_ids.contains(identifier.clone())
+        {
+            fail invalid_config()
+        }
+        mut_seen_allowed.push(identifier.clone())
+    }
+    let mut_seen_allowed_prefixes: Vec<str> = Vec.new<str>()
+    for prefix in settings.identifier_validator_allowed_prefixes.clone() {
+        if prefix.is_empty()
+            || prefix.len > 2048u64
+            || delivery_has_control(prefix.clone(), false)
+            || mut_seen_allowed_prefixes.contains(prefix.clone())
+        {
+            fail invalid_config()
+        }
+        mut_seen_allowed_prefixes.push(prefix.clone())
+    }
+    let mut_seen_denied_prefixes: Vec<str> = Vec.new<str>()
+    for prefix in settings.identifier_validator_denied_prefixes.clone() {
+        if prefix.is_empty()
+            || prefix.len > 2048u64
+            || delivery_has_control(prefix.clone(), false)
+            || mut_seen_denied_prefixes.contains(prefix.clone())
+        {
+            fail invalid_config()
+        }
+        mut_seen_denied_prefixes.push(prefix.clone())
+    }
+    if settings.resource_privileges_allowed_emails.len() > 64u64
+        || settings.resource_privileges_allowed_roles.len() > 64u64
+        || settings.resource_privileges_actions.len() > 7u64
+    {
+        fail invalid_config()
+    }
+    let mut_seen_emails: Vec<str> = Vec.new<str>()
+    for email in settings.resource_privileges_allowed_emails.clone() {
+        if email.is_empty()
+            || email.len > 320u64
+            || delivery_has_control(email.clone(), false)
+            || mut_seen_emails.contains(email.clone())
+        {
+            fail invalid_config()
+        }
+        mut_seen_emails.push(email.clone())
+    }
+    let mut_seen_roles: Vec<str> = Vec.new<str>()
+    for role in settings.resource_privileges_allowed_roles.clone() {
+        if role.is_empty()
+            || role.len > 256u64
+            || delivery_has_control(role.clone(), false)
+            || mut_seen_roles.contains(role.clone())
+        {
+            fail invalid_config()
+        }
+        mut_seen_roles.push(role.clone())
+    }
+    let mut_actions: Vec<str> = Vec.new<str>()
+    for action in settings.resource_privileges_actions.clone() {
+        if action.is_empty() || action.len > 64u64 {
+            fail invalid_config()
+        }
+        if action != "create"
+            && action != "read"
+            && action != "update"
+            && action != "delete"
+            && action != "list"
+            && action != "link"
+            && action != "unlink"
+        {
+            fail invalid_config()
+        }
+        if mut_actions.contains(action.clone()) {
+            fail invalid_config()
+        }
+        mut_actions.push(action.clone())
+    }
+}
+
+priv fn valid_json_object_text(text: str) -> bool {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        _ => Option.None,
+    };
+    match parsed {
+        .Some(.Object { .. }) => true,
+        _ => false,
+    }
+}
+
 /// Validate a matched deployment configuration before any request is served.
 /// Error codes and messages never include configured secrets or origins.
 pub fn validate_config(config: Config) -> () fails { AuthError } {
@@ -6659,6 +10297,18 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_generic_oauth(config.clone())?
     validate_oauth_popup(config.clone())?
     validate_oauth_proxy(config.clone())?
+    validate_bearer(config.clone())?
+    validate_one_time_token(config.clone())?
+    validate_api_key(config.clone())?
+    validate_jwt(config.clone())?
+    validate_passkey(config.clone())?
+    validate_siwe(config.clone())?
+    validate_device_authorization(config.clone())?
+    validate_oauth_provider(config.clone())?
+    validate_mcp(config.clone())?
+    validate_cimd(config.clone())?
+    validate_sso(config.clone())?
+    validate_scim(config.clone())?
     validate_captcha(config.clone())?
     validate_haveibeenpwned(config.clone())?
 }
