@@ -1,0 +1,923 @@
+namespace bloody_auth
+
+// Raw-byte Stripe webhook verification and event processing implementing
+// pinned Better Auth v1.7.31 `packages/stripe/src/routes.ts` (`stripeWebhook`)
+// and `packages/stripe/src/hooks.ts`.
+//
+// Security invariant: `accept_event` ALWAYS verifies the Stripe-Signature
+// HMAC-SHA256 digest and timestamp tolerance against the EXACT raw request
+// bytes (`raw: [u8]`) BEFORE any JSON decoding or PostgreSQL query/write.
+
+priv struct ParsedStripeSignature {
+    pub timestamp: i64,
+    pub timestamp_raw: str,
+    pub signatures: Vec<str>,
+}
+
+priv fn stripe_hex_encode_lower(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        let hi: u64 = ((b >> 4u8) & 15u8).to_u64()
+        let lo: u64 = (b & 15u8).to_u64()
+        std.text.push_byte(mut out, digits.byte(hi))
+        std.text.push_byte(mut out, digits.byte(lo))
+        i += 1u64
+    }
+    out
+}
+
+priv fn stripe_parse_nonneg_i64(text: str) -> Option<i64> {
+    if text.is_empty() || text.len > 18u64 {
+        return Option.None
+    }
+    let val: i64 = 0i64
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        val = val * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    Option.Some(val)
+}
+
+priv fn stripe_parse_signature_header(header: str) -> Option<ParsedStripeSignature> {
+    if header.is_empty() {
+        return Option.None
+    }
+    let mut_has_ts: bool = false
+    let mut_ts: i64 = -1i64
+    let mut_ts_raw: str = "".clone()
+    let sigs: Vec<str> = Vec.new<str>()
+    for item in header.split(",") {
+        let kv: Vec<str> = item.splitn("=", 2u64)
+        if kv.len() != 2u64 {
+            continue
+        }
+        let key: str = kv[0u64].clone()
+        let value: str = kv[1u64].clone()
+        if key == "t" {
+            match stripe_parse_nonneg_i64(value.clone()) {
+                .Some(parsed) => {
+                    mut_has_ts = true
+                    mut_ts = parsed
+                    mut_ts_raw = value
+                },
+                .None => {
+                    mut_has_ts = false
+                    mut_ts = -1i64
+                    mut_ts_raw = "".clone()
+                },
+            }
+        } else if key == "v1" {
+            if !value.is_empty() {
+                sigs.push(value)
+            }
+        }
+    }
+    if !mut_has_ts || mut_ts < 0i64 || sigs.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(ParsedStripeSignature {
+        timestamp: mut_ts,
+        timestamp_raw: mut_ts_raw,
+        signatures: sigs,
+    })
+}
+
+/// Compute the lowercase hex HMAC-SHA256 signature over exact `"${timestamp}."`
+/// followed by the exact raw webhook payload bytes.
+pub fn stripe_compute_webhook_signature(
+    timestamp_raw: str,
+    raw: [u8],
+    webhook_secret: str,
+) -> str {
+    let prefix: Vec<u8> = std.bytes.of_str("${timestamp_raw}.")
+    let signed: Vec<u8> = Vec.with_capacity<u8>(prefix.len() + raw.len)
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        signed.push(prefix[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < raw.len {
+        signed.push(raw[j])
+        j += 1u64
+    }
+    let secret_bytes: Vec<u8> = std.bytes.of_str(webhook_secret)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(
+        secret_bytes.view_of(),
+        signed.view_of(),
+    )
+    let mac_vec: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let k: u64 = 0u64
+    while k < 32u64 {
+        mac_vec.push(mac[k])
+        k += 1u64
+    }
+    stripe_hex_encode_lower(mac_vec.view_of())
+}
+
+/// Verify Stripe's `Stripe-Signature` header (`t=<ts>,v1=<hex>,...`) against
+/// the exact raw request bytes BEFORE any JSON parsing. Uses constant-time
+/// `std.crypto.ct_eq` across all `v1` signatures and enforces timestamp
+/// tolerance (`tolerance_seconds == 0` disables timestamp expiry check).
+pub fn verify_stripe_signature(
+    raw: [u8],
+    signature_header: str,
+    webhook_secret: str,
+    tolerance_seconds: u64,
+    now_seconds: i64,
+) -> () fails { AuthError } {
+    if raw.len == 0u64 {
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT.clone(),
+            "Failed to construct Stripe event".clone(),
+        )
+    }
+    if signature_header.is_empty() {
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_SIGNATURE_NOT_FOUND.clone(),
+            "Stripe signature not found".clone(),
+        )
+    }
+    if webhook_secret.is_empty() {
+        fail stripe_error(
+            500u16,
+            STRIPE_ERR_WEBHOOK_SECRET_NOT_FOUND.clone(),
+            "Stripe webhook secret not found".clone(),
+        )
+    }
+    let parsed: ParsedStripeSignature = match stripe_parse_signature_header(signature_header) {
+        .Some(v) => v,
+        .None => fail stripe_error(
+            400u16,
+            STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT.clone(),
+            "Failed to construct Stripe event".clone(),
+        ),
+    }
+    let expected_hex: str = stripe_compute_webhook_signature(
+        parsed.timestamp_raw.clone(),
+        raw,
+        webhook_secret,
+    )
+    let expected_bytes: Vec<u8> = std.bytes.of_str(expected_hex)
+    let mut_matched: bool = false
+    for candidate in parsed.signatures {
+        let cand_bytes: Vec<u8> = std.bytes.of_str(candidate)
+        if cand_bytes.len() == expected_bytes.len()
+            && std.crypto.ct_eq(expected_bytes.view_of(), cand_bytes.view_of())
+        {
+            mut_matched = true
+        }
+    }
+    if !mut_matched {
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT.clone(),
+            "Failed to construct Stripe event".clone(),
+        )
+    }
+    if tolerance_seconds > 0u64 {
+        let age: i64 = now_seconds - parsed.timestamp
+        if age > tolerance_seconds.to_i64() {
+            fail stripe_error(
+                400u16,
+                STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT.clone(),
+                "Failed to construct Stripe event".clone(),
+            )
+        }
+    }
+}
+
+priv fn stripe_emit_effects(
+    names: Vec<str>,
+    payload_json: str,
+) -> () needs { EmailServices } {
+    for name in names {
+        EmailServices.effect(name, payload_json.clone())
+    }
+}
+
+priv fn stripe_sub_effect_payload(
+    sub: StripeSubscriptionRow,
+    stripe_sub_id: str,
+) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "subscriptionId".clone(), json_quote(sub.id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "stripeSubscriptionId".clone(), json_quote(stripe_sub_id))
+    mut_first = json_object_entry(mut out, mut_first, "plan".clone(), json_quote(sub.plan.clone()))
+    let _ = json_object_entry(mut out, mut_first, "status".clone(), json_quote(sub.status.clone()))
+    out.push("}")
+    out
+}
+
+priv fn stripe_trial_effect_payload(sub: StripeSubscriptionRow) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "subscriptionId".clone(), json_quote(sub.id.clone()))
+    let _ = json_object_entry(mut out, mut_first, "plan".clone(), json_quote(sub.plan.clone()))
+    out.push("}")
+    out
+}
+
+priv fn stripe_event_effect_payload(event_id: str, event_type: str) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "eventId".clone(),
+        if event_id.is_empty() { "null".clone() } else { json_quote(event_id) },
+    )
+    let _ = json_object_entry(
+        mut out,
+        mut_first,
+        "eventType".clone(),
+        if event_type.is_empty() { "null".clone() } else { json_quote(event_type) },
+    )
+    out.push("}")
+    out
+}
+
+priv fn stripe_unix_seconds_to_iso(seconds: i64) -> str {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: seconds * 1_000_000_000i64 }
+    format_iso_millis(ts)
+}
+
+priv fn stripe_on_checkout_session_completed(
+    config: Config,
+    data_obj: std.json.Value,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, EmailServices, http.Client } {
+    let mode: str = stripe_json_str(data_obj.clone(), "mode".clone()) ?? ""
+    if mode != "subscription" || !config.stripe.subscription_enabled {
+        return
+    }
+    let stripe_sub_id: str = match stripe_json_id_or_str(data_obj.clone(), "subscription".clone()) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let stripe_sub: std.json.Value = match stripe_api_retrieve_subscription(
+        config.clone(),
+        stripe_sub_id.clone(),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let resolved: Option<(std.json.Value, Option<StripePlanConfig>)> =
+        stripe_resolve_plan_item(config.clone(), stripe_sub.clone())
+    let (sub_item, plan_opt): (std.json.Value, Option<StripePlanConfig>) = match resolved {
+        .Some(pair) => pair,
+        .None => return,
+    }
+    let plan: StripePlanConfig = match plan_opt {
+        .Some(p) => p,
+        .None => return,
+    }
+    let meta: std.json.Value = stripe_json_get(data_obj.clone(), "metadata".clone()) ?? std.json.Value.Null
+    let client_ref: str = stripe_json_str(data_obj.clone(), "client_reference_id".clone()) ?? ""
+    let meta_ref: str = stripe_json_str(meta.clone(), "referenceId".clone()) ?? ""
+    let reference_id: str = if !client_ref.is_empty() { client_ref } else { meta_ref }
+    let subscription_id: str = stripe_json_str(meta, "subscriptionId".clone()) ?? ""
+    if reference_id.is_empty() || subscription_id.is_empty() {
+        return
+    }
+    let seats: i64 = stripe_resolve_quantity(
+        stripe_sub.clone(),
+        sub_item.clone(),
+        plan.seat_price_id.clone(),
+    )
+    let status: str = stripe_json_str(stripe_sub.clone(), "status".clone()) ?? "active"
+    let period_start_sec: Option<i64> = stripe_json_i64(sub_item.clone(), "current_period_start".clone())
+    let period_end_sec: Option<i64> = stripe_json_i64(sub_item.clone(), "current_period_end".clone())
+    let trial_start_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "trial_start".clone())
+    let trial_end_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "trial_end".clone())
+    let cancel_at_period_end: bool = stripe_json_bool(stripe_sub.clone(), "cancel_at_period_end".clone()) ?? false
+    let cancel_at_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "cancel_at".clone())
+    let canceled_at_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "canceled_at".clone())
+    let ended_at_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "ended_at".clone())
+    let interval: Option<str> = stripe_item_billing_interval(sub_item)
+
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "plan".clone(), json_quote(stripe_ascii_lower(plan.name.clone())))
+    mut_first = json_object_entry(mut out, mut_first, "status".clone(), json_quote(status))
+    mut_first = json_object_entry(mut out, mut_first, "stripeSubscriptionId".clone(), json_quote(stripe_sub_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "cancelAtPeriodEnd".clone(), if cancel_at_period_end { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "seats".clone(), std.text.show(seats))
+    match period_start_sec {
+        .Some(sec) => {
+            mut_first = json_object_entry(mut out, mut_first, "periodStart".clone(), json_quote(stripe_unix_seconds_to_iso(sec)))
+        },
+        .None => (),
+    }
+    match period_end_sec {
+        .Some(sec) => {
+            mut_first = json_object_entry(mut out, mut_first, "periodEnd".clone(), json_quote(stripe_unix_seconds_to_iso(sec)))
+        },
+        .None => (),
+    }
+    let mut_has_trial: bool = false
+    match trial_start_sec {
+        .Some(ts) => match trial_end_sec {
+            .Some(te) => {
+                mut_has_trial = true
+                mut_first = json_object_entry(mut out, mut_first, "trialStart".clone(), json_quote(stripe_unix_seconds_to_iso(ts)))
+                mut_first = json_object_entry(mut out, mut_first, "trialEnd".clone(), json_quote(stripe_unix_seconds_to_iso(te)))
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "cancelAt".clone(),
+        match cancel_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "canceledAt".clone(),
+        match canceled_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "endedAt".clone(),
+        match ended_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    match interval {
+        .Some(iv) => {
+            let _ = json_object_entry(mut out, mut_first, "billingInterval".clone(), json_quote(iv))
+        },
+        .None => (),
+    }
+    out.push("}")
+
+    let _ = try {
+        let _ = stripe_update_subscription(config.clone(), subscription_id.clone(), out)?
+        true
+    } catch {
+        _ => false,
+    }
+    let updated_opt: Option<StripeSubscriptionRow> = try {
+        stripe_find_subscription_by_id(config.clone(), subscription_id)?
+    } catch {
+        _ => Option.None,
+    }
+    match updated_opt {
+        .Some(db_sub) => {
+            if mut_has_trial && plan.on_trial_start_effects.len() > 0u64 {
+                stripe_emit_effects(
+                    plan.on_trial_start_effects.clone(),
+                    stripe_trial_effect_payload(db_sub.clone()),
+                )
+            }
+            if config.stripe.on_subscription_complete_effects.len() > 0u64 {
+                stripe_emit_effects(
+                    config.stripe.on_subscription_complete_effects.clone(),
+                    stripe_sub_effect_payload(db_sub, stripe_sub_id),
+                )
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn stripe_on_subscription_created(
+    config: Config,
+    data_obj: std.json.Value,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, EmailServices, http.Client } {
+    if !config.stripe.subscription_enabled {
+        return
+    }
+    let stripe_sub_id: str = match stripe_json_str(data_obj.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let stripe_customer_id: str = match stripe_json_id_or_str(data_obj.clone(), "customer".clone()) {
+        .Some(v) => if v.is_empty() { return } else { v },
+        .None => return,
+    }
+    let meta: std.json.Value = stripe_json_get(data_obj.clone(), "metadata".clone()) ?? std.json.Value.Null
+    let meta_sub_id: str = stripe_json_str(meta, "subscriptionId".clone()) ?? ""
+    let existing: Option<StripeSubscriptionRow> = try {
+        if !meta_sub_id.is_empty() {
+            stripe_find_subscription_by_id(config.clone(), meta_sub_id)?
+        } else {
+            stripe_find_subscription_by_stripe_id(config.clone(), stripe_sub_id.clone())?
+        }
+    } catch {
+        _ => Option.None,
+    }
+    if existing is Option.Some { .. } {
+        return
+    }
+    let ref_opt: Option<(str, str)> = try {
+        stripe_find_reference_by_customer_id(config.clone(), stripe_customer_id.clone())?
+    } catch {
+        _ => Option.None,
+    }
+    let reference_id: str = match ref_opt {
+        .Some(pair) => pair.1,
+        .None => return,
+    }
+    let resolved: Option<(std.json.Value, Option<StripePlanConfig>)> =
+        stripe_resolve_plan_item(config.clone(), data_obj.clone())
+    let (sub_item, plan_opt): (std.json.Value, Option<StripePlanConfig>) = match resolved {
+        .Some(pair) => pair,
+        .None => return,
+    }
+    let plan: StripePlanConfig = match plan_opt {
+        .Some(p) => p,
+        .None => return,
+    }
+    let seats: i64 = stripe_resolve_quantity(
+        data_obj.clone(),
+        sub_item.clone(),
+        plan.seat_price_id.clone(),
+    )
+    let status: str = stripe_json_str(data_obj.clone(), "status".clone()) ?? "incomplete"
+    let period_start_sec: Option<i64> = stripe_json_i64(sub_item.clone(), "current_period_start".clone())
+    let period_end_sec: Option<i64> = stripe_json_i64(sub_item.clone(), "current_period_end".clone())
+    let trial_start_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "trial_start".clone())
+    let trial_end_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "trial_end".clone())
+    let interval: Option<str> = stripe_item_billing_interval(sub_item)
+
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "referenceId".clone(), json_quote(reference_id))
+    mut_first = json_object_entry(mut out, mut_first, "stripeCustomerId".clone(), json_quote(stripe_customer_id))
+    mut_first = json_object_entry(mut out, mut_first, "stripeSubscriptionId".clone(), json_quote(stripe_sub_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "status".clone(), json_quote(status))
+    mut_first = json_object_entry(mut out, mut_first, "plan".clone(), json_quote(stripe_ascii_lower(plan.name.clone())))
+    mut_first = json_object_entry(mut out, mut_first, "seats".clone(), std.text.show(seats))
+    match period_start_sec {
+        .Some(sec) => {
+            mut_first = json_object_entry(mut out, mut_first, "periodStart".clone(), json_quote(stripe_unix_seconds_to_iso(sec)))
+        },
+        .None => (),
+    }
+    match period_end_sec {
+        .Some(sec) => {
+            mut_first = json_object_entry(mut out, mut_first, "periodEnd".clone(), json_quote(stripe_unix_seconds_to_iso(sec)))
+        },
+        .None => (),
+    }
+    match trial_start_sec {
+        .Some(ts) => match trial_end_sec {
+            .Some(te) => {
+                mut_first = json_object_entry(mut out, mut_first, "trialStart".clone(), json_quote(stripe_unix_seconds_to_iso(ts)))
+                mut_first = json_object_entry(mut out, mut_first, "trialEnd".clone(), json_quote(stripe_unix_seconds_to_iso(te)))
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match interval {
+        .Some(iv) => {
+            let _ = json_object_entry(mut out, mut_first, "billingInterval".clone(), json_quote(iv))
+        },
+        .None => (),
+    }
+    out.push("}")
+
+    let created_opt: Option<StripeSubscriptionRow> = try {
+        Option.Some(stripe_create_subscription(config.clone(), out)?)
+    } catch {
+        _ => Option.None,
+    }
+    match created_opt {
+        .Some(db_sub) => {
+            if config.stripe.on_subscription_created_effects.len() > 0u64 {
+                stripe_emit_effects(
+                    config.stripe.on_subscription_created_effects.clone(),
+                    stripe_sub_effect_payload(db_sub, stripe_sub_id),
+                )
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn stripe_on_subscription_updated(
+    config: Config,
+    data_obj: std.json.Value,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, EmailServices, http.Client } {
+    if !config.stripe.subscription_enabled {
+        return
+    }
+    let stripe_sub_id: str = match stripe_json_str(data_obj.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let resolved: Option<(std.json.Value, Option<StripePlanConfig>)> =
+        stripe_resolve_plan_item(config.clone(), data_obj.clone())
+    let (sub_item, plan_opt): (std.json.Value, Option<StripePlanConfig>) = match resolved {
+        .Some(pair) => pair,
+        .None => return,
+    }
+    let meta: std.json.Value = stripe_json_get(data_obj.clone(), "metadata".clone()) ?? std.json.Value.Null
+    let meta_sub_id: str = stripe_json_str(meta, "subscriptionId".clone()) ?? ""
+    let customer_id: str = stripe_json_id_or_str(data_obj.clone(), "customer".clone()) ?? ""
+
+    let mut_sub_opt: Option<StripeSubscriptionRow> = try {
+        if !meta_sub_id.is_empty() {
+            stripe_find_subscription_by_id(config.clone(), meta_sub_id)?
+        } else {
+            stripe_find_subscription_by_stripe_id(config.clone(), stripe_sub_id.clone())?
+        }
+    } catch {
+        _ => Option.None,
+    }
+    if mut_sub_opt is Option.None && !customer_id.is_empty() {
+        let by_customer: Vec<StripeSubscriptionRow> = try {
+            stripe_find_subscriptions_by_customer(config.clone(), customer_id)?
+        } catch {
+            _ => Vec.new<StripeSubscriptionRow>(),
+        }
+        if by_customer.len() > 1u64 {
+            for candidate in by_customer {
+                if stripe_is_active_or_trialing_status(candidate.status.clone()) {
+                    mut_sub_opt = Option.Some(candidate.clone())
+                    break
+                }
+            }
+        } else if by_customer.len() == 1u64 {
+            mut_sub_opt = Option.Some(by_customer[0u64].clone())
+        }
+    }
+    let prev_sub: StripeSubscriptionRow = match mut_sub_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+
+    let seats: i64 = match plan_opt.clone() {
+        .Some(p) => stripe_resolve_quantity(
+            data_obj.clone(),
+            sub_item.clone(),
+            p.seat_price_id.clone(),
+        ),
+        .None => stripe_json_i64(sub_item.clone(), "quantity".clone()) ?? 1i64,
+    }
+    let status: str = stripe_json_str(data_obj.clone(), "status".clone()) ?? prev_sub.status.clone()
+    let period_start_sec: Option<i64> = stripe_json_i64(sub_item.clone(), "current_period_start".clone())
+    let period_end_sec: Option<i64> = stripe_json_i64(sub_item.clone(), "current_period_end".clone())
+    let trial_start_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "trial_start".clone())
+    let trial_end_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "trial_end".clone())
+    let cancel_at_period_end: bool = stripe_json_bool(data_obj.clone(), "cancel_at_period_end".clone()) ?? false
+    let cancel_at_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "cancel_at".clone())
+    let canceled_at_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "canceled_at".clone())
+    let ended_at_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "ended_at".clone())
+    let schedule_id: Option<str> = stripe_json_id_or_str(data_obj.clone(), "schedule".clone())
+    let interval: Option<str> = stripe_item_billing_interval(sub_item)
+
+    let out: str = "{"
+    let mut_first: bool = true
+    match plan_opt.clone() {
+        .Some(p) => {
+            mut_first = json_object_entry(mut out, mut_first, "plan".clone(), json_quote(stripe_ascii_lower(p.name.clone())))
+        },
+        .None => (),
+    }
+    mut_first = json_object_entry(mut out, mut_first, "status".clone(), json_quote(status.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "stripeSubscriptionId".clone(), json_quote(stripe_sub_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "cancelAtPeriodEnd".clone(), if cancel_at_period_end { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "seats".clone(), std.text.show(seats))
+    match period_start_sec {
+        .Some(sec) => {
+            mut_first = json_object_entry(mut out, mut_first, "periodStart".clone(), json_quote(stripe_unix_seconds_to_iso(sec)))
+        },
+        .None => (),
+    }
+    match period_end_sec {
+        .Some(sec) => {
+            mut_first = json_object_entry(mut out, mut_first, "periodEnd".clone(), json_quote(stripe_unix_seconds_to_iso(sec)))
+        },
+        .None => (),
+    }
+    match trial_start_sec {
+        .Some(ts) => match trial_end_sec {
+            .Some(te) => {
+                mut_first = json_object_entry(mut out, mut_first, "trialStart".clone(), json_quote(stripe_unix_seconds_to_iso(ts)))
+                mut_first = json_object_entry(mut out, mut_first, "trialEnd".clone(), json_quote(stripe_unix_seconds_to_iso(te)))
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "cancelAt".clone(),
+        match cancel_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "canceledAt".clone(),
+        match canceled_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "endedAt".clone(),
+        match ended_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "stripeScheduleId".clone(),
+        match schedule_id {
+            .Some(sid) => json_quote(sid),
+            .None => "null".clone(),
+        },
+    )
+    match interval {
+        .Some(iv) => {
+            let _ = json_object_entry(mut out, mut_first, "billingInterval".clone(), json_quote(iv))
+        },
+        .None => (),
+    }
+    out.push("}")
+
+    let updated_ok: bool = try {
+        stripe_update_subscription(config.clone(), prev_sub.id.clone(), out)?
+    } catch {
+        _ => false,
+    }
+    if !updated_ok {
+        return
+    }
+    let updated_sub_opt: Option<StripeSubscriptionRow> = try {
+        stripe_find_subscription_by_id(config.clone(), prev_sub.id.clone())?
+    } catch {
+        _ => Option.None,
+    }
+    let updated_sub: StripeSubscriptionRow = match updated_sub_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+
+    let stripe_pending_cancel: bool = cancel_at_period_end || (cancel_at_sec is Option.Some { .. })
+    let prev_pending_cancel: bool = stripe_is_pending_cancel(prev_sub.clone())
+    if status == "active" && stripe_pending_cancel && !prev_pending_cancel {
+        if config.stripe.on_subscription_cancel_effects.len() > 0u64 {
+            stripe_emit_effects(
+                config.stripe.on_subscription_cancel_effects.clone(),
+                stripe_sub_effect_payload(updated_sub.clone(), stripe_sub_id.clone()),
+            )
+        }
+    }
+    if config.stripe.on_subscription_update_effects.len() > 0u64 {
+        stripe_emit_effects(
+            config.stripe.on_subscription_update_effects.clone(),
+            stripe_sub_effect_payload(updated_sub.clone(), stripe_sub_id),
+        )
+    }
+    match plan_opt {
+        .Some(p) => {
+            if status == "active"
+                && prev_sub.status == "trialing"
+                && p.on_trial_end_effects.len() > 0u64
+            {
+                stripe_emit_effects(
+                    p.on_trial_end_effects.clone(),
+                    stripe_trial_effect_payload(updated_sub.clone()),
+                )
+            }
+            if status == "incomplete_expired"
+                && prev_sub.status == "trialing"
+                && p.on_trial_expired_effects.len() > 0u64
+            {
+                stripe_emit_effects(
+                    p.on_trial_expired_effects.clone(),
+                    stripe_trial_effect_payload(updated_sub),
+                )
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn stripe_on_subscription_deleted(
+    config: Config,
+    data_obj: std.json.Value,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, EmailServices, http.Client } {
+    if !config.stripe.subscription_enabled {
+        return
+    }
+    let stripe_sub_id: str = match stripe_json_str(data_obj.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let existing_opt: Option<StripeSubscriptionRow> = try {
+        stripe_find_subscription_by_stripe_id(config.clone(), stripe_sub_id.clone())?
+    } catch {
+        _ => Option.None,
+    }
+    let existing: StripeSubscriptionRow = match existing_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let trial_start_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "trial_start".clone())
+    let trial_end_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "trial_end".clone())
+    let cancel_at_period_end: bool = stripe_json_bool(data_obj.clone(), "cancel_at_period_end".clone()) ?? false
+    let cancel_at_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "cancel_at".clone())
+    let canceled_at_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "canceled_at".clone())
+    let ended_at_sec: Option<i64> = stripe_json_i64(data_obj.clone(), "ended_at".clone())
+
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "status".clone(), json_quote("canceled".clone()))
+    mut_first = json_object_entry(mut out, mut_first, "cancelAtPeriodEnd".clone(), if cancel_at_period_end { "true".clone() } else { "false".clone() })
+    mut_first = json_object_entry(mut out, mut_first, "stripeScheduleId".clone(), "null".clone())
+    match trial_start_sec {
+        .Some(ts) => match trial_end_sec {
+            .Some(te) => {
+                mut_first = json_object_entry(mut out, mut_first, "trialStart".clone(), json_quote(stripe_unix_seconds_to_iso(ts)))
+                mut_first = json_object_entry(mut out, mut_first, "trialEnd".clone(), json_quote(stripe_unix_seconds_to_iso(te)))
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "cancelAt".clone(),
+        match cancel_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "canceledAt".clone(),
+        match canceled_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    let _ = json_object_entry(
+        mut out,
+        mut_first,
+        "endedAt".clone(),
+        match ended_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    out.push("}")
+
+    let updated_ok: bool = try {
+        stripe_update_subscription(config.clone(), existing.id.clone(), out)?
+    } catch {
+        _ => false,
+    }
+    if !updated_ok {
+        return
+    }
+    let updated_sub_opt: Option<StripeSubscriptionRow> = try {
+        stripe_find_subscription_by_id(config.clone(), existing.id.clone())?
+    } catch {
+        _ => Option.None,
+    }
+    let updated_sub: StripeSubscriptionRow = match updated_sub_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    if config.stripe.on_subscription_deleted_effects.len() > 0u64 {
+        stripe_emit_effects(
+            config.stripe.on_subscription_deleted_effects.clone(),
+            stripe_sub_effect_payload(updated_sub, stripe_sub_id),
+        )
+    }
+}
+
+/// Raw-byte webhook entrypoint (`POST /stripe/webhook`).
+/// Verifies `Stripe-Signature` HMAC-SHA256 over the exact raw bytes BEFORE
+/// decoding JSON or touching PostgreSQL.
+pub fn accept_event(
+    config: Config,
+    raw: [u8],
+    signature: Option<str>,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+    http.Client,
+} fails { AuthError } {
+    let sig_header: str = match signature {
+        .Some(s) => if s.is_empty() {
+            fail stripe_error(
+                400u16,
+                STRIPE_ERR_SIGNATURE_NOT_FOUND.clone(),
+                "Stripe signature not found".clone(),
+            )
+        } else {
+            s
+        },
+        .None => fail stripe_error(
+            400u16,
+            STRIPE_ERR_SIGNATURE_NOT_FOUND.clone(),
+            "Stripe signature not found".clone(),
+        ),
+    }
+    let secret: str = config.stripe.webhook_secret.clone()
+    if secret.is_empty() {
+        fail stripe_error(
+            500u16,
+            STRIPE_ERR_WEBHOOK_SECRET_NOT_FOUND.clone(),
+            "Stripe webhook secret not found".clone(),
+        )
+    }
+    let now_seconds: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    verify_stripe_signature(
+        raw,
+        sig_header,
+        secret,
+        config.stripe.webhook_tolerance_seconds,
+        now_seconds,
+    )?
+
+    // Only parse JSON AFTER raw-byte HMAC-SHA256 and tolerance verification pass.
+    let event: std.json.Value = try {
+        std.json.decode_bytes<std.json.Value>(raw)?
+    } catch {
+        _ => fail stripe_error(
+            400u16,
+            STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT.clone(),
+            "Failed to construct Stripe event".clone(),
+        ),
+    }
+    match event.clone() {
+        .Object { .. } => (),
+        _ => fail stripe_error(
+            400u16,
+            STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT.clone(),
+            "Failed to construct Stripe event".clone(),
+        ),
+    }
+    let object_kind: str = stripe_json_str(event.clone(), "object".clone()) ?? ""
+    if object_kind == "v2.core.event" {
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT.clone(),
+            "Failed to construct Stripe event".clone(),
+        )
+    }
+    let event_type: str = stripe_json_str(event.clone(), "type".clone()) ?? ""
+    let event_id: str = stripe_json_str(event.clone(), "id".clone()) ?? ""
+    let data_node: std.json.Value = stripe_json_get(event.clone(), "data".clone()) ?? std.json.Value.Null
+    let data_obj: std.json.Value = stripe_json_get(data_node, "object".clone()) ?? std.json.Value.Null
+
+    if event_type == "checkout.session.completed" {
+        stripe_on_checkout_session_completed(config.clone(), data_obj)
+    } else if event_type == "customer.subscription.created" {
+        stripe_on_subscription_created(config.clone(), data_obj)
+    } else if event_type == "customer.subscription.updated" {
+        stripe_on_subscription_updated(config.clone(), data_obj)
+    } else if event_type == "customer.subscription.deleted" {
+        stripe_on_subscription_deleted(config.clone(), data_obj)
+    }
+
+    if config.stripe.on_event_effects.len() > 0u64 {
+        stripe_emit_effects(
+            config.stripe.on_event_effects.clone(),
+            stripe_event_effect_payload(event_id, event_type),
+        )
+    }
+
+    Reply.bytes(200u16, std.bytes.of_str("{\"success\":true}".clone()))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+}

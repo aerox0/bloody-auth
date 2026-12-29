@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { setServers as setDnsServers } from "node:dns";
 import { createHash, createPrivateKey, createSign, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -20,6 +21,7 @@ import {
   type ProfileBearerConfig,
   type ProfileExpoConfig,
   type ProfileElectronConfig,
+  type ProfileStripeConfig,
   type ProfileOneTimeTokenConfig,
   type ProfileApiKeyConfig,
   type ProfileJwtConfig,
@@ -395,6 +397,392 @@ function referenceElectronPluginOptions(
   }
   if (config.clientID !== undefined) {
     options.clientID = config.clientID;
+  }
+  return options;
+}
+
+type ReferenceStripeFactory = (options?: Record<string, unknown>) => unknown;
+
+async function loadReferenceStripeFactory(): Promise<{
+  stripePlugin: ReferenceStripeFactory;
+  StripeCtor: {
+    new (apiKey: string, config?: Record<string, unknown>): Record<string, unknown>;
+    createNodeHttpClient?: (agent?: unknown) => {
+      makeRequest: (
+        host: string,
+        port: string | number,
+        path: string,
+        method: string,
+        headers: Record<string, unknown>,
+        requestData: string,
+        protocol: string,
+        timeout: number,
+      ) => Promise<unknown>;
+    };
+  };
+}> {
+  const cloneRoot = await pinnedCloneRoot();
+  const pluginEntry = resolve(cloneRoot, "packages/stripe/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(pluginEntry).href)) as {
+    stripe?: ReferenceStripeFactory;
+    default?: unknown;
+  };
+  const stripePlugin =
+    loaded.stripe ??
+    (isRecord(loaded.default) && typeof loaded.default.stripe === "function"
+      ? (loaded.default.stripe as ReferenceStripeFactory)
+      : undefined);
+  if (typeof stripePlugin !== "function") {
+    throw new Error("Reference stripe plugin is unavailable");
+  }
+  const stripeRequire = createRequire(
+    resolve(cloneRoot, "packages/stripe/package.json"),
+  );
+  const stripePkg = stripeRequire(
+    resolve(cloneRoot, "packages/stripe/node_modules/stripe/cjs/stripe.cjs.node.js"),
+  ) as {
+    default?: unknown;
+    createNodeHttpClient?: unknown;
+  };
+  const StripeCtor = (stripePkg.default ?? stripePkg) as {
+    new (apiKey: string, config?: Record<string, unknown>): Record<string, unknown>;
+    createNodeHttpClient?: (agent?: unknown) => {
+      makeRequest: (
+        host: string,
+        port: string | number,
+        path: string,
+        method: string,
+        headers: Record<string, unknown>,
+        requestData: string,
+        protocol: string,
+        timeout: number,
+      ) => Promise<unknown>;
+    };
+  };
+  return { stripePlugin, StripeCtor };
+}
+
+function referenceStripePluginOptions(
+  config: ProfileStripeConfig,
+  StripeCtor: {
+    new (apiKey: string, config?: Record<string, unknown>): Record<string, unknown>;
+    createNodeHttpClient?: (agent?: unknown) => {
+      makeRequest: (
+        host: string,
+        port: string | number,
+        path: string,
+        method: string,
+        headers: Record<string, unknown>,
+        requestData: string,
+        protocol: string,
+        timeout: number,
+      ) => Promise<unknown>;
+    };
+  },
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  const apiKey = process.env[config.apiKeyEnv] ?? "";
+  const webhookSecret = process.env[config.webhookSecretEnv] ?? "";
+  const baseUrlRaw = config.apiBaseUrlEnv
+    ? process.env[config.apiBaseUrlEnv] ?? "https://api.stripe.com"
+    : "https://api.stripe.com";
+  const parsedBase = new URL(baseUrlRaw);
+  const protocol = parsedBase.protocol === "http:" ? "http" : "https";
+  const port = parsedBase.port
+    ? Number(parsedBase.port)
+    : protocol === "https"
+      ? 443
+      : 80;
+  const pathPrefix =
+    parsedBase.pathname && parsedBase.pathname !== "/"
+      ? parsedBase.pathname.replace(/\/+$/, "")
+      : "";
+  let httpsAgent: HttpsAgent | undefined;
+  if (config.trustRootsEnv) {
+    const caPath = process.env[config.trustRootsEnv];
+    if (caPath) {
+      const caPem = readFileSync(caPath, "utf8");
+      httpsAgent = new HttpsAgent({ ca: caPem, keepAlive: false });
+    }
+  }
+  const clientConfig: Record<string, unknown> = {
+    host: parsedBase.hostname,
+    port,
+    protocol,
+    maxNetworkRetries: 0,
+  };
+  if (StripeCtor.createNodeHttpClient && (httpsAgent || pathPrefix)) {
+    const inner = StripeCtor.createNodeHttpClient(httpsAgent);
+    if (pathPrefix) {
+      const originalMakeRequest = inner.makeRequest.bind(inner);
+      inner.makeRequest = (
+        host,
+        reqPort,
+        reqPath,
+        method,
+        headers,
+        requestData,
+        reqProtocol,
+        timeout,
+      ) => {
+        const normalizedPath = reqPath.startsWith("/") ? reqPath : `/${reqPath}`;
+        return originalMakeRequest(
+          host,
+          reqPort,
+          `${pathPrefix}${normalizedPath}`,
+          method,
+          headers,
+          requestData,
+          reqProtocol,
+          timeout,
+        );
+      };
+    }
+    clientConfig.httpClient = inner;
+  } else if (httpsAgent) {
+    clientConfig.httpAgent = httpsAgent;
+  }
+  const stripeClient = new StripeCtor(apiKey || "sk_test_placeholder", clientConfig);
+  if (
+    config.webhookToleranceSeconds !== undefined &&
+    isRecord(stripeClient.webhooks)
+  ) {
+    stripeClient.webhooks.DEFAULT_TOLERANCE = config.webhookToleranceSeconds;
+  }
+
+  const emitNamedEffects = (
+    names: string[] | undefined,
+    data: Record<string, unknown>,
+  ): void => {
+    if (!emitEffect || !names || names.length === 0) return;
+    for (const name of names) {
+      emitEffect({
+        kind: "effect",
+        effect: {
+          kind: "hook",
+          name,
+          data,
+        },
+      });
+    }
+  };
+
+  const options: Record<string, unknown> = {
+    stripeClient,
+    stripeWebhookSecret: webhookSecret,
+  };
+  if (config.createCustomerOnSignUp !== undefined) {
+    options.createCustomerOnSignUp = config.createCustomerOnSignUp;
+  }
+  if (config.onCustomerCreateEffects && config.onCustomerCreateEffects.length > 0) {
+    options.onCustomerCreate = async (data: {
+      stripeCustomer?: { id?: string };
+      user?: { id?: string; email?: string; stripeCustomerId?: string };
+    }) => {
+      emitNamedEffects(config.onCustomerCreateEffects, {
+        customerId: data.stripeCustomer?.id ?? null,
+        userId: data.user?.id ?? null,
+      });
+    };
+  }
+  if (config.onEventEffects && config.onEventEffects.length > 0) {
+    options.onEvent = async (event: { id?: string; type?: string }) => {
+      emitNamedEffects(config.onEventEffects, {
+        eventId: event.id ?? null,
+        eventType: event.type ?? null,
+      });
+    };
+  }
+  if (config.organization?.enabled) {
+    const orgOpts: Record<string, unknown> = { enabled: true };
+    if (
+      config.organization.onCustomerCreateEffects &&
+      config.organization.onCustomerCreateEffects.length > 0
+    ) {
+      orgOpts.onCustomerCreate = async (data: {
+        stripeCustomer?: { id?: string };
+        organization?: { id?: string; stripeCustomerId?: string };
+      }) => {
+        emitNamedEffects(config.organization?.onCustomerCreateEffects, {
+          customerId: data.stripeCustomer?.id ?? null,
+          organizationId: data.organization?.id ?? null,
+        });
+      };
+    }
+    options.organization = orgOpts;
+  }
+  if (config.subscription !== undefined) {
+    if (!config.subscription.enabled) {
+      options.subscription = { enabled: false };
+    } else {
+      const subCfg = config.subscription;
+      const plans = (subCfg.plans ?? []).map((plan) => {
+        const mapped: Record<string, unknown> = { name: plan.name };
+        if (plan.priceId !== undefined) mapped.priceId = plan.priceId;
+        if (plan.lookupKey !== undefined) mapped.lookupKey = plan.lookupKey;
+        if (plan.annualDiscountPriceId !== undefined) {
+          mapped.annualDiscountPriceId = plan.annualDiscountPriceId;
+        }
+        if (plan.annualDiscountLookupKey !== undefined) {
+          mapped.annualDiscountLookupKey = plan.annualDiscountLookupKey;
+        }
+        if (plan.limits !== undefined) mapped.limits = plan.limits;
+        if (plan.group !== undefined) mapped.group = plan.group;
+        if (plan.seatPriceId !== undefined) mapped.seatPriceId = plan.seatPriceId;
+        if (plan.prorationBehavior !== undefined) {
+          mapped.prorationBehavior = plan.prorationBehavior;
+        }
+        if (plan.lineItems !== undefined) mapped.lineItems = plan.lineItems;
+        if (plan.freeTrial !== undefined) {
+          const ft: Record<string, unknown> = { days: plan.freeTrial.days };
+          if (plan.freeTrial.onTrialStartEffects?.length) {
+            ft.onTrialStart = async (subscription: { id?: string; plan?: string }) => {
+              emitNamedEffects(plan.freeTrial?.onTrialStartEffects, {
+                subscriptionId: subscription.id ?? null,
+                plan: subscription.plan ?? null,
+              });
+            };
+          }
+          if (plan.freeTrial.onTrialEndEffects?.length) {
+            ft.onTrialEnd = async (data: {
+              subscription?: { id?: string; plan?: string };
+            }) => {
+              emitNamedEffects(plan.freeTrial?.onTrialEndEffects, {
+                subscriptionId: data.subscription?.id ?? null,
+                plan: data.subscription?.plan ?? null,
+              });
+            };
+          }
+          if (plan.freeTrial.onTrialExpiredEffects?.length) {
+            ft.onTrialExpired = async (subscription: {
+              id?: string;
+              plan?: string;
+            }) => {
+              emitNamedEffects(plan.freeTrial?.onTrialExpiredEffects, {
+                subscriptionId: subscription.id ?? null,
+                plan: subscription.plan ?? null,
+              });
+            };
+          }
+          mapped.freeTrial = ft;
+        }
+        return mapped;
+      });
+      const subOpts: Record<string, unknown> = {
+        enabled: true,
+        plans,
+      };
+      if (subCfg.requireEmailVerification !== undefined) {
+        subOpts.requireEmailVerification = subCfg.requireEmailVerification;
+      }
+      const mode = subCfg.authorizeReferenceMode ?? "none";
+      if (mode !== "none") {
+        subOpts.authorizeReference = async (
+          data: {
+            user: { id: string };
+            referenceId: string;
+            action: string;
+          },
+          ctx: {
+            context: {
+              adapter: {
+                findOne: (q: {
+                  model: string;
+                  where: Array<{ field: string; value: string }>;
+                }) => Promise<{ role?: string } | null>;
+              };
+            };
+          },
+        ): Promise<boolean> => {
+          if (mode === "allow_all") return true;
+          if (mode === "deny_all") return false;
+          const member = await ctx.context.adapter.findOne({
+            model: "member",
+            where: [
+              { field: "userId", value: data.user.id },
+              { field: "organizationId", value: data.referenceId },
+            ],
+          });
+          if (!member) return false;
+          if (mode === "org_member") return true;
+          const roles = String(member.role ?? "")
+            .split(",")
+            .map((r) => r.trim())
+            .filter(Boolean);
+          if (mode === "org_owner") return roles.includes("owner");
+          return roles.includes("owner") || roles.includes("admin");
+        };
+      }
+      if (subCfg.onSubscriptionCompleteEffects?.length) {
+        subOpts.onSubscriptionComplete = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionCompleteEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      if (subCfg.onSubscriptionCreatedEffects?.length) {
+        subOpts.onSubscriptionCreated = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionCreatedEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      if (subCfg.onSubscriptionUpdateEffects?.length) {
+        subOpts.onSubscriptionUpdate = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionUpdateEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      if (subCfg.onSubscriptionCancelEffects?.length) {
+        subOpts.onSubscriptionCancel = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionCancelEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      if (subCfg.onSubscriptionDeletedEffects?.length) {
+        subOpts.onSubscriptionDeleted = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionDeletedEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      options.subscription = subOpts;
+    }
+  }
+  if (config.schema !== undefined) {
+    options.schema = config.schema;
   }
   return options;
 }
@@ -3597,6 +3985,16 @@ export async function migrateReference(
           factory(referenceElectronPluginOptions(config.electron)),
         ];
       }
+      if (config.stripe !== undefined) {
+        const { stripePlugin, StripeCtor } = await loadReferenceStripeFactory();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          stripePlugin(referenceStripePluginOptions(config.stripe, StripeCtor)),
+        ];
+      }
       if (config.apiKey !== undefined) {
         const factory = await loadReferenceApiKeyFactory(cloneRequire);
         const existingPlugins = Array.isArray(options.plugins)
@@ -3845,6 +4243,14 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
             schema: reference.lastLoginMethod.schema,
           }
         : undefined;
+    const stripe = reference.stripe
+      ? {
+          enabled: true,
+          organizationEnabled: reference.stripe.organization?.enabled === true,
+          subscriptionEnabled: reference.stripe.subscription?.enabled === true,
+          schema: reference.stripe.schema,
+        }
+      : undefined;
     return canonicalJson({
       schema: reference.schema,
       user: schemaModel(options.user),
@@ -3870,6 +4276,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       emailOtp,
       phoneNumber,
       lastLoginMethod,
+      stripe,
     });
   } catch {
     return null;
@@ -8022,6 +8429,139 @@ async function runReferenceElectronDirect(
   }
 }
 
+async function runReferenceStripeDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+  origin: string,
+  basePath: string,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("stripe.facade.");
+  const prefix = isFacade ? "stripe.facade." : "stripe.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    stripeWebhook: "stripeWebhook",
+    webhook: "stripeWebhook",
+    upgradeSubscription: "upgradeSubscription",
+    upgrade: "upgradeSubscription",
+    cancelSubscription: "cancelSubscription",
+    cancel: "cancelSubscription",
+    restoreSubscription: "restoreSubscription",
+    restore: "restoreSubscription",
+    listActiveSubscriptions: "listActiveSubscriptions",
+    list: "listActiveSubscriptions",
+    subscriptionSuccess: "subscriptionSuccess",
+    success: "subscriptionSuccess",
+    createBillingPortal: "createBillingPortal",
+    billingPortal: "createBillingPortal",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown stripe direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const query = isRecord(input.query) ? input.query : undefined;
+  const body = isRecord(input.body) ? input.body : undefined;
+  const args: Record<string, unknown> = { headers, asResponse: true };
+  if (methodName === "stripeWebhook") {
+    const rawBody =
+      typeof input.rawBody === "string"
+        ? input.rawBody
+        : typeof input.body === "string"
+          ? input.body
+          : JSON.stringify(body ?? {});
+    if (typeof input.signature === "string") {
+      headers.set("stripe-signature", input.signature);
+    }
+    args.request = new Request(`${origin}${basePath}/stripe/webhook`, {
+      method: "POST",
+      headers,
+      body: rawBody,
+    });
+  } else if (
+    methodName === "listActiveSubscriptions" ||
+    methodName === "subscriptionSuccess"
+  ) {
+    args.query = query ?? {};
+  } else {
+    args.body = body ?? {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    const value =
+      status >= 300 && status < 400
+        ? { location: response.headers.get("location") ?? null }
+        : parsed;
+    if (isFacade) {
+      return {
+        ok: true,
+        status,
+        value,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    return {
+      ok: true,
+      status,
+      value,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceOneTimeTokenDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -11301,6 +11841,26 @@ async function runReferenceWorker(): Promise<void> {
               electronFactory(referenceElectronPluginOptions(electronConfig)),
             ];
           }
+          const stripeConfig = workerConfig.profile.stripe;
+          if (stripeConfig) {
+            const { stripePlugin, StripeCtor } =
+              await loadReferenceStripeFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              stripePlugin(
+                referenceStripePluginOptions(
+                  stripeConfig,
+                  StripeCtor,
+                  (effect) => {
+                    send({ type: "effect", effect: effect.effect ?? effect });
+                  },
+                ),
+              ),
+            ];
+          }
           const apiKeyConfig = workerConfig.profile.apiKey;
           if (apiKeyConfig) {
             const apiKeyFactory = await loadReferenceApiKeyFactory(cloneRequire);
@@ -12119,6 +12679,21 @@ async function runReferenceWorker(): Promise<void> {
               authApi,
               message.operation,
               message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("stripe.facade.") ||
+              message.operation.startsWith("stripe.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceStripeDirect(
+              authApi,
+              message.operation,
+              message.input,
+              activeProfile?.origin ?? "http://127.0.0.1",
+              activeProfile?.basePath ?? "/api/auth",
             );
           } else if (
             typeof message.operation === "string" &&

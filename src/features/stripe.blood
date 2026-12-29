@@ -1,0 +1,3793 @@
+namespace bloody_auth
+
+// Stripe feature implementing pinned Better Auth v1.7.31 `@better-auth/stripe`:
+// - Customer auto-creation on sign-up (`createCustomerOnSignUp`), email sync on
+//   user email update, lazy organization customer creation on org upgrade,
+//   organization name sync, active-subscription deletion guard, and automatic
+//   seat quantity sync on member add/remove/acceptInvitation.
+// - Raw-byte webhook endpoint `POST /stripe/webhook` (always mounted when
+//   Stripe is enabled; verifies HMAC-SHA256 via `accept_event` before JSON
+//   parsing or DB mutation).
+// - All 6 conditional subscription endpoints mounted ONLY when
+//   `subscription_enabled` is true:
+//   - `POST /subscription/upgrade`
+//   - `POST /subscription/cancel`
+//   - `POST /subscription/restore`
+//   - `GET /subscription/list`
+//   - `GET /subscription/success`
+//   - `POST /subscription/billing-portal`
+
+pub const STRIPE_ERR_UNAUTHORIZED: str = "UNAUTHORIZED"
+pub const STRIPE_ERR_INVALID_REQUEST_BODY: str = "INVALID_REQUEST_BODY"
+pub const STRIPE_ERR_SUBSCRIPTION_NOT_FOUND: str = "SUBSCRIPTION_NOT_FOUND"
+pub const STRIPE_ERR_SUBSCRIPTION_PLAN_NOT_FOUND: str = "SUBSCRIPTION_PLAN_NOT_FOUND"
+pub const STRIPE_ERR_ALREADY_SUBSCRIBED_PLAN: str = "ALREADY_SUBSCRIBED_PLAN"
+pub const STRIPE_ERR_REFERENCE_ID_NOT_ALLOWED: str = "REFERENCE_ID_NOT_ALLOWED"
+pub const STRIPE_ERR_CUSTOMER_NOT_FOUND: str = "CUSTOMER_NOT_FOUND"
+pub const STRIPE_ERR_UNABLE_TO_CREATE_CUSTOMER: str = "UNABLE_TO_CREATE_CUSTOMER"
+pub const STRIPE_ERR_UNABLE_TO_CREATE_BILLING_PORTAL: str = "UNABLE_TO_CREATE_BILLING_PORTAL"
+pub const STRIPE_ERR_SIGNATURE_NOT_FOUND: str = "STRIPE_SIGNATURE_NOT_FOUND"
+pub const STRIPE_ERR_WEBHOOK_SECRET_NOT_FOUND: str = "STRIPE_WEBHOOK_SECRET_NOT_FOUND"
+pub const STRIPE_ERR_WEBHOOK_ERROR: str = "STRIPE_WEBHOOK_ERROR"
+pub const STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT: str = "FAILED_TO_CONSTRUCT_STRIPE_EVENT"
+pub const STRIPE_ERR_FAILED_TO_FETCH_PLANS: str = "FAILED_TO_FETCH_PLANS"
+pub const STRIPE_ERR_EMAIL_VERIFICATION_REQUIRED: str = "EMAIL_VERIFICATION_REQUIRED"
+pub const STRIPE_ERR_SUBSCRIPTION_NOT_ACTIVE: str = "SUBSCRIPTION_NOT_ACTIVE"
+pub const STRIPE_ERR_SUBSCRIPTION_NOT_PENDING_CHANGE: str = "SUBSCRIPTION_NOT_PENDING_CHANGE"
+pub const STRIPE_ERR_ORGANIZATION_NOT_FOUND: str = "ORGANIZATION_NOT_FOUND"
+pub const STRIPE_ERR_ORGANIZATION_SUBSCRIPTION_NOT_ENABLED: str = "ORGANIZATION_SUBSCRIPTION_NOT_ENABLED"
+pub const STRIPE_ERR_AUTHORIZE_REFERENCE_REQUIRED: str = "AUTHORIZE_REFERENCE_REQUIRED"
+pub const STRIPE_ERR_ORGANIZATION_HAS_ACTIVE_SUBSCRIPTION: str = "ORGANIZATION_HAS_ACTIVE_SUBSCRIPTION"
+pub const STRIPE_ERR_ORGANIZATION_REFERENCE_ID_REQUIRED: str = "ORGANIZATION_REFERENCE_ID_REQUIRED"
+
+pub const STRIPE_HTTP_TIMEOUT_MS: u64 = 15_000u64
+pub const STRIPE_MAX_RESPONSE_BYTES: u64 = 2_097_152u64
+
+@derive(sql.Row, Eq)
+pub struct StripeSubscriptionRow {
+    pub id: str,
+    pub plan: str,
+    pub referenceId: str,
+    pub stripeCustomerId: Option<str>,
+    pub stripeSubscriptionId: Option<str>,
+    pub status: str,
+    pub periodStart: Option<str>,
+    pub periodEnd: Option<str>,
+    pub trialStart: Option<str>,
+    pub trialEnd: Option<str>,
+    pub cancelAtPeriodEnd: Option<bool>,
+    pub cancelAt: Option<str>,
+    pub canceledAt: Option<str>,
+    pub endedAt: Option<str>,
+    pub seats: Option<i64>,
+    pub billingInterval: Option<str>,
+    pub stripeScheduleId: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct StripeCustomerIdRow {
+    pub id: str,
+    pub stripeCustomerId: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct StripeOrgCustomerRow {
+    pub id: str,
+    pub name: str,
+    pub stripeCustomerId: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct StripeCountRow {
+    pub total: i64,
+}
+
+@derive(sql.Row)
+priv struct StripeMemberRoleRow {
+    pub role: str,
+}
+
+@derive(Eq)
+pub struct StripeApiError {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Eq)
+priv struct StripeKv {
+    pub key: str,
+    pub value: str,
+}
+
+pub fn stripe_error(status: u16, code: str, message: str) -> AuthError {
+    let cause: ErrorCause = if status >= 500u16 {
+        .Internal
+    } else {
+        .InvalidInput
+    };
+    AuthError.new(cause, status, code, message)
+}
+
+pub fn stripe_ascii_lower(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lower)
+        i += 1u64
+    }
+    out
+}
+
+pub fn stripe_escape_search_value(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 34u8 {
+            out.push("\\\"")
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn stripe_is_active_or_trialing_status(status: str) -> bool {
+    status == "active" || status == "trialing"
+}
+
+pub fn stripe_is_pending_cancel(sub: StripeSubscriptionRow) -> bool {
+    let cap: bool = sub.cancelAtPeriodEnd ?? false
+    cap || (sub.cancelAt is Option.Some { .. })
+}
+
+// --- JSON accessors ---
+
+pub fn stripe_json_get(node: std.json.Value, key: str) -> Option<std.json.Value> {
+    match node {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return Option.Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn stripe_json_str(node: std.json.Value, key: str) -> Option<str> {
+    match stripe_json_get(node, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn stripe_json_id_or_str(node: std.json.Value, key: str) -> Option<str> {
+    match stripe_json_get(node, key) {
+        .Some(.Str { value }) => if value.is_empty() {
+            Option.None
+        } else {
+            Option.Some(value)
+        },
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "id" {
+                    match values[i].clone() {
+                        .Str { value } => if !value.is_empty() {
+                            return Option.Some(value)
+                        },
+                        _ => (),
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn stripe_json_bool(node: std.json.Value, key: str) -> Option<bool> {
+    match stripe_json_get(node, key) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn stripe_json_i64(node: std.json.Value, key: str) -> Option<i64> {
+    match stripe_json_get(node, key) {
+        .Some(v) => match v.clone() {
+            .Number { .. } => {
+                let raw: str = v.encode()
+                try {
+                    Option.Some(std.num.parse_i64(raw)?)
+                } catch {
+                    _ => Option.None,
+                }
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn stripe_json_list(node: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    match node {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        },
+        _ => out,
+    }
+}
+
+priv fn stripe_sub_items(stripe_sub: std.json.Value) -> Vec<std.json.Value> {
+    let items_node: std.json.Value =
+        stripe_json_get(stripe_sub, "items".clone()) ?? std.json.Value.Null
+    let data_node: std.json.Value =
+        stripe_json_get(items_node, "data".clone()) ?? std.json.Value.Null
+    stripe_json_list(data_node)
+}
+
+priv fn stripe_item_price_id(item: std.json.Value) -> Option<str> {
+    let price: std.json.Value =
+        stripe_json_get(item, "price".clone()) ?? std.json.Value.Null
+    match price.clone() {
+        .Str { value } => if value.is_empty() { Option.None } else { Option.Some(value.clone()) },
+        .Object { .. } => stripe_json_str(price, "id".clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn stripe_item_lookup_key(item: std.json.Value) -> Option<str> {
+    let price: std.json.Value =
+        stripe_json_get(item, "price".clone()) ?? std.json.Value.Null
+    stripe_json_str(price, "lookup_key".clone())
+}
+
+pub fn stripe_item_billing_interval(item: std.json.Value) -> Option<str> {
+    let price: std.json.Value =
+        stripe_json_get(item, "price".clone()) ?? std.json.Value.Null
+    let recurring: std.json.Value =
+        stripe_json_get(price, "recurring".clone()) ?? std.json.Value.Null
+    stripe_json_str(recurring, "interval".clone())
+}
+
+priv fn stripe_is_metered_price(price: Option<std.json.Value>) -> bool {
+    match price {
+        .Some(p) => {
+            let recurring: std.json.Value =
+                stripe_json_get(p, "recurring".clone()) ?? std.json.Value.Null
+            let usage: str = stripe_json_str(recurring, "usage_type".clone()) ?? ""
+            usage == "metered"
+        },
+        .None => false,
+    }
+}
+
+pub fn stripe_find_plan_by_name(
+    config: Config,
+    name: str,
+) -> Option<StripePlanConfig> {
+    let target: str = stripe_ascii_lower(name)
+    for plan in config.stripe.plans {
+        if stripe_ascii_lower(plan.name.clone()) == target {
+            return Option.Some(plan.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn stripe_resolve_plan_item(
+    config: Config,
+    stripe_sub: std.json.Value,
+) -> Option<(std.json.Value, Option<StripePlanConfig>)> {
+    let items: Vec<std.json.Value> = stripe_sub_items(stripe_sub)
+    if items.len() == 0u64 {
+        return Option.None
+    }
+    let first: std.json.Value = items[0u64].clone()
+    for item in items.clone() {
+        let pid: str = stripe_item_price_id(item.clone()) ?? ""
+        let lkey: str = stripe_item_lookup_key(item.clone()) ?? ""
+        for plan in config.stripe.plans.clone() {
+            let matches_price: bool = match plan.price_id.clone() {
+                .Some(p) => !pid.is_empty() && p == pid,
+                .None => false,
+            }
+            let matches_annual: bool = match plan.annual_discount_price_id.clone() {
+                .Some(p) => !pid.is_empty() && p == pid,
+                .None => false,
+            }
+            let matches_lk: bool = !lkey.is_empty() && match plan.lookup_key.clone() {
+                .Some(lk) => lk == lkey,
+                .None => false,
+            }
+            let matches_alk: bool = !lkey.is_empty() && match plan.annual_discount_lookup_key.clone() {
+                .Some(lk) => lk == lkey,
+                .None => false,
+            }
+            if matches_price || matches_annual || matches_lk || matches_alk {
+                return Option.Some((item.clone(), Option.Some(plan.clone())))
+            }
+        }
+    }
+    if items.len() == 1u64 {
+        return Option.Some((first, Option.None))
+    }
+    Option.None
+}
+
+pub fn stripe_resolve_quantity(
+    stripe_sub: std.json.Value,
+    plan_item: std.json.Value,
+    seat_price_id: Option<str>,
+) -> i64 {
+    match seat_price_id {
+        .Some(spid) => {
+            if !spid.is_empty() {
+                for item in stripe_sub_items(stripe_sub) {
+                    let pid: str = stripe_item_price_id(item.clone()) ?? ""
+                    if pid == spid {
+                        return stripe_json_i64(item, "quantity".clone()) ?? 1i64
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    stripe_json_i64(plan_item, "quantity".clone()) ?? 1i64
+}
+
+// --- Metadata helpers (matches packages/stripe/src/metadata.ts) ---
+
+priv fn stripe_is_unsafe_metadata_key(key: str) -> bool {
+    key == "__proto__" || key == "constructor" || key == "prototype"
+}
+
+priv fn stripe_append_user_metadata(
+    mut pairs: Vec<StripeKv>,
+    prefix: str,
+    user_meta: Option<std.json.Value>,
+    internal_keys: Vec<str>,
+) -> () {
+    match user_meta {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let k: str = keys[i].clone()
+                if !stripe_is_unsafe_metadata_key(k.clone())
+                    && !internal_keys.contains(k.clone())
+                {
+                    let v_text: Option<str> = match values[i].clone() {
+                        .Str { value } => Option.Some(value.clone()),
+                        .Bool { value } => Option.Some(if value { "true".clone() } else { "false".clone() }),
+                        .Number { .. } => Option.Some(values[i].clone().encode()),
+                        _ => Option.None,
+                    }
+                    match v_text {
+                        .Some(val) => {
+                            pairs.push(StripeKv {
+                                key: "${prefix}[${k}]".clone(),
+                                value: val,
+                            })
+                        },
+                        .None => (),
+                    }
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+// --- Pure Blood Stripe HTTP client ---
+
+priv fn stripe_strip_trailing_slash(url: str) -> str {
+    let end: u64 = url.len
+    while end > 1u64 && url.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    url[0u64..end].clone()
+}
+
+priv fn stripe_form_encode(pairs: Vec<StripeKv>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if i > 0u64 {
+            out.push("&")
+        }
+        out.push(url_search_params_encode(pairs[i].key.clone()))
+        out.push("=")
+        out.push(url_search_params_encode(pairs[i].value.clone()))
+        i += 1u64
+    }
+    out
+}
+
+priv fn stripe_parse_api_error(status: u16, body_text: str) -> StripeApiError {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(body_text)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(root) => {
+            let err_obj: std.json.Value =
+                stripe_json_get(root, "error".clone()) ?? std.json.Value.Null
+            let code: str = stripe_json_str(err_obj.clone(), "code".clone()) ?? "stripe_api_error"
+            let message: str = stripe_json_str(err_obj, "message".clone()) ?? "Stripe API request failed"
+            StripeApiError { status: status, code: code, message: message }
+        },
+        .None => StripeApiError {
+            status: status,
+            code: "stripe_api_error".clone(),
+            message: "Stripe API request failed".clone(),
+        },
+    }
+}
+
+priv fn stripe_api_request(
+    config: Config,
+    method: str,
+    path: str,
+    params: Vec<StripeKv>,
+) -> Result<std.json.Value, StripeApiError> needs { http.Client } {
+    let base: str = stripe_strip_trailing_slash(config.stripe.api_base_url.clone())
+    let encoded: str = stripe_form_encode(params)
+    let url: str = if method == "GET" && !encoded.is_empty() {
+        "${base}${path}?${encoded}".clone()
+    } else {
+        "${base}${path}".clone()
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: STRIPE_HTTP_TIMEOUT_MS,
+        headers_ms: STRIPE_HTTP_TIMEOUT_MS,
+        total_ms: STRIPE_HTTP_TIMEOUT_MS,
+        idle_ms: STRIPE_HTTP_TIMEOUT_MS,
+    }
+    let req_base: http.ClientRequest = if method == "POST" {
+        http.ClientRequest.post(url)
+    } else {
+        http.ClientRequest.get(url)
+    }
+    let authed: http.ClientRequest = try {
+        let step1: http.ClientRequest = req_base
+            .with_bearer(config.stripe.api_key.clone())?
+            .with_header("accept".clone(), "application/json".clone())?
+        if method == "POST" {
+            step1.with_header("content-type".clone(), "application/x-www-form-urlencoded".clone())?
+        } else {
+            step1
+        }
+    } catch {
+        _ => return Result.Err(StripeApiError {
+            status: 500u16,
+            code: "stripe_request_error".clone(),
+            message: "Failed to build Stripe API request".clone(),
+        }),
+    }
+    let prepared: http.ClientRequest = if method == "POST" {
+        authed
+            .with_text_body(encoded)
+            .with_timeout(timeout)
+            .with_max_response_bytes(STRIPE_MAX_RESPONSE_BYTES)
+    } else {
+        authed
+            .with_timeout(timeout)
+            .with_max_response_bytes(STRIPE_MAX_RESPONSE_BYTES)
+    }
+    let outcome: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok(http.Client.execute(prepared)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let response: http.ClientResponse = match outcome {
+        .Ok(resp) => resp,
+        .Err(_) => return Result.Err(StripeApiError {
+            status: 503u16,
+            code: "stripe_network_error".clone(),
+            message: "Stripe API request failed".clone(),
+        }),
+    }
+    let body_text: str = try {
+        std.bytes.to_str(response.body.view_of())?
+    } catch {
+        _ => "".clone(),
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        return Result.Err(stripe_parse_api_error(response.status, body_text))
+    }
+    let decoded: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok(std.json.Value.parse(body_text)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match decoded {
+        .Ok(val) => Result.Ok(val),
+        .Err(_) => Result.Err(StripeApiError {
+            status: 502u16,
+            code: "stripe_invalid_json".clone(),
+            message: "Stripe API returned invalid JSON".clone(),
+        }),
+    }
+}
+
+pub fn stripe_api_retrieve_subscription(
+    config: Config,
+    sub_id: str,
+) -> Result<std.json.Value, StripeApiError> needs { http.Client } {
+    stripe_api_request(
+        config,
+        "GET".clone(),
+        "/v1/subscriptions/${url_search_params_encode(sub_id)}".clone(),
+        Vec.new<StripeKv>(),
+    )
+}
+
+priv fn stripe_api_list_subscriptions(
+    config: Config,
+    customer_id: str,
+    status: Option<str>,
+) -> Result<Vec<std.json.Value>, StripeApiError> needs { http.Client } {
+    let params: Vec<StripeKv> = Vec.new<StripeKv>()
+    params.push(StripeKv { key: "customer".clone(), value: customer_id.clone() })
+    params.push(StripeKv { key: "limit".clone(), value: "100".clone() })
+    match status {
+        .Some(s) => params.push(StripeKv { key: "status".clone(), value: s.clone() }),
+        .None => (),
+    }
+    let res: std.json.Value = stripe_api_request(
+        config,
+        "GET".clone(),
+        "/v1/subscriptions".clone(),
+        params,
+    )?
+    let data: std.json.Value = stripe_json_get(res, "data".clone()) ?? std.json.Value.Null
+    Result.Ok(stripe_json_list(data))
+}
+
+priv fn stripe_api_retrieve_customer(
+    config: Config,
+    customer_id: str,
+) -> Result<std.json.Value, StripeApiError> needs { http.Client } {
+    stripe_api_request(
+        config,
+        "GET".clone(),
+        "/v1/customers/${url_search_params_encode(customer_id)}".clone(),
+        Vec.new<StripeKv>(),
+    )
+}
+
+priv fn stripe_api_search_or_list_user_customer(
+    config: Config,
+    email: str,
+) -> Option<std.json.Value> needs { http.Client } {
+    let escaped: str = stripe_escape_search_value(email.clone())
+    let query: str = "email:\"${escaped}\" AND -metadata[\"customerType\"]:\"organization\"".clone()
+    let search_params: Vec<StripeKv> = [
+        StripeKv { key: "query".clone(), value: query },
+        StripeKv { key: "limit".clone(), value: "1".clone() },
+    ]
+    match stripe_api_request(config.clone(), "GET".clone(), "/v1/customers/search".clone(), search_params) {
+        .Ok(res) => {
+            let items: Vec<std.json.Value> = stripe_json_list(
+                stripe_json_get(res, "data".clone()) ?? std.json.Value.Null,
+            )
+            if items.len() > 0u64 {
+                return Option.Some(items[0u64].clone())
+            }
+            return Option.None
+        },
+        .Err(_) => (),
+    }
+    // Fallback to customers.list when search API is unavailable
+    let list_params: Vec<StripeKv> = [
+        StripeKv { key: "email".clone(), value: email.clone() },
+        StripeKv { key: "limit".clone(), value: "100".clone() },
+    ]
+    match stripe_api_request(config, "GET".clone(), "/v1/customers".clone(), list_params) {
+        .Ok(res) => {
+            let items: Vec<std.json.Value> = stripe_json_list(
+                stripe_json_get(res, "data".clone()) ?? std.json.Value.Null,
+            )
+            for customer in items {
+                let meta: std.json.Value =
+                    stripe_json_get(customer.clone(), "metadata".clone()) ?? std.json.Value.Null
+                let ctype: str = stripe_json_str(meta, "customerType".clone()) ?? ""
+                if ctype != "organization" {
+                    return Option.Some(customer.clone())
+                }
+            }
+            Option.None
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn stripe_api_search_or_list_org_customer(
+    config: Config,
+    org_id: str,
+) -> Option<std.json.Value> needs { http.Client } {
+    let escaped: str = stripe_escape_search_value(org_id.clone())
+    let query: str = "metadata[\"organizationId\"]:\"${escaped}\" AND metadata[\"customerType\"]:\"organization\"".clone()
+    let search_params: Vec<StripeKv> = [
+        StripeKv { key: "query".clone(), value: query },
+        StripeKv { key: "limit".clone(), value: "1".clone() },
+    ]
+    match stripe_api_request(config.clone(), "GET".clone(), "/v1/customers/search".clone(), search_params) {
+        .Ok(res) => {
+            let items: Vec<std.json.Value> = stripe_json_list(
+                stripe_json_get(res, "data".clone()) ?? std.json.Value.Null,
+            )
+            if items.len() > 0u64 {
+                return Option.Some(items[0u64].clone())
+            }
+            return Option.None
+        },
+        .Err(_) => (),
+    }
+    let list_params: Vec<StripeKv> = [
+        StripeKv { key: "limit".clone(), value: "100".clone() },
+    ]
+    match stripe_api_request(config, "GET".clone(), "/v1/customers".clone(), list_params) {
+        .Ok(res) => {
+            let items: Vec<std.json.Value> = stripe_json_list(
+                stripe_json_get(res, "data".clone()) ?? std.json.Value.Null,
+            )
+            for customer in items {
+                let meta: std.json.Value =
+                    stripe_json_get(customer.clone(), "metadata".clone()) ?? std.json.Value.Null
+                let oid: str = stripe_json_str(meta.clone(), "organizationId".clone()) ?? ""
+                let ctype: str = stripe_json_str(meta, "customerType".clone()) ?? ""
+                if oid == org_id && ctype == "organization" {
+                    return Option.Some(customer.clone())
+                }
+            }
+            Option.None
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn stripe_resolve_price(
+    config: Config,
+    price_id: Option<str>,
+    lookup_key: Option<str>,
+) -> Option<std.json.Value> needs { http.Client } {
+    match lookup_key {
+        .Some(lk) => if !lk.is_empty() {
+            let params: Vec<StripeKv> = [
+                StripeKv { key: "lookup_keys[0]".clone(), value: lk.clone() },
+                StripeKv { key: "active".clone(), value: "true".clone() },
+                StripeKv { key: "limit".clone(), value: "1".clone() },
+            ]
+            match stripe_api_request(config.clone(), "GET".clone(), "/v1/prices".clone(), params) {
+                .Ok(res) => {
+                    let items: Vec<std.json.Value> = stripe_json_list(
+                        stripe_json_get(res, "data".clone()) ?? std.json.Value.Null,
+                    )
+                    if items.len() > 0u64 {
+                        return Option.Some(items[0u64].clone())
+                    }
+                },
+                .Err(_) => (),
+            }
+        },
+        .None => (),
+    }
+    match price_id {
+        .Some(pid) => if !pid.is_empty() {
+            match stripe_api_request(
+                config,
+                "GET".clone(),
+                "/v1/prices/${url_search_params_encode(pid)}".clone(),
+                Vec.new<StripeKv>(),
+            ) {
+                .Ok(p) => return Option.Some(p),
+                .Err(_) => (),
+            }
+        },
+        .None => (),
+    }
+    Option.None
+}
+
+// --- PostgreSQL storage helpers (mapped schema + Text/UUID/Serial IDs) ---
+
+priv fn stripe_storage_error() -> AuthError {
+    AuthError.new(.Internal, 500u16, "INTERNAL_SERVER_ERROR".clone(), "Database error".clone())
+}
+
+priv fn stripe_col(config: Config, model: str, canonical: str) -> str {
+    match model_column(config, model, canonical.clone()) {
+        .Some(c) => c,
+        .None => canonical,
+    }
+}
+
+pub fn stripe_find_subscription_by_id(
+    config: Config,
+    id: str,
+) -> Option<StripeSubscriptionRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "subscription".clone())
+    let table: str = qualified_table(config.clone(), "subscription".clone())
+    let id_col: str = stripe_col(config.clone(), "subscription".clone(), "id".clone())
+    let id_bind: sql.Val = bind_field_text(config, "subscription".clone(), "id".clone(), id)?
+    let stmt: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let res: Result<Option<StripeSubscriptionRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeSubscriptionRow>(stmt, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(row) => row,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+pub fn stripe_find_subscription_by_stripe_id(
+    config: Config,
+    stripe_sub_id: str,
+) -> Option<StripeSubscriptionRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "subscription".clone())
+    let table: str = qualified_table(config.clone(), "subscription".clone())
+    let col: str = stripe_col(config, "subscription".clone(), "stripeSubscriptionId".clone())
+    let stmt: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(col)} = ? LIMIT 1"
+    let res: Result<Option<StripeSubscriptionRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeSubscriptionRow>(stmt, [sql.text(stripe_sub_id)])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(row) => row,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+pub fn stripe_find_active_or_trialing_subscriptions(
+    config: Config,
+    reference_id: str,
+) -> Vec<StripeSubscriptionRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "subscription".clone())
+    let table: str = qualified_table(config.clone(), "subscription".clone())
+    let ref_col: str = stripe_col(config.clone(), "subscription".clone(), "referenceId".clone())
+    let status_col: str = stripe_col(config, "subscription".clone(), "status".clone())
+    let stmt: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(ref_col)} = ? AND ${quote_ident(status_col)} IN ('active', 'trialing')"
+    let res: Result<Vec<StripeSubscriptionRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<StripeSubscriptionRow>(stmt, [sql.text(reference_id)])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(rows) => rows,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+pub fn stripe_find_active_or_trialing_subscription(
+    config: Config,
+    reference_id: str,
+) -> Option<StripeSubscriptionRow> needs { sql.Db } fails { AuthError } {
+    let rows: Vec<StripeSubscriptionRow> =
+        stripe_find_active_or_trialing_subscriptions(config, reference_id)?
+    if rows.len() > 0u64 {
+        Option.Some(rows[0u64].clone())
+    } else {
+        Option.None
+    }
+}
+
+priv fn stripe_find_incomplete_subscription(
+    config: Config,
+    reference_id: str,
+) -> Option<StripeSubscriptionRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "subscription".clone())
+    let table: str = qualified_table(config.clone(), "subscription".clone())
+    let ref_col: str = stripe_col(config.clone(), "subscription".clone(), "referenceId".clone())
+    let status_col: str = stripe_col(config, "subscription".clone(), "status".clone())
+    let stmt: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(ref_col)} = ? AND ${quote_ident(status_col)} = 'incomplete' LIMIT 1"
+    let res: Result<Option<StripeSubscriptionRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeSubscriptionRow>(stmt, [sql.text(reference_id)])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(row) => row,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+pub fn stripe_find_subscriptions_by_customer(
+    config: Config,
+    customer_id: str,
+) -> Vec<StripeSubscriptionRow> needs { sql.Db } fails { AuthError } {
+    let columns: str = canonical_select_list(config.clone(), "subscription".clone())
+    let table: str = qualified_table(config.clone(), "subscription".clone())
+    let col: str = stripe_col(config, "subscription".clone(), "stripeCustomerId".clone())
+    let stmt: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(col)} = ?"
+    let res: Result<Vec<StripeSubscriptionRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<StripeSubscriptionRow>(stmt, [sql.text(customer_id)])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(rows) => rows,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+priv fn stripe_has_reference_ever_trialed(
+    config: Config,
+    reference_id: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "subscription".clone())
+    let ref_col: str = stripe_col(config.clone(), "subscription".clone(), "referenceId".clone())
+    let ts_col: str = stripe_col(config.clone(), "subscription".clone(), "trialStart".clone())
+    let te_col: str = stripe_col(config.clone(), "subscription".clone(), "trialEnd".clone())
+    let st_col: str = stripe_col(config, "subscription".clone(), "status".clone())
+    let stmt: str = "SELECT COUNT(*)::bigint AS \"total\" FROM ${table} WHERE ${quote_ident(ref_col)} = ? AND (${quote_ident(ts_col)} IS NOT NULL OR ${quote_ident(te_col)} IS NOT NULL OR ${quote_ident(st_col)} = 'trialing')"
+    let res: Result<Option<StripeCountRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeCountRow>(stmt, [sql.text(reference_id)])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(.Some(row)) => row.total > 0i64,
+        .Ok(.None) => false,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+pub fn stripe_create_subscription(
+    config: Config,
+    canonical_json: str,
+) -> StripeSubscriptionRow needs { sql.Db, std.sys.Random } fails { AuthError } {
+    let id: str = org_insert_row(config.clone(), "subscription".clone(), canonical_json)?
+    match stripe_find_subscription_by_id(config, id)? {
+        .Some(row) => row,
+        .None => fail stripe_storage_error(),
+    }
+}
+
+pub fn stripe_update_subscription(
+    config: Config,
+    id: str,
+    update_json: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    org_update_row(config, "subscription".clone(), id, update_json)?
+}
+
+priv fn stripe_delete_subscription(
+    config: Config,
+    id: str,
+) -> i64 needs { sql.Db } fails { AuthError } {
+    org_delete_by_id(config, "subscription".clone(), id)?
+}
+
+priv fn stripe_get_user_customer_id(
+    config: Config,
+    user_id: str,
+) -> Option<str> needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "user".clone())
+    let id_col: str = stripe_col(config.clone(), "user".clone(), "id".clone())
+    let cust_col: str = stripe_col(config.clone(), "user".clone(), "stripeCustomerId".clone())
+    let id_bind: sql.Val = bind_field_text(config, "user".clone(), "id".clone(), user_id)?
+    let stmt: str = "SELECT ${quote_ident(id_col)}::text AS \"id\", ${quote_ident(cust_col)} AS \"stripeCustomerId\" FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let res: Result<Option<StripeCustomerIdRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeCustomerIdRow>(stmt, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(.Some(row)) => row.stripeCustomerId,
+        .Ok(.None) => Option.None,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+priv fn stripe_set_user_customer_id(
+    config: Config,
+    user_id: str,
+    customer_id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let json: str = "{\"stripeCustomerId\":${json_quote(customer_id)}}"
+    let _ = org_update_row(config, "user".clone(), user_id, json)?
+}
+
+priv fn stripe_get_org_customer_row(
+    config: Config,
+    org_id: str,
+) -> Option<StripeOrgCustomerRow> needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "organization".clone())
+    let id_col: str = stripe_col(config.clone(), "organization".clone(), "id".clone())
+    let name_col: str = stripe_col(config.clone(), "organization".clone(), "name".clone())
+    let cust_col: str = stripe_col(config.clone(), "organization".clone(), "stripeCustomerId".clone())
+    let id_bind: sql.Val = bind_field_text(config, "organization".clone(), "id".clone(), org_id)?
+    let stmt: str = "SELECT ${quote_ident(id_col)}::text AS \"id\", ${quote_ident(name_col)} AS \"name\", ${quote_ident(cust_col)} AS \"stripeCustomerId\" FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let res: Result<Option<StripeOrgCustomerRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeOrgCustomerRow>(stmt, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(row) => row,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+priv fn stripe_set_org_customer_id(
+    config: Config,
+    org_id: str,
+    customer_id: str,
+) -> () needs { sql.Db } fails { AuthError } {
+    let json: str = "{\"stripeCustomerId\":${json_quote(customer_id)}}"
+    let _ = org_update_row(config, "organization".clone(), org_id, json)?
+}
+
+priv fn stripe_find_candidates_by_customer_id(
+    config: Config,
+    model: str,
+    stripe_customer_id: str,
+) -> Vec<StripeCustomerIdRow> needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), model.clone())
+    let id_col: str = stripe_col(config.clone(), model.clone(), "id".clone())
+    let cust_col: str = stripe_col(config, model, "stripeCustomerId".clone())
+    let stmt: str = "SELECT ${quote_ident(id_col)}::text AS \"id\", ${quote_ident(cust_col)} AS \"stripeCustomerId\" FROM ${table} WHERE ${quote_ident(cust_col)} = ? LIMIT 2"
+    let res: Result<Vec<StripeCustomerIdRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<StripeCustomerIdRow>(stmt, [sql.text(stripe_customer_id)])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(rows) => rows,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+pub fn stripe_find_reference_by_customer_id(
+    config: Config,
+    stripe_customer_id: str,
+) -> Option<(str, str)> needs { sql.Db, http.Client } fails { AuthError } {
+    let orgs: Vec<StripeCustomerIdRow> = if config.stripe.organization_enabled {
+        stripe_find_candidates_by_customer_id(
+            config.clone(),
+            "organization".clone(),
+            stripe_customer_id.clone(),
+        )?
+    } else {
+        Vec.new<StripeCustomerIdRow>()
+    }
+    let users: Vec<StripeCustomerIdRow> = stripe_find_candidates_by_customer_id(
+        config.clone(),
+        "user".clone(),
+        stripe_customer_id.clone(),
+    )?
+    if orgs.len() + users.len() < 2u64 {
+        if orgs.len() > 0u64 {
+            return Option.Some(("organization".clone(), orgs[0u64].id.clone()))
+        }
+        if users.len() > 0u64 {
+            return Option.Some(("user".clone(), users[0u64].id.clone()))
+        }
+        return Option.None
+    }
+    // Ambiguous customerId shared by multiple rows: inspect Stripe customer metadata
+    let customer: std.json.Value = match stripe_api_retrieve_customer(
+        config.clone(),
+        stripe_customer_id.clone(),
+    ) {
+        .Ok(c) => c,
+        .Err(_) => return Option.None,
+    }
+    if stripe_json_bool(customer.clone(), "deleted".clone()) ?? false {
+        return Option.None
+    }
+    let meta: std.json.Value =
+        stripe_json_get(customer, "metadata".clone()) ?? std.json.Value.Null
+    let ctype: str = stripe_json_str(meta.clone(), "customerType".clone()) ?? ""
+    if ctype != "user" && ctype != "organization" {
+        return Option.None
+    }
+    if ctype == "organization" && !config.stripe.organization_enabled {
+        return Option.None
+    }
+    let owner_id: str = if ctype == "organization" {
+        stripe_json_str(meta, "organizationId".clone()) ?? ""
+    } else {
+        stripe_json_str(meta, "userId".clone()) ?? ""
+    }
+    if owner_id.is_empty() {
+        return Option.None
+    }
+    let table: str = qualified_table(config.clone(), ctype.clone())
+    let id_col: str = stripe_col(config.clone(), ctype.clone(), "id".clone())
+    let cust_col: str = stripe_col(config.clone(), ctype.clone(), "stripeCustomerId".clone())
+    let id_bind: sql.Val = bind_field_text(config, ctype.clone(), "id".clone(), owner_id)?
+    let stmt: str = "SELECT ${quote_ident(id_col)}::text AS \"id\", ${quote_ident(cust_col)} AS \"stripeCustomerId\" FROM ${table} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(cust_col)} = ? LIMIT 1"
+    let res: Result<Option<StripeCustomerIdRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeCustomerIdRow>(stmt, [id_bind, sql.text(stripe_customer_id)])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(.Some(row)) => Option.Some((ctype, row.id)),
+        _ => Option.None,
+    }
+}
+
+priv fn stripe_count_org_members(
+    config: Config,
+    org_id: str,
+) -> i64 needs { sql.Db } fails { AuthError } {
+    let table: str = qualified_table(config.clone(), "member".clone())
+    let org_col: str = stripe_col(config.clone(), "member".clone(), "organizationId".clone())
+    let org_bind: sql.Val = bind_field_text(config, "member".clone(), "organizationId".clone(), org_id)?
+    let stmt: str = "SELECT COUNT(*)::bigint AS \"total\" FROM ${table} WHERE ${quote_ident(org_col)} = ?"
+    let res: Result<Option<StripeCountRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeCountRow>(stmt, [org_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(.Some(row)) => row.total,
+        .Ok(.None) => 0i64,
+        .Err(_) => fail stripe_storage_error(),
+    }
+}
+
+priv fn stripe_find_member_role(
+    config: Config,
+    user_id: str,
+    org_id: str,
+) -> Option<str> needs { sql.Db } fails { AuthError } {
+    if !config.features.organization {
+        return Option.None
+    }
+    let table: str = qualified_table(config.clone(), "member".clone())
+    let uid_col: str = stripe_col(config.clone(), "member".clone(), "userId".clone())
+    let oid_col: str = stripe_col(config.clone(), "member".clone(), "organizationId".clone())
+    let role_col: str = stripe_col(config.clone(), "member".clone(), "role".clone())
+    let uid_opt: Option<sql.Val> = try {
+        Option.Some(bind_field_text(config.clone(), "member".clone(), "userId".clone(), user_id)?)
+    } catch {
+        _ => Option.None,
+    }
+    let uid_bind: sql.Val = match uid_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let oid_opt: Option<sql.Val> = try {
+        Option.Some(bind_field_text(config.clone(), "member".clone(), "organizationId".clone(), org_id)?)
+    } catch {
+        _ => Option.None,
+    }
+    let oid_bind: sql.Val = match oid_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let stmt: str = "SELECT ${quote_ident(role_col)} AS \"role\" FROM ${table} WHERE ${quote_ident(uid_col)} = ? AND ${quote_ident(oid_col)} = ? LIMIT 1"
+    let res: Result<Option<StripeMemberRoleRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeMemberRoleRow>(stmt, [uid_bind, oid_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(.Some(row)) => Option.Some(row.role),
+        _ => Option.None,
+    }
+}
+
+priv fn stripe_get_session_active_org_id(
+    config: Config,
+    session_id: str,
+) -> Option<str> needs { sql.Db } {
+    if !config.features.organization {
+        return Option.None
+    }
+    let table: str = qualified_table(config.clone(), "session".clone())
+    let id_col: str = stripe_col(config.clone(), "session".clone(), "id".clone())
+    let active_col: str = stripe_col(config.clone(), "session".clone(), "activeOrganizationId".clone())
+    let id_opt: Option<sql.Val> = try {
+        Option.Some(bind_field_text(config, "session".clone(), "id".clone(), session_id)?)
+    } catch {
+        _ => Option.None,
+    }
+    let id_bind: sql.Val = match id_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let stmt: str = "SELECT ${quote_ident(id_col)}::text AS \"id\", ${quote_ident(active_col)} AS \"stripeCustomerId\" FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    let res: Result<Option<StripeCustomerIdRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<StripeCustomerIdRow>(stmt, [id_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(.Some(row)) => row.stripeCustomerId,
+        _ => Option.None,
+    }
+}
+
+// --- Reference authorization middleware (matches packages/stripe/src/middleware.ts) ---
+
+priv fn stripe_eval_authorize_reference(
+    config: Config,
+    user_id: str,
+    reference_id: str,
+) -> bool needs { sql.Db } fails { AuthError } {
+    let mode: str = config.stripe.authorize_reference_mode.clone()
+    if mode == "allow_all" {
+        return true
+    }
+    if mode == "deny_all" {
+        return false
+    }
+    let role_opt: Option<str> = stripe_find_member_role(config, user_id, reference_id)?
+    let role_text: str = match role_opt {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if mode == "org_member" {
+        return true
+    }
+    let roles: Vec<str> = parse_role_list(role_text)
+    if mode == "org_owner" {
+        return roles.contains("owner".clone())
+    }
+    roles.contains("owner".clone()) || roles.contains("admin".clone())
+}
+
+priv fn stripe_authorize_reference(
+    config: Config,
+    session_ctx: SessionContext,
+    customer_type_raw: Option<str>,
+    explicit_ref: Option<str>,
+) -> (str, str) needs { sql.Db } fails { AuthError } {
+    let ctype: str = customer_type_raw ?? ""
+    if !ctype.is_empty() && ctype != "user" && ctype != "organization" {
+        fail stripe_error(400u16, "BAD_REQUEST".clone(), "Invalid customerType".clone())
+    }
+    let explicit: str = explicit_ref ?? ""
+    if ctype == "organization" {
+        if !config.stripe.organization_enabled {
+            fail stripe_error(
+                400u16,
+                STRIPE_ERR_ORGANIZATION_SUBSCRIPTION_NOT_ENABLED.clone(),
+                "Organization subscription is not enabled".clone(),
+            )
+        }
+        if config.stripe.authorize_reference_mode == "none" {
+            fail stripe_error(
+                400u16,
+                STRIPE_ERR_AUTHORIZE_REFERENCE_REQUIRED.clone(),
+                "Organization subscriptions require authorizeReference callback to be configured".clone(),
+            )
+        }
+        let active_org: str = stripe_get_session_active_org_id(
+            config.clone(),
+            session_ctx.session.id.clone(),
+        ) ?? ""
+        let reference_id: str = if !explicit.is_empty() { explicit } else { active_org }
+        if reference_id.is_empty() {
+            fail stripe_error(
+                400u16,
+                STRIPE_ERR_ORGANIZATION_REFERENCE_ID_REQUIRED.clone(),
+                "Reference ID is required. Provide referenceId or set activeOrganizationId in session".clone(),
+            )
+        }
+        let allowed: bool = stripe_eval_authorize_reference(
+            config,
+            session_ctx.user.id.clone(),
+            reference_id.clone(),
+        )?
+        if !allowed {
+            fail stripe_error(
+                401u16,
+                STRIPE_ERR_UNAUTHORIZED.clone(),
+                "Unauthorized access".clone(),
+            )
+        }
+        return (reference_id.clone(), "organization".clone())
+    }
+    let reference_id: str = if !explicit.is_empty() {
+        explicit.clone()
+    } else {
+        session_ctx.user.id.clone()
+    }
+    if explicit.is_empty() || explicit == session_ctx.user.id {
+        return (reference_id.clone(), "user".clone())
+    }
+    if config.stripe.authorize_reference_mode == "none" {
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_REFERENCE_ID_NOT_ALLOWED.clone(),
+            "Reference id is not allowed".clone(),
+        )
+    }
+    let allowed: bool = stripe_eval_authorize_reference(
+        config,
+        session_ctx.user.id.clone(),
+        reference_id.clone(),
+    )?
+    if !allowed {
+        fail stripe_error(
+            401u16,
+            STRIPE_ERR_UNAUTHORIZED.clone(),
+            "Unauthorized access".clone(),
+        )
+    }
+    (reference_id, "user".clone())
+}
+
+// --- URL & Origin helpers ---
+
+priv fn stripe_has_scheme(url: str) -> bool {
+    let i: u64 = 0u64
+    while i < url.len {
+        let b: u8 = url.byte(i)
+        if b == 58u8 {
+            return i > 0u64
+        }
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let rest: bool = alpha || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+        if (i == 0u64 && !alpha) || !rest {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn stripe_get_url(config: Config, url: str) -> str {
+    if stripe_has_scheme(url.clone()) {
+        return url.clone()
+    }
+    let origin: str = stripe_strip_trailing_slash(config.origin.clone())
+    if url.starts_with("/") {
+        "${origin}${url}".clone()
+    } else {
+        "${origin}/${url}".clone()
+    }
+}
+
+priv fn stripe_base_url(config: Config) -> str {
+    let origin: str = stripe_strip_trailing_slash(config.origin.clone())
+    let base: str = stripe_strip_trailing_slash(config.base_path.clone())
+    if base == "/" || base.is_empty() {
+        origin
+    } else {
+        "${origin}${base}".clone()
+    }
+}
+
+priv fn stripe_check_redirect_origin(
+    call: Call,
+    url_opt: Option<str>,
+) -> () fails { AuthError } {
+    if call.request_policy.disable_origin_check {
+        return
+    }
+    match url_opt {
+        .Some(url) => {
+            if !url.is_empty() && !is_trusted_origin_url(call, url, true) {
+                fail AuthError.new(
+                    .InvalidInput,
+                    403u16,
+                    "INVALID_CALLBACK_URL".clone(),
+                    "Invalid callbackURL".clone(),
+                )
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn stripe_fill_checkout_session_id(
+    callback_url: str,
+    checkout_session_id: str,
+) -> str {
+    let needle: str = "{CHECKOUT_SESSION_ID}"
+    let mut_rest: str = callback_url.clone()
+    let out: str = ""
+    loop {
+        let found: Option<u64> = try {
+            Option.Some(mut_rest.find(needle.clone())?)
+        } catch {
+            _ => Option.None,
+        }
+        match found {
+            .Some(pos) => {
+                out.push(mut_rest[0u64..pos].clone())
+                out.push(checkout_session_id.clone())
+                mut_rest = mut_rest[pos + needle.len..mut_rest.len].clone()
+            },
+            .None => {
+                out.push(mut_rest)
+                break
+            },
+        }
+    }
+    out
+}
+
+priv fn stripe_decode_form(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, raw)
+    out
+}
+
+priv fn stripe_query_param(query: str, target_key: str) -> Option<str> {
+    if query.is_empty() {
+        return Option.None
+    }
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair: Vec<str> = part.splitn("=", 2u64)
+        let key: str = stripe_decode_form(pair[0u64].clone())
+        if key == target_key {
+            let value: str = if pair.len() > 1u64 {
+                stripe_decode_form(pair[1u64].clone())
+            } else {
+                "".clone()
+            }
+            return Option.Some(value)
+        }
+    }
+    Option.None
+}
+
+priv fn stripe_find_header(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name.clone()) {
+            return Option.Some(h.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn stripe_parse_body_object(call: Call) -> std.json.Value fails { AuthError } {
+    if call.input.trim().is_empty() {
+        return try {
+            std.json.Value.parse("{}".clone())?
+        } catch {
+            _ => std.json.Value.Null,
+        }
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(call.input.clone())?
+    } catch {
+        _ => fail stripe_error(400u16, "BAD_REQUEST".clone(), "Invalid JSON body".clone()),
+    }
+    match parsed.clone() {
+        .Object { .. } => parsed,
+        _ => fail stripe_error(400u16, "BAD_REQUEST".clone(), "Invalid request body".clone()),
+    }
+}
+
+priv fn stripe_with_session_headers(
+    move reply: Reply,
+    session_headers: Vec<Header>,
+) -> Reply {
+    merge_pending_headers(move reply, session_headers)
+}
+
+priv fn stripe_serialize_subscription_json(
+    sub: StripeSubscriptionRow,
+    plan_opt: Option<StripePlanConfig>,
+) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "id".clone(), json_quote(sub.id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "plan".clone(), json_quote(sub.plan.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "referenceId".clone(), json_quote(sub.referenceId.clone()))
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "stripeCustomerId".clone(),
+        match sub.stripeCustomerId.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "stripeSubscriptionId".clone(),
+        match sub.stripeSubscriptionId.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(mut out, mut_first, "status".clone(), json_quote(sub.status.clone()))
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "periodStart".clone(),
+        match sub.periodStart.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "periodEnd".clone(),
+        match sub.periodEnd.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "trialStart".clone(),
+        match sub.trialStart.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "trialEnd".clone(),
+        match sub.trialEnd.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "cancelAtPeriodEnd".clone(),
+        match sub.cancelAtPeriodEnd {
+            .Some(true) => "true".clone(),
+            .Some(false) => "false".clone(),
+            .None => "false".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "cancelAt".clone(),
+        match sub.cancelAt.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "canceledAt".clone(),
+        match sub.canceledAt.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "endedAt".clone(),
+        match sub.endedAt.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "seats".clone(),
+        match sub.seats {
+            .Some(n) => std.text.show(n),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "billingInterval".clone(),
+        match sub.billingInterval.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "stripeScheduleId".clone(),
+        match sub.stripeScheduleId.clone() {
+            .Some(v) => json_quote(v),
+            .None => "null".clone(),
+        },
+    )
+    match plan_opt {
+        .Some(plan) => {
+            match plan.limits_json.clone() {
+                .Some(limits) => {
+                    mut_first = json_object_entry(mut out, mut_first, "limits".clone(), limits)
+                },
+                .None => (),
+            }
+            let is_year: bool = match sub.billingInterval.clone() {
+                .Some(iv) => iv == "year",
+                .None => false,
+            }
+            let price_id_opt: Option<str> = if is_year {
+                match plan.annual_discount_price_id.clone() {
+                    .Some(p) => Option.Some(p),
+                    .None => plan.price_id.clone(),
+                }
+            } else {
+                plan.price_id.clone()
+            }
+            match price_id_opt {
+                .Some(pid) => {
+                    let _ = json_object_entry(mut out, mut_first, "priceId".clone(), json_quote(pid))
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    out.push("}")
+    out
+}
+
+priv fn stripe_ensure_user_customer(
+    config: Config,
+    user: User,
+    extra_meta: Option<std.json.Value>,
+    emit_create_effects: bool,
+) -> str needs { sql.Db, EmailServices, http.Client } fails { AuthError } {
+    let existing_opt: Option<str> = stripe_get_user_customer_id(config.clone(), user.id.clone())?
+    match existing_opt {
+        .Some(cid) => if !cid.is_empty() {
+            return cid
+        },
+        .None => (),
+    }
+    let mut_found: Option<std.json.Value> =
+        stripe_api_search_or_list_user_customer(config.clone(), user.email.clone())
+    match mut_found.clone() {
+        .Some(customer) => {
+            let meta: std.json.Value =
+                stripe_json_get(customer, "metadata".clone()) ?? std.json.Value.Null
+            let owner_id: str = stripe_json_str(meta, "userId".clone()) ?? ""
+            let owned_by_other: bool = !owner_id.is_empty() && owner_id != user.id
+            if owned_by_other || !user.email_verified {
+                mut_found = Option.None
+            }
+        },
+        .None => (),
+    }
+    let customer_id: str = match mut_found {
+        .Some(existing_customer) => {
+            match stripe_json_str(existing_customer, "id".clone()) {
+                .Some(cid) => cid,
+                .None => fail stripe_error(
+                    400u16,
+                    STRIPE_ERR_UNABLE_TO_CREATE_CUSTOMER.clone(),
+                    "Unable to create customer".clone(),
+                ),
+            }
+        },
+        .None => {
+            let params: Vec<StripeKv> = Vec.new<StripeKv>()
+            params.push(StripeKv { key: "email".clone(), value: user.email.clone() })
+            params.push(StripeKv { key: "name".clone(), value: user.name.clone() })
+            let internal_keys: Vec<str> = ["userId".clone(), "customerType".clone()]
+            stripe_append_user_metadata(mut params, "metadata".clone(), extra_meta, internal_keys)
+            params.push(StripeKv { key: "metadata[userId]".clone(), value: user.id.clone() })
+            params.push(StripeKv { key: "metadata[customerType]".clone(), value: "user".clone() })
+            let created: std.json.Value = match stripe_api_request(
+                config.clone(),
+                "POST".clone(),
+                "/v1/customers".clone(),
+                params,
+            ) {
+                .Ok(c) => c,
+                .Err(_) => fail stripe_error(
+                    400u16,
+                    STRIPE_ERR_UNABLE_TO_CREATE_CUSTOMER.clone(),
+                    "Unable to create customer".clone(),
+                ),
+            }
+            match stripe_json_str(created, "id".clone()) {
+                .Some(cid) => cid,
+                .None => fail stripe_error(
+                    400u16,
+                    STRIPE_ERR_UNABLE_TO_CREATE_CUSTOMER.clone(),
+                    "Unable to create customer".clone(),
+                ),
+            }
+        },
+    }
+    stripe_set_user_customer_id(config.clone(), user.id.clone(), customer_id.clone())?
+    if emit_create_effects && config.stripe.on_customer_create_effects.len() > 0u64 {
+        let payload: str = "{\"customerId\":${json_quote(customer_id.clone())},\"userId\":${json_quote(user.id.clone())}}"
+        for effect_name in config.stripe.on_customer_create_effects {
+            EmailServices.effect(effect_name, payload.clone())
+        }
+    }
+    customer_id
+}
+
+priv fn stripe_ensure_org_customer(
+    config: Config,
+    org: StripeOrgCustomerRow,
+    extra_meta: Option<std.json.Value>,
+) -> str needs { sql.Db, EmailServices, http.Client } fails { AuthError } {
+    match org.stripeCustomerId.clone() {
+        .Some(cid) => if !cid.is_empty() {
+            return cid
+        },
+        .None => (),
+    }
+    let found: Option<std.json.Value> =
+        stripe_api_search_or_list_org_customer(config.clone(), org.id.clone())
+    let mut_newly_created: bool = false
+    let customer_id: str = match found {
+        .Some(existing) => match stripe_json_str(existing, "id".clone()) {
+            .Some(cid) => cid,
+            .None => fail stripe_error(
+                400u16,
+                STRIPE_ERR_UNABLE_TO_CREATE_CUSTOMER.clone(),
+                "Unable to create customer".clone(),
+            ),
+        },
+        .None => {
+            mut_newly_created = true
+            let params: Vec<StripeKv> = Vec.new<StripeKv>()
+            params.push(StripeKv { key: "name".clone(), value: org.name.clone() })
+            let internal_keys: Vec<str> = ["organizationId".clone(), "customerType".clone()]
+            stripe_append_user_metadata(mut params, "metadata".clone(), extra_meta, internal_keys)
+            params.push(StripeKv { key: "metadata[organizationId]".clone(), value: org.id.clone() })
+            params.push(StripeKv { key: "metadata[customerType]".clone(), value: "organization".clone() })
+            let created: std.json.Value = match stripe_api_request(
+                config.clone(),
+                "POST".clone(),
+                "/v1/customers".clone(),
+                params,
+            ) {
+                .Ok(c) => c,
+                .Err(_) => fail stripe_error(
+                    400u16,
+                    STRIPE_ERR_UNABLE_TO_CREATE_CUSTOMER.clone(),
+                    "Unable to create customer".clone(),
+                ),
+            }
+            match stripe_json_str(created, "id".clone()) {
+                .Some(cid) => cid,
+                .None => fail stripe_error(
+                    400u16,
+                    STRIPE_ERR_UNABLE_TO_CREATE_CUSTOMER.clone(),
+                    "Unable to create customer".clone(),
+                ),
+            }
+        },
+    }
+    stripe_set_org_customer_id(config.clone(), org.id.clone(), customer_id.clone())?
+    if mut_newly_created && config.stripe.on_org_customer_create_effects.len() > 0u64 {
+        let payload: str = "{\"customerId\":${json_quote(customer_id.clone())},\"organizationId\":${json_quote(org.id.clone())}}"
+        for effect_name in config.stripe.on_org_customer_create_effects {
+            EmailServices.effect(effect_name, payload.clone())
+        }
+    }
+    customer_id
+}
+
+// --- Route handlers ---
+
+priv fn stripe_handle_webhook(
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    EmailServices,
+    http.Client,
+} fails { AuthError } {
+    if call.body_len == 0u64 && !call.has_body_stream && call.raw_body.len() == 0u64 {
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_INVALID_REQUEST_BODY.clone(),
+            "Invalid request body".clone(),
+        )
+    }
+    let sig: Option<str> = stripe_find_header(call.headers.clone(), "stripe-signature".clone())
+    accept_event(call.config.clone(), call.raw_body.view_of(), sig)?
+}
+
+priv fn stripe_handle_upgrade(
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    http.Client,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let (session_ctx, session_headers): (SessionContext, Vec<Header>) =
+        match require_session_context(call.clone(), .Session) {
+            .Ok(pair) => pair,
+            .Err(reply) => return reply,
+        }
+    let body: std.json.Value = stripe_parse_body_object(call.clone())?
+    let plan_name: str = match stripe_json_str(body.clone(), "plan".clone()) {
+        .Some(v) => if v.is_empty() {
+            fail stripe_error(400u16, "BAD_REQUEST".clone(), "plan is required".clone())
+        } else {
+            v
+        },
+        .None => fail stripe_error(400u16, "BAD_REQUEST".clone(), "plan is required".clone()),
+    }
+    let annual: bool = stripe_json_bool(body.clone(), "annual".clone()) ?? false
+    let explicit_ref: Option<str> = stripe_json_str(body.clone(), "referenceId".clone())
+    let explicit_sub_id: Option<str> = stripe_json_str(body.clone(), "subscriptionId".clone())
+    let customer_type_raw: Option<str> = stripe_json_str(body.clone(), "customerType".clone())
+    let metadata_opt: Option<std.json.Value> = stripe_json_get(body.clone(), "metadata".clone())
+    let seats_input: Option<i64> = stripe_json_i64(body.clone(), "seats".clone())
+    let locale_opt: Option<str> = stripe_json_str(body.clone(), "locale".clone())
+    let success_url: str = stripe_json_str(body.clone(), "successUrl".clone()) ?? "/"
+    let cancel_url: str = stripe_json_str(body.clone(), "cancelUrl".clone()) ?? "/"
+    let return_url_opt: Option<str> = stripe_json_str(body.clone(), "returnUrl".clone())
+    let schedule_at_period_end: bool = stripe_json_bool(body.clone(), "scheduleAtPeriodEnd".clone()) ?? false
+    let disable_redirect: bool = stripe_json_bool(body.clone(), "disableRedirect".clone()) ?? false
+
+    let (reference_id, customer_type): (str, str) = stripe_authorize_reference(
+        config.clone(),
+        session_ctx.clone(),
+        customer_type_raw,
+        explicit_ref,
+    )?
+    stripe_check_redirect_origin(call.clone(), Option.Some(success_url.clone()))?
+    stripe_check_redirect_origin(call.clone(), Option.Some(cancel_url.clone()))?
+    stripe_check_redirect_origin(call.clone(), return_url_opt.clone())?
+
+    if !session_ctx.user.email_verified && config.stripe.require_email_verification {
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_EMAIL_VERIFICATION_REQUIRED.clone(),
+            "Email verification is required before you can subscribe to a plan".clone(),
+        )
+    }
+
+    let plan: StripePlanConfig = match stripe_find_plan_by_name(config.clone(), plan_name.clone()) {
+        .Some(p) => p,
+        .None => fail stripe_error(
+            400u16,
+            STRIPE_ERR_SUBSCRIPTION_PLAN_NOT_FOUND.clone(),
+            "Subscription plan not found".clone(),
+        ),
+    }
+
+    let sub_to_update: Option<StripeSubscriptionRow> = match explicit_sub_id.clone() {
+        .Some(sid) => {
+            let found: Option<StripeSubscriptionRow> =
+                stripe_find_subscription_by_stripe_id(config.clone(), sid)?
+            match found {
+                .Some(row) => if row.referenceId != reference_id {
+                    fail stripe_error(
+                        400u16,
+                        STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(),
+                        "Subscription not found".clone(),
+                    )
+                } else {
+                    Option.Some(row)
+                },
+                .None => fail stripe_error(
+                    400u16,
+                    STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(),
+                    "Subscription not found".clone(),
+                ),
+            }
+        },
+        .None => Option.None,
+    }
+
+    // Resolve or create Stripe customer ID
+    let customer_id: str = if customer_type == "organization" {
+        let from_sub: Option<str> = match sub_to_update.clone() {
+            .Some(s) => s.stripeCustomerId,
+            .None => Option.None,
+        }
+        match from_sub {
+            .Some(cid) => if !cid.is_empty() {
+                cid
+            } else {
+                let org: StripeOrgCustomerRow = match stripe_get_org_customer_row(config.clone(), reference_id.clone())? {
+                    .Some(o) => o,
+                    .None => fail stripe_error(
+                        400u16,
+                        STRIPE_ERR_ORGANIZATION_NOT_FOUND.clone(),
+                        "Organization not found".clone(),
+                    ),
+                }
+                stripe_ensure_org_customer(config.clone(), org, metadata_opt.clone())?
+            },
+            .None => {
+                let org: StripeOrgCustomerRow = match stripe_get_org_customer_row(config.clone(), reference_id.clone())? {
+                    .Some(o) => o,
+                    .None => fail stripe_error(
+                        400u16,
+                        STRIPE_ERR_ORGANIZATION_NOT_FOUND.clone(),
+                        "Organization not found".clone(),
+                    ),
+                }
+                stripe_ensure_org_customer(config.clone(), org, metadata_opt.clone())?
+            },
+        }
+    } else {
+        let from_sub: Option<str> = match sub_to_update.clone() {
+            .Some(s) => s.stripeCustomerId,
+            .None => Option.None,
+        }
+        match from_sub {
+            .Some(cid) => if !cid.is_empty() {
+                cid
+            } else {
+                stripe_ensure_user_customer(
+                    config.clone(),
+                    session_ctx.user.clone(),
+                    metadata_opt.clone(),
+                    false,
+                )?
+            },
+            .None => stripe_ensure_user_customer(
+                config.clone(),
+                session_ctx.user.clone(),
+                metadata_opt.clone(),
+                false,
+            )?,
+        }
+    }
+
+    let mut_active_db: Option<StripeSubscriptionRow> = Option.None
+    let mut_incomplete_db: Option<StripeSubscriptionRow> = Option.None
+    match sub_to_update.clone() {
+        .Some(row) => {
+            if stripe_is_active_or_trialing_status(row.status.clone()) {
+                mut_active_db = Option.Some(row)
+            } else if row.status == "incomplete" {
+                mut_incomplete_db = Option.Some(row)
+            }
+        },
+        .None => {
+            mut_active_db = stripe_find_active_or_trialing_subscription(
+                config.clone(),
+                reference_id.clone(),
+            )?
+            if mut_active_db is Option.None {
+                mut_incomplete_db = stripe_find_incomplete_subscription(
+                    config.clone(),
+                    reference_id.clone(),
+                )?
+            }
+        },
+    }
+
+    let stripe_subs: Vec<std.json.Value> = match stripe_api_list_subscriptions(
+        config.clone(),
+        customer_id.clone(),
+        Option.None,
+    ) {
+        .Ok(list) => list,
+        .Err(err) => fail stripe_error(400u16, err.code, err.message),
+    }
+    let mut_active_stripe: Option<std.json.Value> = Option.None
+    for sub in stripe_subs {
+        let st: str = stripe_json_str(sub.clone(), "status".clone()) ?? ""
+        if !stripe_is_active_or_trialing_status(st) {
+            continue
+        }
+        let sid: str = stripe_json_str(sub.clone(), "id".clone()) ?? ""
+        let target_explicit: Option<str> = match sub_to_update.clone() {
+            .Some(r) => match r.stripeSubscriptionId {
+                .Some(id) => Option.Some(id),
+                .None => explicit_sub_id.clone(),
+            },
+            .None => explicit_sub_id.clone(),
+        }
+        match target_explicit {
+            .Some(tid) => {
+                if sid == tid {
+                    mut_active_stripe = Option.Some(sub.clone())
+                    break
+                }
+            },
+            .None => match mut_active_db.clone() {
+                .Some(db_row) => match db_row.stripeSubscriptionId {
+                    .Some(db_sid) => if sid == db_sid {
+                        mut_active_stripe = Option.Some(sub.clone())
+                        break
+                    },
+                    .None => (),
+                },
+                .None => (),
+            },
+        }
+    }
+
+    let resolved_active: Option<(std.json.Value, Option<StripePlanConfig>)> =
+        match mut_active_stripe.clone() {
+            .Some(asub) => stripe_resolve_plan_item(config.clone(), asub),
+            .None => Option.None,
+        }
+    let plan_item_opt: Option<std.json.Value> = match resolved_active.clone() {
+        .Some(pair) => Option.Some(pair.0),
+        .None => Option.None,
+    }
+    let stripe_sub_price_id: str = match plan_item_opt.clone() {
+        .Some(item) => stripe_item_price_id(item) ?? "",
+        .None => "".clone(),
+    }
+
+    let price_id_cfg: Option<str> = if annual {
+        plan.annual_discount_price_id.clone()
+    } else {
+        plan.price_id.clone()
+    }
+    let lookup_key_cfg: Option<str> = if annual {
+        plan.annual_discount_lookup_key.clone()
+    } else {
+        plan.lookup_key.clone()
+    }
+    let resolved_price: Option<std.json.Value> =
+        stripe_resolve_price(config.clone(), price_id_cfg.clone(), lookup_key_cfg)
+    let price_id_to_use: str = match resolved_price.clone() {
+        .Some(p) => stripe_json_str(p, "id".clone()) ?? (price_id_cfg ?? ""),
+        .None => price_id_cfg ?? "",
+    }
+    if price_id_to_use.is_empty() {
+        fail stripe_error(
+            400u16,
+            "BAD_REQUEST".clone(),
+            "Price ID not found for the selected plan".clone(),
+        )
+    }
+    let is_metered: bool = stripe_is_metered_price(resolved_price)
+    let is_auto_managed_seats: bool =
+        (plan.seat_price_id is Option.Some { .. }) && customer_type == "organization"
+    let member_count: i64 = if is_auto_managed_seats {
+        stripe_count_org_members(config.clone(), reference_id.clone())?
+    } else {
+        0i64
+    }
+    let requested_seats: i64 = match seats_input {
+        .Some(s) => if s > 0i64 { s } else { 1i64 },
+        .None => 1i64,
+    }
+    let is_seat_only_plan: bool = is_auto_managed_seats && match plan.seat_price_id.clone() {
+        .Some(sp) => match plan.price_id.clone() {
+            .Some(bp) => sp == bp,
+            .None => false,
+        },
+        .None => false,
+    }
+
+    match mut_active_db.clone() {
+        .Some(db_active) => {
+            let is_same_plan: bool = db_active.plan == plan_name
+                || stripe_ascii_lower(db_active.plan.clone()) == stripe_ascii_lower(plan_name.clone())
+            let is_same_seats: bool = if is_auto_managed_seats {
+                true
+            } else {
+                (db_active.seats ?? 1i64) == requested_seats
+            }
+            let is_same_price: bool = stripe_sub_price_id == price_id_to_use
+            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+            let still_valid: bool = match db_active.periodEnd.clone() {
+                .Some(pe) => match session_timestamp_ms(pe) {
+                    .Some(ms) => ms > now_ms,
+                    .None => true,
+                },
+                .None => true,
+            }
+            if db_active.status == "active"
+                && is_same_plan
+                && is_same_seats
+                && is_same_price
+                && still_valid
+            {
+                fail stripe_error(
+                    400u16,
+                    STRIPE_ERR_ALREADY_SUBSCRIBED_PLAN.clone(),
+                    "You're already subscribed to this plan".clone(),
+                )
+            }
+        },
+        .None => (),
+    }
+
+    // Upgrading an existing active Stripe subscription
+    match mut_active_stripe {
+        .Some(active_stripe_sub) => {
+            let active_stripe_id: str = stripe_json_str(active_stripe_sub.clone(), "id".clone()) ?? ""
+            let mut_db_sub: Option<StripeSubscriptionRow> =
+                stripe_find_subscription_by_stripe_id(config.clone(), active_stripe_id.clone())?
+            if mut_db_sub is Option.None {
+                match mut_active_db.clone() {
+                    .Some(adb) => {
+                        let _ = stripe_update_subscription(
+                            config.clone(),
+                            adb.id.clone(),
+                            "{\"stripeSubscriptionId\":${json_quote(active_stripe_id.clone())}}",
+                        )?
+                        mut_db_sub = Option.Some(adb)
+                    },
+                    .None => (),
+                }
+            }
+            let plan_item: std.json.Value = match plan_item_opt {
+                .Some(it) => it,
+                .None => fail stripe_error(
+                    404u16,
+                    STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(),
+                    "Subscription not found".clone(),
+                ),
+            }
+            let plan_item_id: str = stripe_json_str(plan_item, "id".clone()) ?? ""
+
+            // Release any existing plugin-created subscription schedule
+            if stripe_json_id_or_str(active_stripe_sub.clone(), "schedule".clone()) is Option.Some { .. } {
+                let list_params: Vec<StripeKv> = [
+                    StripeKv { key: "customer".clone(), value: customer_id.clone() },
+                ]
+                match stripe_api_request(config.clone(), "GET".clone(), "/v1/subscription_schedules".clone(), list_params) {
+                    .Ok(sched_res) => {
+                        let scheds: Vec<std.json.Value> = stripe_json_list(
+                            stripe_json_get(sched_res, "data".clone()) ?? std.json.Value.Null,
+                        )
+                        for sched in scheds {
+                            let s_sub: str = stripe_json_id_or_str(sched.clone(), "subscription".clone()) ?? ""
+                            let s_status: str = stripe_json_str(sched.clone(), "status".clone()) ?? ""
+                            let s_meta: std.json.Value = stripe_json_get(sched.clone(), "metadata".clone()) ?? std.json.Value.Null
+                            let s_source: str = stripe_json_str(s_meta, "source".clone()) ?? ""
+                            if s_sub == active_stripe_id && s_status == "active" && s_source == "@better-auth/stripe" {
+                                let sched_id: str = stripe_json_str(sched, "id".clone()) ?? ""
+                                if !sched_id.is_empty() {
+                                    let _ = stripe_api_request(
+                                        config.clone(),
+                                        "POST".clone(),
+                                        "/v1/subscription_schedules/${url_search_params_encode(sched_id)}/release".clone(),
+                                        Vec.new<StripeKv>(),
+                                    )
+                                    match mut_db_sub.clone() {
+                                        .Some(dbs) => {
+                                            let _ = stripe_update_subscription(
+                                                config.clone(),
+                                                dbs.id.clone(),
+                                                "{\"stripeScheduleId\":null}".clone(),
+                                            )?
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+
+            let old_plan: Option<StripePlanConfig> = match mut_active_db.clone() {
+                .Some(adb) => stripe_find_plan_by_name(config.clone(), adb.plan),
+                .None => Option.None,
+            }
+            let seat_price_changed: bool = is_auto_managed_seats && match old_plan.clone() {
+                .Some(op) => match (op.seat_price_id, plan.seat_price_id.clone()) {
+                    (.Some(old_sp), .Some(new_sp)) => old_sp != new_sp,
+                    _ => false,
+                },
+                .None => false,
+            }
+            let return_url: str = stripe_get_url(config.clone(), return_url_opt ?? "/")
+            let upgrade_url: str = if schedule_at_period_end {
+                let create_params: Vec<StripeKv> = [
+                    StripeKv { key: "from_subscription".clone(), value: active_stripe_id.clone() },
+                ]
+                let sched: std.json.Value = match stripe_api_request(
+                    config.clone(),
+                    "POST".clone(),
+                    "/v1/subscription_schedules".clone(),
+                    create_params,
+                ) {
+                    .Ok(s) => s,
+                    .Err(err) => fail stripe_error(400u16, err.code, err.message),
+                }
+                let sched_id: str = stripe_json_str(sched.clone(), "id".clone()) ?? ""
+                let phases: Vec<std.json.Value> = stripe_json_list(
+                    stripe_json_get(sched, "phases".clone()) ?? std.json.Value.Null,
+                )
+                if phases.len() == 0u64 {
+                    fail stripe_error(400u16, "BAD_REQUEST".clone(), "Subscription schedule has no phases".clone())
+                }
+                let cur_phase: std.json.Value = phases[0u64].clone()
+                let start_date: i64 = stripe_json_i64(cur_phase.clone(), "start_date".clone()) ?? 0i64
+                let end_date: i64 = stripe_json_i64(cur_phase.clone(), "end_date".clone()) ?? 0i64
+                let cur_items: Vec<std.json.Value> = stripe_json_list(
+                    stripe_json_get(cur_phase, "items".clone()) ?? std.json.Value.Null,
+                )
+                let upd_params: Vec<StripeKv> = Vec.new<StripeKv>()
+                upd_params.push(StripeKv { key: "metadata[source]".clone(), value: "@better-auth/stripe".clone() })
+                upd_params.push(StripeKv { key: "end_behavior".clone(), value: "release".clone() })
+                upd_params.push(StripeKv { key: "phases[0][start_date]".clone(), value: std.text.show(start_date) })
+                upd_params.push(StripeKv { key: "phases[0][end_date]".clone(), value: std.text.show(end_date) })
+                let mut_ci: u64 = 0u64
+                while mut_ci < cur_items.len() {
+                    let pid: str = stripe_item_price_id(cur_items[mut_ci].clone()) ?? ""
+                    upd_params.push(StripeKv { key: "phases[0][items][${std.text.show(mut_ci)}][price]".clone(), value: pid })
+                    match stripe_json_i64(cur_items[mut_ci].clone(), "quantity".clone()) {
+                        .Some(q) => upd_params.push(StripeKv { key: "phases[0][items][${std.text.show(mut_ci)}][quantity]".clone(), value: std.text.show(q) }),
+                        .None => (),
+                    }
+                    mut_ci += 1u64
+                }
+                upd_params.push(StripeKv { key: "phases[1][start_date]".clone(), value: std.text.show(end_date) })
+                upd_params.push(StripeKv { key: "phases[1][proration_behavior]".clone(), value: "none".clone() })
+                let mut_ni: u64 = 0u64
+                let mut_k: u64 = 0u64
+                while mut_k < cur_items.len() {
+                    let pid: str = stripe_item_price_id(cur_items[mut_k].clone()) ?? ""
+                    let new_price: str = if pid == stripe_sub_price_id {
+                        price_id_to_use.clone()
+                    } else if seat_price_changed && match old_plan.clone() {
+                        .Some(op) => match op.seat_price_id {
+                            .Some(osp) => osp == pid,
+                            .None => false,
+                        },
+                        .None => false,
+                    } {
+                        plan.seat_price_id.clone() ?? pid
+                    } else {
+                        pid
+                    }
+                    upd_params.push(StripeKv { key: "phases[1][items][${std.text.show(mut_ni)}][price]".clone(), value: new_price })
+                    if !is_metered {
+                        let qty: i64 = if is_auto_managed_seats {
+                            if seat_price_changed { member_count } else { 1i64 }
+                        } else {
+                            requested_seats
+                        }
+                        upd_params.push(StripeKv { key: "phases[1][items][${std.text.show(mut_ni)}][quantity]".clone(), value: std.text.show(qty) })
+                    }
+                    mut_ni += 1u64
+                    mut_k += 1u64
+                }
+                match stripe_api_request(
+                    config.clone(),
+                    "POST".clone(),
+                    "/v1/subscription_schedules/${url_search_params_encode(sched_id.clone())}".clone(),
+                    upd_params,
+                ) {
+                    .Ok(_) => (),
+                    .Err(err) => fail stripe_error(400u16, err.code, err.message),
+                }
+                match mut_db_sub {
+                    .Some(dbs) => {
+                        let _ = stripe_update_subscription(
+                            config.clone(),
+                            dbs.id.clone(),
+                            "{\"stripeScheduleId\":${json_quote(sched_id)}}",
+                        )?
+                    },
+                    .None => (),
+                }
+                return_url
+            } else if seat_price_changed {
+                let items: Vec<std.json.Value> = stripe_sub_items(active_stripe_sub)
+                let upd_params: Vec<StripeKv> = Vec.new<StripeKv>()
+                let pb: str = plan.proration_behavior.clone() ?? "create_prorations"
+                upd_params.push(StripeKv { key: "proration_behavior".clone(), value: pb })
+                let mut_idx: u64 = 0u64
+                let old_sp_id: str = match old_plan {
+                    .Some(op) => op.seat_price_id ?? "",
+                    .None => "".clone(),
+                }
+                let new_sp_id: str = plan.seat_price_id.clone() ?? ""
+                for si in items {
+                    let si_id: str = stripe_json_str(si.clone(), "id".clone()) ?? ""
+                    let si_pid: str = stripe_item_price_id(si) ?? ""
+                    if !old_sp_id.is_empty() && si_pid == old_sp_id {
+                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][id]".clone(), value: si_id })
+                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][price]".clone(), value: new_sp_id.clone() })
+                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][quantity]".clone(), value: std.text.show(member_count) })
+                        mut_idx += 1u64
+                    } else if si_pid == stripe_sub_price_id {
+                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][id]".clone(), value: si_id })
+                        upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][price]".clone(), value: price_id_to_use.clone() })
+                        if !is_metered {
+                            let qty: i64 = if is_auto_managed_seats { 1i64 } else { requested_seats }
+                            upd_params.push(StripeKv { key: "items[${std.text.show(mut_idx)}][quantity]".clone(), value: std.text.show(qty) })
+                        }
+                        mut_idx += 1u64
+                    }
+                }
+                match stripe_api_request(
+                    config.clone(),
+                    "POST".clone(),
+                    "/v1/subscriptions/${url_search_params_encode(active_stripe_id)}".clone(),
+                    upd_params,
+                ) {
+                    .Ok(_) => (),
+                    .Err(err) => fail stripe_error(400u16, err.code, err.message),
+                }
+                match mut_db_sub {
+                    .Some(dbs) => {
+                        let _ = stripe_update_subscription(
+                            config.clone(),
+                            dbs.id.clone(),
+                            "{\"plan\":${json_quote(stripe_ascii_lower(plan.name.clone()))},\"seats\":${std.text.show(member_count)}}",
+                        )?
+                    },
+                    .None => (),
+                }
+                return_url
+            } else {
+                // Immediate single-item upgrade via Billing Portal
+                let portal_params: Vec<StripeKv> = Vec.new<StripeKv>()
+                portal_params.push(StripeKv { key: "customer".clone(), value: customer_id.clone() })
+                portal_params.push(StripeKv { key: "return_url".clone(), value: return_url.clone() })
+                portal_params.push(StripeKv { key: "flow_data[type]".clone(), value: "subscription_update_confirm".clone() })
+                portal_params.push(StripeKv { key: "flow_data[after_completion][type]".clone(), value: "redirect".clone() })
+                portal_params.push(StripeKv { key: "flow_data[after_completion][redirect][return_url]".clone(), value: return_url })
+                portal_params.push(StripeKv { key: "flow_data[subscription_update_confirm][subscription]".clone(), value: active_stripe_id })
+                portal_params.push(StripeKv { key: "flow_data[subscription_update_confirm][items][0][id]".clone(), value: plan_item_id })
+                portal_params.push(StripeKv { key: "flow_data[subscription_update_confirm][items][0][price]".clone(), value: price_id_to_use })
+                if !is_auto_managed_seats && !is_metered {
+                    portal_params.push(StripeKv { key: "flow_data[subscription_update_confirm][items][0][quantity]".clone(), value: std.text.show(requested_seats) })
+                }
+                let portal: std.json.Value = match stripe_api_request(
+                    config.clone(),
+                    "POST".clone(),
+                    "/v1/billing_portal/sessions".clone(),
+                    portal_params,
+                ) {
+                    .Ok(p) => p,
+                    .Err(err) => fail stripe_error(400u16, err.code, err.message),
+                }
+                stripe_json_str(portal, "url".clone()) ?? ""
+            }
+            let out_json: str = "{\"url\":${json_quote(upgrade_url)},\"redirect\":${if !disable_redirect { "true" } else { "false" }}}"
+            let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(out_json))
+                .with_added_header("Content-Type".clone(), "application/json".clone())
+            return stripe_with_session_headers(move reply, session_headers)
+        },
+        .None => (),
+    }
+
+    // New checkout session flow
+    let initial_seats: i64 = if is_auto_managed_seats { member_count } else { requested_seats }
+    let subscription: StripeSubscriptionRow = match mut_active_db {
+        .Some(active_row) => active_row,
+        .None => match mut_incomplete_db {
+            .Some(inc_row) => {
+                let _ = stripe_update_subscription(
+                    config.clone(),
+                    inc_row.id.clone(),
+                    "{\"plan\":${json_quote(stripe_ascii_lower(plan.name.clone()))},\"seats\":${std.text.show(initial_seats)}}",
+                )?
+                match stripe_find_subscription_by_id(config.clone(), inc_row.id.clone())? {
+                    .Some(updated) => updated,
+                    .None => inc_row,
+                }
+            },
+            .None => {
+                let create_json: str = "{\"plan\":${json_quote(stripe_ascii_lower(plan.name.clone()))},\"stripeCustomerId\":${json_quote(customer_id.clone())},\"status\":\"incomplete\",\"referenceId\":${json_quote(reference_id.clone())},\"seats\":${std.text.show(initial_seats)}}"
+                stripe_create_subscription(config.clone(), create_json)?
+            },
+        },
+    }
+
+    let has_ever_trialed: bool = stripe_has_reference_ever_trialed(config.clone(), reference_id.clone())?
+    let trial_days_opt: Option<u64> = if !has_ever_trialed {
+        plan.free_trial_days
+    } else {
+        Option.None
+    }
+
+    let encoded_success_cb: str = url_search_params_encode(success_url)
+    let checkout_success_url: str =
+        "${stripe_base_url(config.clone())}/subscription/success?callbackURL=${encoded_success_cb}&checkoutSessionId={CHECKOUT_SESSION_ID}".clone()
+    let checkout_cancel_url: str = stripe_get_url(config.clone(), cancel_url)
+
+    let params: Vec<StripeKv> = Vec.new<StripeKv>()
+    params.push(StripeKv { key: "mode".clone(), value: "subscription".clone() })
+    if !customer_id.is_empty() {
+        params.push(StripeKv { key: "customer".clone(), value: customer_id })
+        if customer_type == "user" {
+            params.push(StripeKv { key: "customer_update[name]".clone(), value: "auto".clone() })
+        }
+        params.push(StripeKv { key: "customer_update[address]".clone(), value: "auto".clone() })
+    } else {
+        params.push(StripeKv { key: "customer_email".clone(), value: session_ctx.user.email.clone() })
+    }
+    match locale_opt {
+        .Some(loc) => if !loc.is_empty() {
+            params.push(StripeKv { key: "locale".clone(), value: loc })
+        },
+        .None => (),
+    }
+    params.push(StripeKv { key: "success_url".clone(), value: checkout_success_url })
+    params.push(StripeKv { key: "cancel_url".clone(), value: checkout_cancel_url })
+    params.push(StripeKv { key: "client_reference_id".clone(), value: reference_id.clone() })
+
+    let mut_li: u64 = 0u64
+    if !is_seat_only_plan {
+        params.push(StripeKv { key: "line_items[${std.text.show(mut_li)}][price]".clone(), value: price_id_to_use })
+        if !is_metered {
+            let base_qty: i64 = if is_auto_managed_seats { 1i64 } else { requested_seats }
+            params.push(StripeKv { key: "line_items[${std.text.show(mut_li)}][quantity]".clone(), value: std.text.show(base_qty) })
+        }
+        mut_li += 1u64
+    }
+    if is_auto_managed_seats {
+        match plan.seat_price_id.clone() {
+            .Some(spid) => {
+                params.push(StripeKv { key: "line_items[${std.text.show(mut_li)}][price]".clone(), value: spid })
+                params.push(StripeKv { key: "line_items[${std.text.show(mut_li)}][quantity]".clone(), value: std.text.show(member_count) })
+                mut_li += 1u64
+            },
+            .None => (),
+        }
+    }
+    for extra_li in plan.line_items {
+        params.push(StripeKv { key: "line_items[${std.text.show(mut_li)}][price]".clone(), value: extra_li.price.clone() })
+        match extra_li.quantity {
+            .Some(q) => params.push(StripeKv { key: "line_items[${std.text.show(mut_li)}][quantity]".clone(), value: std.text.show(q) }),
+            .None => (),
+        }
+        mut_li += 1u64
+    }
+    match trial_days_opt {
+        .Some(days) => {
+            params.push(StripeKv { key: "subscription_data[trial_period_days]".clone(), value: std.text.show(days) })
+        },
+        .None => (),
+    }
+    let internal_meta_keys: Vec<str> = [
+        "userId".clone(),
+        "subscriptionId".clone(),
+        "referenceId".clone(),
+    ]
+    stripe_append_user_metadata(mut params, "subscription_data[metadata]".clone(), metadata_opt.clone(), internal_meta_keys.clone())
+    params.push(StripeKv { key: "subscription_data[metadata][userId]".clone(), value: session_ctx.user.id.clone() })
+    params.push(StripeKv { key: "subscription_data[metadata][subscriptionId]".clone(), value: subscription.id.clone() })
+    params.push(StripeKv { key: "subscription_data[metadata][referenceId]".clone(), value: reference_id.clone() })
+
+    stripe_append_user_metadata(mut params, "metadata".clone(), metadata_opt, internal_meta_keys)
+    params.push(StripeKv { key: "metadata[userId]".clone(), value: session_ctx.user.id.clone() })
+    params.push(StripeKv { key: "metadata[subscriptionId]".clone(), value: subscription.id.clone() })
+    params.push(StripeKv { key: "metadata[referenceId]".clone(), value: reference_id })
+
+    let checkout_session: std.json.Value = match stripe_api_request(
+        config,
+        "POST".clone(),
+        "/v1/checkout/sessions".clone(),
+        params,
+    ) {
+        .Ok(cs) => cs,
+        .Err(err) => fail stripe_error(400u16, err.code, err.message),
+    }
+
+    // Merge `"redirect": !disableRedirect` into checkout session JSON object
+    let merged: str = match checkout_session {
+        .Object { keys, values } => {
+            let out: str = "{"
+            let mut_first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] != "redirect" {
+                    mut_first = json_object_entry(mut out, mut_first, keys[i].clone(), values[i].clone().encode())
+                }
+                i += 1u64
+            }
+            let _ = json_object_entry(
+                mut out,
+                mut_first,
+                "redirect".clone(),
+                if !disable_redirect { "true".clone() } else { "false".clone() },
+            )
+            out.push("}")
+            out
+        },
+        other => other.encode(),
+    }
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(merged))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    stripe_with_session_headers(move reply, session_headers)
+}
+
+priv fn stripe_handle_cancel(
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    http.Client,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let (session_ctx, session_headers): (SessionContext, Vec<Header>) =
+        match require_session_context(call.clone(), .Session) {
+            .Ok(pair) => pair,
+            .Err(reply) => return reply,
+        }
+    let body: std.json.Value = stripe_parse_body_object(call.clone())?
+    let explicit_ref: Option<str> = stripe_json_str(body.clone(), "referenceId".clone())
+    let explicit_sub_id: Option<str> = stripe_json_str(body.clone(), "subscriptionId".clone())
+    let customer_type_raw: Option<str> = stripe_json_str(body.clone(), "customerType".clone())
+    let return_url: str = match stripe_json_str(body.clone(), "returnUrl".clone()) {
+        .Some(v) => v,
+        .None => fail stripe_error(400u16, "BAD_REQUEST".clone(), "returnUrl is required".clone()),
+    }
+    let disable_redirect: bool = stripe_json_bool(body, "disableRedirect".clone()) ?? false
+
+    let (reference_id, _): (str, str) = stripe_authorize_reference(
+        config.clone(),
+        session_ctx,
+        customer_type_raw,
+        explicit_ref,
+    )?
+    stripe_check_redirect_origin(call.clone(), Option.Some(return_url.clone()))?
+
+    let mut_sub: Option<StripeSubscriptionRow> = match explicit_sub_id.clone() {
+        .Some(sid) => stripe_find_subscription_by_stripe_id(config.clone(), sid)?,
+        .None => stripe_find_active_or_trialing_subscription(config.clone(), reference_id.clone())?,
+    }
+    match explicit_sub_id {
+        .Some(_) => match mut_sub.clone() {
+            .Some(row) => if row.referenceId != reference_id {
+                mut_sub = Option.None
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let sub: StripeSubscriptionRow = match mut_sub {
+        .Some(row) => row,
+        .None => fail stripe_error(
+            400u16,
+            STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(),
+            "Subscription not found".clone(),
+        ),
+    }
+    let stripe_cust_id: str = match sub.stripeCustomerId.clone() {
+        .Some(c) => if c.is_empty() {
+            fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone())
+        } else {
+            c
+        },
+        .None => fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone()),
+    }
+    let stripe_sub_id: str = match sub.stripeSubscriptionId.clone() {
+        .Some(s) => if s.is_empty() {
+            fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone())
+        } else {
+            s
+        },
+        .None => fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone()),
+    }
+
+    let active_stripe: Option<std.json.Value> =
+        match stripe_api_retrieve_subscription(config.clone(), stripe_sub_id.clone()) {
+            .Ok(v) => Option.Some(v),
+            .Err(err) => if err.code == "resource_missing" {
+                Option.None
+            } else {
+                fail stripe_error(400u16, err.code, err.message)
+            },
+        }
+    let active_ok: bool = match active_stripe.clone() {
+        .Some(s) => stripe_is_active_or_trialing_status(stripe_json_str(s, "status".clone()) ?? ""),
+        .None => false,
+    }
+    if !active_ok {
+        let _ = stripe_delete_subscription(config, sub.id.clone())?
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(),
+            "Subscription not found".clone(),
+        )
+    }
+
+    let portal_params: Vec<StripeKv> = [
+        StripeKv { key: "customer".clone(), value: stripe_cust_id },
+        StripeKv { key: "return_url".clone(), value: stripe_get_url(config.clone(), return_url) },
+        StripeKv { key: "flow_data[type]".clone(), value: "subscription_cancel".clone() },
+        StripeKv { key: "flow_data[subscription_cancel][subscription]".clone(), value: stripe_sub_id.clone() },
+    ]
+    let portal_res: Result<std.json.Value, StripeApiError> = stripe_api_request(
+        config.clone(),
+        "POST".clone(),
+        "/v1/billing_portal/sessions".clone(),
+        portal_params,
+    )
+    let portal: std.json.Value = match portal_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            if err.message.contains("already set to be canceled".clone())
+                && !stripe_is_pending_cancel(sub.clone())
+            {
+                match stripe_api_retrieve_subscription(config.clone(), stripe_sub_id) {
+                    .Ok(s) => {
+                        let cap: bool = stripe_json_bool(s.clone(), "cancel_at_period_end".clone()) ?? false
+                        let ca: Option<i64> = stripe_json_i64(s.clone(), "cancel_at".clone())
+                        let cda: Option<i64> = stripe_json_i64(s, "canceled_at".clone())
+                        let upd: str = "{\"cancelAtPeriodEnd\":${if cap { "true" } else { "false" }},\"cancelAt\":${match ca { .Some(v) => json_quote(stripe_unix_seconds_to_iso(v)), .None => "null".clone() }},\"canceledAt\":${match cda { .Some(v) => json_quote(stripe_unix_seconds_to_iso(v)), .None => "null".clone() }}}"
+                        let _ = try {
+                            stripe_update_subscription(config, sub.id.clone(), upd)?
+                        } catch {
+                            _ => false,
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+            fail stripe_error(400u16, err.code, err.message)
+        },
+    }
+    let url: str = stripe_json_str(portal, "url".clone()) ?? ""
+    let out_json: str = "{\"url\":${json_quote(url)},\"redirect\":${if !disable_redirect { "true" } else { "false" }}}"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(out_json))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    stripe_with_session_headers(move reply, session_headers)
+}
+
+priv fn stripe_handle_restore(
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    http.Client,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let (session_ctx, session_headers): (SessionContext, Vec<Header>) =
+        match require_session_context(call.clone(), .Session) {
+            .Ok(pair) => pair,
+            .Err(reply) => return reply,
+        }
+    let body: std.json.Value = stripe_parse_body_object(call.clone())?
+    let explicit_ref: Option<str> = stripe_json_str(body.clone(), "referenceId".clone())
+    let explicit_sub_id: Option<str> = stripe_json_str(body.clone(), "subscriptionId".clone())
+    let customer_type_raw: Option<str> = stripe_json_str(body, "customerType".clone())
+
+    let (reference_id, _): (str, str) = stripe_authorize_reference(
+        config.clone(),
+        session_ctx,
+        customer_type_raw,
+        explicit_ref,
+    )?
+
+    let mut_sub: Option<StripeSubscriptionRow> = match explicit_sub_id.clone() {
+        .Some(sid) => stripe_find_subscription_by_stripe_id(config.clone(), sid)?,
+        .None => stripe_find_active_or_trialing_subscription(config.clone(), reference_id.clone())?,
+    }
+    match explicit_sub_id {
+        .Some(_) => match mut_sub.clone() {
+            .Some(row) => if row.referenceId != reference_id {
+                mut_sub = Option.None
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let sub: StripeSubscriptionRow = match mut_sub {
+        .Some(row) => row,
+        .None => fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone()),
+    }
+    if sub.stripeCustomerId is Option.None {
+        fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone())
+    }
+    if !stripe_is_active_or_trialing_status(sub.status.clone()) {
+        fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_ACTIVE.clone(), "Subscription is not active".clone())
+    }
+    let has_pending_cancel: bool = stripe_is_pending_cancel(sub.clone())
+    let has_schedule: bool = match sub.stripeScheduleId.clone() {
+        .Some(s) => !s.is_empty(),
+        .None => false,
+    }
+    if !has_pending_cancel && !has_schedule {
+        fail stripe_error(
+            400u16,
+            STRIPE_ERR_SUBSCRIPTION_NOT_PENDING_CHANGE.clone(),
+            "Subscription has no pending cancellation or scheduled plan change".clone(),
+        )
+    }
+    let stripe_sub_id: str = match sub.stripeSubscriptionId.clone() {
+        .Some(s) => if s.is_empty() {
+            fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone())
+        } else {
+            s
+        },
+        .None => fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone()),
+    }
+
+    if has_schedule {
+        let sched_id: str = sub.stripeScheduleId.clone() ?? ""
+        let sched: std.json.Value = match stripe_api_request(
+            config.clone(),
+            "GET".clone(),
+            "/v1/subscription_schedules/${url_search_params_encode(sched_id.clone())}".clone(),
+            Vec.new<StripeKv>(),
+        ) {
+            .Ok(s) => s,
+            .Err(err) => fail stripe_error(400u16, err.code, err.message),
+        }
+        let sched_status: str = stripe_json_str(sched, "status".clone()) ?? ""
+        if sched_status == "active" {
+            match stripe_api_request(
+                config.clone(),
+                "POST".clone(),
+                "/v1/subscription_schedules/${url_search_params_encode(sched_id)}/release".clone(),
+                Vec.new<StripeKv>(),
+            ) {
+                .Ok(_) => (),
+                .Err(err) => fail stripe_error(400u16, err.code, err.message),
+            }
+        }
+        let _ = stripe_update_subscription(
+            config.clone(),
+            sub.id.clone(),
+            "{\"stripeScheduleId\":null}".clone(),
+        )?
+        let released: std.json.Value = match stripe_api_retrieve_subscription(config, stripe_sub_id) {
+            .Ok(s) => s,
+            .Err(err) => fail stripe_error(400u16, err.code, err.message),
+        }
+        let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(released.encode()))
+            .with_added_header("Content-Type".clone(), "application/json".clone())
+        return stripe_with_session_headers(move reply, session_headers)
+    }
+
+    let active_stripe: std.json.Value =
+        match stripe_api_retrieve_subscription(config.clone(), stripe_sub_id.clone()) {
+            .Ok(v) => v,
+            .Err(err) => if err.code == "resource_missing" {
+                fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone())
+            } else {
+                fail stripe_error(400u16, err.code, err.message)
+            },
+        }
+    let active_status: str = stripe_json_str(active_stripe.clone(), "status".clone()) ?? ""
+    if !stripe_is_active_or_trialing_status(active_status) {
+        fail stripe_error(400u16, STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), "Subscription not found".clone())
+    }
+    let upd_params: Vec<StripeKv> = Vec.new<StripeKv>()
+    if stripe_json_i64(active_stripe.clone(), "cancel_at".clone()) is Option.Some { .. } {
+        upd_params.push(StripeKv { key: "cancel_at".clone(), value: "".clone() })
+    } else if stripe_json_bool(active_stripe, "cancel_at_period_end".clone()) ?? false {
+        upd_params.push(StripeKv { key: "cancel_at_period_end".clone(), value: "false".clone() })
+    }
+    let new_sub: std.json.Value = match stripe_api_request(
+        config.clone(),
+        "POST".clone(),
+        "/v1/subscriptions/${url_search_params_encode(stripe_sub_id)}".clone(),
+        upd_params,
+    ) {
+        .Ok(s) => s,
+        .Err(err) => fail stripe_error(400u16, err.code, err.message),
+    }
+    let _ = stripe_update_subscription(
+        config,
+        sub.id.clone(),
+        "{\"cancelAtPeriodEnd\":false,\"cancelAt\":null,\"canceledAt\":null}".clone(),
+    )?
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(new_sub.encode()))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    stripe_with_session_headers(move reply, session_headers)
+}
+
+priv fn stripe_handle_list(
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let (session_ctx, session_headers): (SessionContext, Vec<Header>) =
+        match require_session_context(call.clone(), .Session) {
+            .Ok(pair) => pair,
+            .Err(reply) => return reply,
+        }
+    let explicit_ref: Option<str> = stripe_query_param(call.query.clone(), "referenceId".clone())
+    let customer_type_raw: Option<str> = stripe_query_param(call.query.clone(), "customerType".clone())
+    let (reference_id, _): (str, str) = stripe_authorize_reference(
+        config.clone(),
+        session_ctx,
+        customer_type_raw,
+        explicit_ref,
+    )?
+    let subs: Vec<StripeSubscriptionRow> =
+        stripe_find_active_or_trialing_subscriptions(config.clone(), reference_id)?
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < subs.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let plan_opt: Option<StripePlanConfig> =
+            stripe_find_plan_by_name(config.clone(), subs[i].plan.clone())
+        out.push(stripe_serialize_subscription_json(subs[i].clone(), plan_opt))
+        i += 1u64
+    }
+    out.push("]")
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(out))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    stripe_with_session_headers(move reply, session_headers)
+}
+
+priv fn stripe_handle_success(
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    http.Client,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let callback_opt: Option<str> = stripe_query_param(call.query.clone(), "callbackURL".clone())
+    let cs_id_opt: Option<str> = stripe_query_param(call.query.clone(), "checkoutSessionId".clone())
+
+    // Origin check matches upstream: check raw callbackURL and filled callbackURL
+    stripe_check_redirect_origin(call.clone(), callback_opt.clone())?
+    match (callback_opt.clone(), cs_id_opt.clone()) {
+        (.Some(cb), .Some(cs)) => {
+            if !cb.is_empty() && !cs.is_empty() {
+                let filled: str = stripe_fill_checkout_session_id(cb, cs)
+                stripe_check_redirect_origin(call.clone(), Option.Some(filled))?
+            }
+        },
+        _ => (),
+    }
+
+    let mut_callback_url: str = match callback_opt {
+        .Some(v) => if v.is_empty() { "/".clone() } else { v },
+        .None => "/".clone(),
+    }
+    let (session_opt, session_headers): (Option<SessionContext>, Vec<Header>) =
+        optional_session_context(call.clone())
+    if session_opt is Option.None {
+        let reply: Reply = ctx_redirect(stripe_get_url(config, mut_callback_url), 302u16)
+        return stripe_with_session_headers(move reply, session_headers)
+    }
+    let cs_id: str = match cs_id_opt {
+        .Some(v) => if v.is_empty() {
+            let reply: Reply = ctx_redirect(stripe_get_url(config, mut_callback_url), 302u16)
+            return stripe_with_session_headers(move reply, session_headers)
+        } else {
+            v
+        },
+        .None => {
+            let reply: Reply = ctx_redirect(stripe_get_url(config, mut_callback_url), 302u16)
+            return stripe_with_session_headers(move reply, session_headers)
+        },
+    }
+    mut_callback_url = stripe_fill_checkout_session_id(mut_callback_url, cs_id.clone())
+    let redirect_target: str = stripe_get_url(config.clone(), mut_callback_url)
+
+    let checkout_session: std.json.Value = match stripe_api_request(
+        config.clone(),
+        "GET".clone(),
+        "/v1/checkout/sessions/${url_search_params_encode(cs_id)}".clone(),
+        Vec.new<StripeKv>(),
+    ) {
+        .Ok(cs) => cs,
+        .Err(_) => {
+            let reply: Reply = ctx_redirect(redirect_target, 302u16)
+            return stripe_with_session_headers(move reply, session_headers)
+        },
+    }
+    let meta: std.json.Value =
+        stripe_json_get(checkout_session.clone(), "metadata".clone()) ?? std.json.Value.Null
+    let sub_id: str = stripe_json_str(meta, "subscriptionId".clone()) ?? ""
+    if sub_id.is_empty() {
+        let reply: Reply = ctx_redirect(redirect_target, 302u16)
+        return stripe_with_session_headers(move reply, session_headers)
+    }
+    let sub: StripeSubscriptionRow = match stripe_find_subscription_by_id(config.clone(), sub_id.clone())? {
+        .Some(row) => row,
+        .None => {
+            let reply: Reply = ctx_redirect(redirect_target, 302u16)
+            return stripe_with_session_headers(move reply, session_headers)
+        },
+    }
+    if stripe_is_active_or_trialing_status(sub.status.clone()) {
+        let reply: Reply = ctx_redirect(redirect_target, 302u16)
+        return stripe_with_session_headers(move reply, session_headers)
+    }
+    let stripe_sub_id: str = match stripe_json_id_or_str(checkout_session.clone(), "subscription".clone()) {
+        .Some(v) => v,
+        .None => {
+            let reply: Reply = ctx_redirect(redirect_target, 302u16)
+            return stripe_with_session_headers(move reply, session_headers)
+        },
+    }
+    let payment_status: str = stripe_json_str(checkout_session, "payment_status".clone()) ?? ""
+    if payment_status == "unpaid" {
+        let reply: Reply = ctx_redirect(redirect_target, 302u16)
+        return stripe_with_session_headers(move reply, session_headers)
+    }
+    let stripe_sub: std.json.Value = match stripe_api_retrieve_subscription(
+        config.clone(),
+        stripe_sub_id.clone(),
+    ) {
+        .Ok(s) => s,
+        .Err(_) => {
+            let reply: Reply = ctx_redirect(redirect_target, 302u16)
+            return stripe_with_session_headers(move reply, session_headers)
+        },
+    }
+    let resolved: Option<(std.json.Value, Option<StripePlanConfig>)> =
+        stripe_resolve_plan_item(config.clone(), stripe_sub.clone())
+    let (sub_item, plan_opt): (std.json.Value, Option<StripePlanConfig>) = match resolved {
+        .Some(pair) => pair,
+        .None => {
+            let reply: Reply = ctx_redirect(redirect_target, 302u16)
+            return stripe_with_session_headers(move reply, session_headers)
+        },
+    }
+    let plan: StripePlanConfig = match plan_opt {
+        .Some(p) => p,
+        .None => {
+            let reply: Reply = ctx_redirect(redirect_target, 302u16)
+            return stripe_with_session_headers(move reply, session_headers)
+        },
+    }
+    let seats: i64 = stripe_resolve_quantity(
+        stripe_sub.clone(),
+        sub_item.clone(),
+        plan.seat_price_id.clone(),
+    )
+    let seats_final: i64 = if seats > 0i64 { seats } else { 1i64 }
+    let status: str = stripe_json_str(stripe_sub.clone(), "status".clone()) ?? "active"
+    let period_start_sec: Option<i64> = stripe_json_i64(sub_item.clone(), "current_period_start".clone())
+    let period_end_sec: Option<i64> = stripe_json_i64(sub_item.clone(), "current_period_end".clone())
+    let trial_start_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "trial_start".clone())
+    let trial_end_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "trial_end".clone())
+    let cancel_at_period_end: bool = stripe_json_bool(stripe_sub.clone(), "cancel_at_period_end".clone()) ?? false
+    let cancel_at_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "cancel_at".clone())
+    let canceled_at_sec: Option<i64> = stripe_json_i64(stripe_sub.clone(), "canceled_at".clone())
+    let interval: Option<str> = stripe_item_billing_interval(sub_item)
+
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "status".clone(), json_quote(status))
+    mut_first = json_object_entry(mut out, mut_first, "seats".clone(), std.text.show(seats_final))
+    mut_first = json_object_entry(mut out, mut_first, "plan".clone(), json_quote(stripe_ascii_lower(plan.name)))
+    mut_first = json_object_entry(mut out, mut_first, "stripeSubscriptionId".clone(), json_quote(stripe_sub_id))
+    mut_first = json_object_entry(mut out, mut_first, "cancelAtPeriodEnd".clone(), if cancel_at_period_end { "true".clone() } else { "false".clone() })
+    match period_start_sec {
+        .Some(sec) => {
+            mut_first = json_object_entry(mut out, mut_first, "periodStart".clone(), json_quote(stripe_unix_seconds_to_iso(sec)))
+        },
+        .None => (),
+    }
+    match period_end_sec {
+        .Some(sec) => {
+            mut_first = json_object_entry(mut out, mut_first, "periodEnd".clone(), json_quote(stripe_unix_seconds_to_iso(sec)))
+        },
+        .None => (),
+    }
+    match trial_start_sec {
+        .Some(ts) => match trial_end_sec {
+            .Some(te) => {
+                mut_first = json_object_entry(mut out, mut_first, "trialStart".clone(), json_quote(stripe_unix_seconds_to_iso(ts)))
+                mut_first = json_object_entry(mut out, mut_first, "trialEnd".clone(), json_quote(stripe_unix_seconds_to_iso(te)))
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "cancelAt".clone(),
+        match cancel_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    mut_first = json_object_entry(
+        mut out,
+        mut_first,
+        "canceledAt".clone(),
+        match canceled_at_sec {
+            .Some(sec) => json_quote(stripe_unix_seconds_to_iso(sec)),
+            .None => "null".clone(),
+        },
+    )
+    match interval {
+        .Some(iv) => {
+            let _ = json_object_entry(mut out, mut_first, "billingInterval".clone(), json_quote(iv))
+        },
+        .None => (),
+    }
+    out.push("}")
+    let _ = stripe_update_subscription(config, sub.id, out)?
+
+    let reply: Reply = ctx_redirect(redirect_target, 302u16)
+    stripe_with_session_headers(move reply, session_headers)
+}
+
+priv fn stripe_handle_billing_portal(
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    http.Client,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    let (session_ctx, session_headers): (SessionContext, Vec<Header>) =
+        match require_session_context(call.clone(), .Session) {
+            .Ok(pair) => pair,
+            .Err(reply) => return reply,
+        }
+    let body: std.json.Value = stripe_parse_body_object(call.clone())?
+    let locale_opt: Option<str> = stripe_json_str(body.clone(), "locale".clone())
+    let explicit_ref: Option<str> = stripe_json_str(body.clone(), "referenceId".clone())
+    let customer_type_raw: Option<str> = stripe_json_str(body.clone(), "customerType".clone())
+    let return_url: str = stripe_json_str(body.clone(), "returnUrl".clone()) ?? "/"
+    let disable_redirect: bool = stripe_json_bool(body, "disableRedirect".clone()) ?? false
+
+    let (reference_id, customer_type): (str, str) = stripe_authorize_reference(
+        config.clone(),
+        session_ctx.clone(),
+        customer_type_raw,
+        explicit_ref,
+    )?
+    stripe_check_redirect_origin(call.clone(), Option.Some(return_url.clone()))?
+
+    let mut_customer_id: Option<str> = if customer_type == "organization" {
+        let org_opt: Option<StripeOrgCustomerRow> =
+            stripe_get_org_customer_row(config.clone(), reference_id.clone())?
+        let from_org: Option<str> = match org_opt {
+            .Some(o) => o.stripeCustomerId,
+            .None => Option.None,
+        }
+        match from_org {
+            .Some(c) => if !c.is_empty() { Option.Some(c) } else { Option.None },
+            .None => Option.None,
+        }
+    } else {
+        stripe_get_user_customer_id(config.clone(), session_ctx.user.id.clone())?
+    }
+    if mut_customer_id is Option.None {
+        match stripe_find_active_or_trialing_subscription(config.clone(), reference_id)? {
+            .Some(sub) => mut_customer_id = sub.stripeCustomerId,
+            .None => (),
+        }
+    }
+    let customer_id: str = match mut_customer_id {
+        .Some(c) => if c.is_empty() {
+            fail stripe_error(
+                404u16,
+                STRIPE_ERR_CUSTOMER_NOT_FOUND.clone(),
+                "Stripe customer not found for this user".clone(),
+            )
+        } else {
+            c
+        },
+        .None => fail stripe_error(
+            404u16,
+            STRIPE_ERR_CUSTOMER_NOT_FOUND.clone(),
+            "Stripe customer not found for this user".clone(),
+        ),
+    }
+
+    let params: Vec<StripeKv> = Vec.new<StripeKv>()
+    params.push(StripeKv { key: "customer".clone(), value: customer_id })
+    params.push(StripeKv { key: "return_url".clone(), value: stripe_get_url(config.clone(), return_url) })
+    match locale_opt {
+        .Some(loc) => if !loc.is_empty() {
+            params.push(StripeKv { key: "locale".clone(), value: loc })
+        },
+        .None => (),
+    }
+    let portal: std.json.Value = match stripe_api_request(
+        config,
+        "POST".clone(),
+        "/v1/billing_portal/sessions".clone(),
+        params,
+    ) {
+        .Ok(p) => p,
+        .Err(_) => fail stripe_error(
+            500u16,
+            STRIPE_ERR_UNABLE_TO_CREATE_BILLING_PORTAL.clone(),
+            "Unable to create billing portal session".clone(),
+        ),
+    }
+    let url: str = stripe_json_str(portal, "url".clone()) ?? ""
+    let out_json: str = "{\"url\":${json_quote(url)},\"redirect\":${if !disable_redirect { "true" } else { "false" }}}"
+    let reply: Reply = Reply.bytes(200u16, std.bytes.of_str(out_json))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    stripe_with_session_headers(move reply, session_headers)
+}
+
+// --- Lifecycle hooks (customer creation, email/org sync, seat sync, delete guard) ---
+
+priv fn stripe_sync_user_email(
+    config: Config,
+    user_id: str,
+) -> () needs { sql.Db, http.Client } {
+    let user_opt: Option<User> = try {
+        find_user_by_id_with_config(config.clone(), user_id.clone())?
+    } catch {
+        _ => Option.None,
+    }
+    let user: User = match user_opt {
+        .Some(u) => u,
+        .None => return,
+    }
+    let cust_opt: Option<str> = try {
+        stripe_get_user_customer_id(config.clone(), user_id)?
+    } catch {
+        _ => Option.None,
+    }
+    let customer_id: str = match cust_opt {
+        .Some(c) => if c.is_empty() { return } else { c },
+        .None => return,
+    }
+    let stripe_cust: std.json.Value = match stripe_api_retrieve_customer(
+        config.clone(),
+        customer_id.clone(),
+    ) {
+        .Ok(c) => c,
+        .Err(_) => return,
+    }
+    if stripe_json_bool(stripe_cust.clone(), "deleted".clone()) ?? false {
+        return
+    }
+    let current_email: str = stripe_json_str(stripe_cust, "email".clone()) ?? ""
+    if current_email != user.email {
+        let params: Vec<StripeKv> = [
+            StripeKv { key: "email".clone(), value: user.email },
+        ]
+        let _ = stripe_api_request(
+            config,
+            "POST".clone(),
+            "/v1/customers/${url_search_params_encode(customer_id)}".clone(),
+            params,
+        )
+    }
+}
+
+priv fn stripe_sync_org_name(
+    config: Config,
+    org_id: str,
+) -> () needs { sql.Db, http.Client } {
+    let org_opt: Option<StripeOrgCustomerRow> = try {
+        stripe_get_org_customer_row(config.clone(), org_id)?
+    } catch {
+        _ => Option.None,
+    }
+    let org: StripeOrgCustomerRow = match org_opt {
+        .Some(o) => o,
+        .None => return,
+    }
+    let customer_id: str = match org.stripeCustomerId {
+        .Some(c) => if c.is_empty() { return } else { c },
+        .None => return,
+    }
+    let stripe_cust: std.json.Value = match stripe_api_retrieve_customer(
+        config.clone(),
+        customer_id.clone(),
+    ) {
+        .Ok(c) => c,
+        .Err(_) => return,
+    }
+    if stripe_json_bool(stripe_cust.clone(), "deleted".clone()) ?? false {
+        return
+    }
+    let current_name: str = stripe_json_str(stripe_cust, "name".clone()) ?? ""
+    if current_name != org.name {
+        let params: Vec<StripeKv> = [
+            StripeKv { key: "name".clone(), value: org.name },
+        ]
+        let _ = stripe_api_request(
+            config,
+            "POST".clone(),
+            "/v1/customers/${url_search_params_encode(customer_id)}".clone(),
+            params,
+        )
+    }
+}
+
+priv fn stripe_sync_org_seats(
+    config: Config,
+    org_id: str,
+) -> () needs { sql.Db, http.Client } {
+    if !config.stripe.subscription_enabled || !config.stripe.organization_enabled {
+        return
+    }
+    let org_opt: Option<StripeOrgCustomerRow> = try {
+        stripe_get_org_customer_row(config.clone(), org_id.clone())?
+    } catch {
+        _ => Option.None,
+    }
+    let org: StripeOrgCustomerRow = match org_opt {
+        .Some(o) => o,
+        .None => return,
+    }
+    let has_cust: bool = match org.stripeCustomerId {
+        .Some(c) => !c.is_empty(),
+        .None => false,
+    }
+    if !has_cust {
+        return
+    }
+    let db_sub_opt: Option<StripeSubscriptionRow> = try {
+        stripe_find_active_or_trialing_subscription(config.clone(), org_id.clone())?
+    } catch {
+        _ => Option.None,
+    }
+    let db_sub: StripeSubscriptionRow = match db_sub_opt {
+        .Some(s) => s,
+        .None => return,
+    }
+    let stripe_sub_id: str = match db_sub.stripeSubscriptionId.clone() {
+        .Some(s) => if s.is_empty() { return } else { s },
+        .None => return,
+    }
+    let plan: StripePlanConfig = match stripe_find_plan_by_name(config.clone(), db_sub.plan.clone()) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let seat_price_id: str = match plan.seat_price_id.clone() {
+        .Some(sp) => if sp.is_empty() { return } else { sp },
+        .None => return,
+    }
+    let member_count_opt: Option<i64> = try {
+        Option.Some(stripe_count_org_members(config.clone(), org_id)?)
+    } catch {
+        _ => Option.None,
+    }
+    let member_count: i64 = match member_count_opt {
+        .Some(n) => n,
+        .None => return,
+    }
+    let stripe_sub: std.json.Value = match stripe_api_retrieve_subscription(
+        config.clone(),
+        stripe_sub_id.clone(),
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    let st: str = stripe_json_str(stripe_sub.clone(), "status".clone()) ?? ""
+    if !stripe_is_active_or_trialing_status(st) {
+        return
+    }
+    let mut_seat_item_id: Option<str> = Option.None
+    let mut_seat_qty: Option<i64> = Option.None
+    for item in stripe_sub_items(stripe_sub) {
+        let pid: str = stripe_item_price_id(item.clone()) ?? ""
+        if pid == seat_price_id {
+            mut_seat_item_id = stripe_json_str(item.clone(), "id".clone())
+            mut_seat_qty = stripe_json_i64(item, "quantity".clone())
+            break
+        }
+    }
+    match mut_seat_qty {
+        .Some(q) => if q == member_count {
+            return
+        },
+        .None => (),
+    }
+    let pb: str = plan.proration_behavior ?? "create_prorations"
+    let params: Vec<StripeKv> = Vec.new<StripeKv>()
+    match mut_seat_item_id {
+        .Some(item_id) => {
+            params.push(StripeKv { key: "items[0][id]".clone(), value: item_id })
+            params.push(StripeKv { key: "items[0][quantity]".clone(), value: std.text.show(member_count) })
+        },
+        .None => {
+            params.push(StripeKv { key: "items[0][price]".clone(), value: seat_price_id })
+            params.push(StripeKv { key: "items[0][quantity]".clone(), value: std.text.show(member_count) })
+        },
+    }
+    params.push(StripeKv { key: "proration_behavior".clone(), value: pb })
+    match stripe_api_request(
+        config.clone(),
+        "POST".clone(),
+        "/v1/subscriptions/${url_search_params_encode(stripe_sub_id)}".clone(),
+        params,
+    ) {
+        .Ok(_) => {
+            let _ = try {
+                stripe_update_subscription(
+                    config,
+                    db_sub.id,
+                    "{\"seats\":${std.text.show(member_count)}}",
+                )?
+            } catch {
+                _ => false,
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Before-delete guard matching upstream `beforeDeleteStripeOrg`: blocks
+/// organization deletion if the organization's Stripe customer has any active
+/// (non-canceled / non-incomplete / non-incomplete_expired) subscription.
+pub fn stripe_before_delete_organization(
+    call: Call,
+) -> () needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    http.Client,
+} fails { AuthError } {
+    let config: Config = call.config.clone()
+    if !config.features.stripe
+        || !config.stripe.enabled
+        || !config.stripe.organization_enabled
+    {
+        return
+    }
+    let (session_opt, _): (Option<SessionContext>, Vec<Header>) =
+        optional_session_context(call.clone())
+    let session_ctx: SessionContext = match session_opt {
+        .Some(s) => s,
+        .None => return,
+    }
+    let body_opt: Option<std.json.Value> = try {
+        Option.Some(stripe_parse_body_object(call.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let body: std.json.Value = match body_opt {
+        .Some(b) => b,
+        .None => return,
+    }
+    let org_id: str = match stripe_json_str(body, "organizationId".clone()) {
+        .Some(v) => if v.is_empty() { return } else { v },
+        .None => return,
+    }
+    // Only enforce once caller is a member (unauthorized callers get normal org 403)
+    let role_opt: Option<str> = try {
+        stripe_find_member_role(config.clone(), session_ctx.user.id.clone(), org_id.clone())?
+    } catch {
+        _ => Option.None,
+    }
+    match role_opt {
+        .Some(role_text) => {
+            let roles: Vec<str> = parse_role_list(role_text)
+            if !roles.contains("owner".clone()) && !roles.contains("admin".clone()) {
+                return
+            }
+        },
+        .None => return,
+    }
+    let org_opt: Option<StripeOrgCustomerRow> = try {
+        stripe_get_org_customer_row(config.clone(), org_id)?
+    } catch {
+        _ => Option.None,
+    }
+    let org: StripeOrgCustomerRow = match org_opt {
+        .Some(o) => o,
+        .None => return,
+    }
+    let customer_id: str = match org.stripeCustomerId {
+        .Some(c) => if c.is_empty() { return } else { c },
+        .None => return,
+    }
+    let subs: Vec<std.json.Value> = match stripe_api_list_subscriptions(
+        config,
+        customer_id,
+        Option.Some("all".clone()),
+    ) {
+        .Ok(list) => list,
+        .Err(err) => fail stripe_error(400u16, err.code, err.message),
+    }
+    for sub in subs {
+        let st: str = stripe_json_str(sub, "status".clone()) ?? ""
+        if st != "canceled" && st != "incomplete" && st != "incomplete_expired" {
+            fail stripe_error(
+                400u16,
+                STRIPE_ERR_ORGANIZATION_HAS_ACTIVE_SUBSCRIPTION.clone(),
+                "Cannot delete organization with active subscription".clone(),
+            )
+        }
+    }
+}
+
+/// Post-reply hook wiring `createCustomerOnSignUp`, user email sync, org name
+/// sync, and org seat quantity sync.
+pub fn stripe_after_reply(
+    call: Call,
+    move reply: Reply,
+) -> Reply needs {
+    sql.Db,
+    EmailServices,
+    http.Client,
+} {
+    let config: Config = call.config.clone()
+    if !config.features.stripe || !config.stripe.enabled {
+        return reply
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        return reply
+    }
+    let path: str = request_path(call.clone())
+    let parsed_reply: Option<std.json.Value> = try {
+        Option.Some(std.json.decode_bytes<std.json.Value>(reply.body.view_of())?)
+    } catch {
+        _ => Option.None,
+    }
+
+    // 1. User creation -> createCustomerOnSignUp
+    if config.stripe.create_customer_on_sign_up
+        && (path == "/sign-up/email"
+            || path == "/sign-in/anonymous"
+            || path == "/admin/create-user"
+            || path == "/email-otp/sign-in"
+            || path == "/magic-link/verify"
+            || path == "/phone-number/verify")
+    {
+        let user_id_opt: Option<str> = match parsed_reply.clone() {
+            .Some(root) => {
+                let user_node: std.json.Value =
+                    stripe_json_get(root, "user".clone()) ?? std.json.Value.Null
+                stripe_json_str(user_node, "id".clone())
+            },
+            .None => Option.None,
+        }
+        match user_id_opt {
+            .Some(uid) => {
+                let user_opt: Option<User> = try {
+                    find_user_by_id_with_config(config.clone(), uid)?
+                } catch {
+                    _ => Option.None,
+                }
+                match user_opt {
+                    .Some(user) => {
+                        let _ = try {
+                            let _ = stripe_ensure_user_customer(
+                                config.clone(),
+                                user,
+                                Option.None,
+                                true,
+                            )?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+
+    // 2. User email update -> sync email to Stripe customer
+    if path == "/change-email" || path == "/update-user" || path == "/verify-email" {
+        let user_id_opt: Option<str> = match parsed_reply.clone() {
+            .Some(root) => {
+                let user_node: std.json.Value =
+                    stripe_json_get(root.clone(), "user".clone()) ?? root
+                stripe_json_str(user_node, "id".clone())
+            },
+            .None => Option.None,
+        }
+        match user_id_opt {
+            .Some(uid) => stripe_sync_user_email(config.clone(), uid),
+            .None => match call.principal.clone() {
+                .Some(p) => stripe_sync_user_email(config.clone(), p.user_id),
+                .None => (),
+            },
+        }
+    }
+
+    // 3. Organization update -> sync name to Stripe customer
+    if config.stripe.organization_enabled && path == "/organization/update" {
+        let org_id_opt: Option<str> = match parsed_reply.clone() {
+            .Some(root) => stripe_json_str(root, "id".clone()),
+            .None => Option.None,
+        }
+        match org_id_opt {
+            .Some(oid) => stripe_sync_org_name(config.clone(), oid),
+            .None => (),
+        }
+    }
+
+    // 4. Organization member add/remove/accept-invitation -> sync seats
+    if config.stripe.organization_enabled
+        && config.stripe.subscription_enabled
+        && (path == "/organization/remove-member"
+            || path == "/organization/accept-invitation"
+            || path == "/organization/add-member"
+            || path == "/")
+    {
+        let mut_org_id: Option<str> = match parsed_reply {
+            .Some(root) => {
+                let direct: Option<str> = stripe_json_str(root.clone(), "organizationId".clone())
+                match direct {
+                    .Some(oid) => Option.Some(oid),
+                    .None => {
+                        let member_node: std.json.Value =
+                            stripe_json_get(root.clone(), "member".clone()) ?? std.json.Value.Null
+                        match stripe_json_str(member_node, "organizationId".clone()) {
+                            .Some(oid) => Option.Some(oid),
+                            .None => {
+                                let inv_node: std.json.Value =
+                                    stripe_json_get(root, "invitation".clone()) ?? std.json.Value.Null
+                                stripe_json_str(inv_node, "organizationId".clone())
+                            },
+                        }
+                    },
+                }
+            },
+            .None => Option.None,
+        }
+        if mut_org_id is Option.None {
+            let parsed_req: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(call.input.clone())?)
+            } catch {
+                _ => Option.None,
+            }
+            match parsed_req {
+                .Some(req_root) => {
+                    mut_org_id = stripe_json_str(req_root, "organizationId".clone())
+                },
+                .None => (),
+            }
+        }
+        match mut_org_id {
+            .Some(oid) => if !oid.is_empty() {
+                stripe_sync_org_seats(config, oid)
+            },
+            .None => (),
+        }
+    }
+
+    reply
+}
+
+// --- Operation routing & Feature registration ---
+
+pub fn stripe_operation(op_id: str) -> bool {
+    op_id == "stripeWebhook"
+        || op_id == "upgradeSubscription"
+        || op_id == "cancelSubscription"
+        || op_id == "restoreSubscription"
+        || op_id == "listActiveSubscriptions"
+        || op_id == "subscriptionSuccess"
+        || op_id == "createBillingPortal"
+}
+
+pub fn stripe_handle_op(
+    op_id: str,
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    http.Client,
+} fails { AuthError } {
+    if !call.config.features.stripe || !call.config.stripe.enabled {
+        fail stripe_error(404u16, "not_found".clone(), "not found".clone())
+    }
+    if op_id == "stripeWebhook" {
+        return stripe_handle_webhook(call)?
+    }
+    if !call.config.stripe.subscription_enabled {
+        fail stripe_error(404u16, "not_found".clone(), "not found".clone())
+    }
+    if op_id == "upgradeSubscription" {
+        stripe_handle_upgrade(call)?
+    } else if op_id == "cancelSubscription" {
+        stripe_handle_cancel(call)?
+    } else if op_id == "restoreSubscription" {
+        stripe_handle_restore(call)?
+    } else if op_id == "listActiveSubscriptions" {
+        stripe_handle_list(call)?
+    } else if op_id == "subscriptionSuccess" {
+        stripe_handle_success(call)?
+    } else if op_id == "createBillingPortal" {
+        stripe_handle_billing_portal(call)?
+    } else {
+        fail stripe_error(404u16, "unknown_operation".clone(), "unknown operation".clone())
+    }
+}
+
+pub fn stripe_handle(
+    call: Call,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    EmailServices,
+    http.Client,
+} fails { AuthError } {
+    let path: str = request_path(call.clone())
+    if path == "/stripe/webhook" && call.method == http.Method.Post {
+        stripe_handle_op("stripeWebhook".clone(), call)?
+    } else if path == "/subscription/upgrade" && call.method == http.Method.Post {
+        stripe_handle_op("upgradeSubscription".clone(), call)?
+    } else if path == "/subscription/cancel" && call.method == http.Method.Post {
+        stripe_handle_op("cancelSubscription".clone(), call)?
+    } else if path == "/subscription/restore" && call.method == http.Method.Post {
+        stripe_handle_op("restoreSubscription".clone(), call)?
+    } else if path == "/subscription/list" && call.method == http.Method.Get {
+        stripe_handle_op("listActiveSubscriptions".clone(), call)?
+    } else if path == "/subscription/success" && call.method == http.Method.Get {
+        stripe_handle_op("subscriptionSuccess".clone(), call)?
+    } else if path == "/subscription/billing-portal" && call.method == http.Method.Post {
+        stripe_handle_op("createBillingPortal".clone(), call)?
+    } else {
+        fail stripe_error(404u16, "not_found".clone(), "not found".clone())
+    }
+}
+
+priv fn stripe_err_spec(code: str, status: u16, message: str) -> ErrorSpec {
+    ErrorSpec {
+        code: code.clone(),
+        status: status,
+        message: message.clone(),
+    }
+}
+
+priv fn stripe_op(
+    id: str,
+    method: http.Method,
+    path: str,
+    policy: Policy,
+    input_type: str,
+    output_type: str,
+    hide_metadata: bool,
+    errors: Vec<ErrorSpec>,
+) -> Operation {
+    Operation {
+        id: id.clone(),
+        method: method,
+        path: path.clone(),
+        visibility: .Public,
+        policy: policy,
+        input_type: input_type.clone(),
+        output_type: output_type.clone(),
+        handler: .Builtin,
+        hide_metadata: hide_metadata,
+        errors: errors.clone(),
+        ..Operation.default(id, method, path)
+    }
+}
+
+pub fn stripe_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.stripe || !config.stripe.enabled {
+        fail invalid_config()
+    }
+    let operations: Vec<Operation> = Vec.new<Operation>()
+    operations.push(stripe_op(
+        "stripeWebhook".clone(),
+        .Post,
+        "/stripe/webhook".clone(),
+        .Public,
+        "StripeWebhookRawInput".clone(),
+        "StripeWebhookOutput".clone(),
+        true,
+        [
+            stripe_err_spec(STRIPE_ERR_INVALID_REQUEST_BODY.clone(), 400u16, "Invalid request body".clone()),
+            stripe_err_spec(STRIPE_ERR_SIGNATURE_NOT_FOUND.clone(), 400u16, "Stripe signature not found".clone()),
+            stripe_err_spec(STRIPE_ERR_WEBHOOK_SECRET_NOT_FOUND.clone(), 500u16, "Stripe webhook secret not found".clone()),
+            stripe_err_spec(STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT.clone(), 400u16, "Failed to construct Stripe event".clone()),
+            stripe_err_spec(STRIPE_ERR_WEBHOOK_ERROR.clone(), 400u16, "Stripe webhook error".clone()),
+        ],
+    ))
+
+    let public_types: Vec<PublicType> = [
+        PublicType {
+            name: "StripeWebhookRawInput".clone(),
+            fields: [
+                PublicField { name: "raw".clone(), type_name: "bytes".clone(), optional: false },
+            ],
+        },
+        PublicType {
+            name: "StripeWebhookOutput".clone(),
+            fields: [
+                PublicField { name: "success".clone(), type_name: "bool".clone(), optional: false },
+            ],
+        },
+    ]
+
+    if config.stripe.subscription_enabled {
+        operations.push(stripe_op(
+            "upgradeSubscription".clone(),
+            .Post,
+            "/subscription/upgrade".clone(),
+            .Session,
+            "StripeUpgradeInput".clone(),
+            "StripeUpgradeOutput".clone(),
+            false,
+            [
+                stripe_err_spec(STRIPE_ERR_UNAUTHORIZED.clone(), 401u16, "Unauthorized".clone()),
+                stripe_err_spec(STRIPE_ERR_EMAIL_VERIFICATION_REQUIRED.clone(), 400u16, "Email verification is required before you can subscribe to a plan".clone()),
+                stripe_err_spec(STRIPE_ERR_SUBSCRIPTION_PLAN_NOT_FOUND.clone(), 400u16, "Subscription plan not found".clone()),
+                stripe_err_spec(STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), 400u16, "Subscription not found".clone()),
+                stripe_err_spec(STRIPE_ERR_ALREADY_SUBSCRIBED_PLAN.clone(), 400u16, "You're already subscribed to this plan".clone()),
+                stripe_err_spec(STRIPE_ERR_REFERENCE_ID_NOT_ALLOWED.clone(), 400u16, "Reference id is not allowed".clone()),
+                stripe_err_spec(STRIPE_ERR_UNABLE_TO_CREATE_CUSTOMER.clone(), 400u16, "Unable to create customer".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_NOT_FOUND.clone(), 400u16, "Organization not found".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_SUBSCRIPTION_NOT_ENABLED.clone(), 400u16, "Organization subscription is not enabled".clone()),
+                stripe_err_spec(STRIPE_ERR_AUTHORIZE_REFERENCE_REQUIRED.clone(), 400u16, "Organization subscriptions require authorizeReference callback to be configured".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_REFERENCE_ID_REQUIRED.clone(), 400u16, "Reference ID is required. Provide referenceId or set activeOrganizationId in session".clone()),
+            ],
+        ))
+        operations.push(stripe_op(
+            "cancelSubscription".clone(),
+            .Post,
+            "/subscription/cancel".clone(),
+            .Session,
+            "StripeCancelInput".clone(),
+            "StripeRedirectOutput".clone(),
+            false,
+            [
+                stripe_err_spec(STRIPE_ERR_UNAUTHORIZED.clone(), 401u16, "Unauthorized".clone()),
+                stripe_err_spec(STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), 400u16, "Subscription not found".clone()),
+                stripe_err_spec(STRIPE_ERR_REFERENCE_ID_NOT_ALLOWED.clone(), 400u16, "Reference id is not allowed".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_SUBSCRIPTION_NOT_ENABLED.clone(), 400u16, "Organization subscription is not enabled".clone()),
+                stripe_err_spec(STRIPE_ERR_AUTHORIZE_REFERENCE_REQUIRED.clone(), 400u16, "Organization subscriptions require authorizeReference callback to be configured".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_REFERENCE_ID_REQUIRED.clone(), 400u16, "Reference ID is required. Provide referenceId or set activeOrganizationId in session".clone()),
+            ],
+        ))
+        operations.push(stripe_op(
+            "restoreSubscription".clone(),
+            .Post,
+            "/subscription/restore".clone(),
+            .Session,
+            "StripeRestoreInput".clone(),
+            "StripeSubscriptionObject".clone(),
+            false,
+            [
+                stripe_err_spec(STRIPE_ERR_UNAUTHORIZED.clone(), 401u16, "Unauthorized".clone()),
+                stripe_err_spec(STRIPE_ERR_SUBSCRIPTION_NOT_FOUND.clone(), 400u16, "Subscription not found".clone()),
+                stripe_err_spec(STRIPE_ERR_SUBSCRIPTION_NOT_ACTIVE.clone(), 400u16, "Subscription is not active".clone()),
+                stripe_err_spec(STRIPE_ERR_SUBSCRIPTION_NOT_PENDING_CHANGE.clone(), 400u16, "Subscription has no pending cancellation or scheduled plan change".clone()),
+                stripe_err_spec(STRIPE_ERR_REFERENCE_ID_NOT_ALLOWED.clone(), 400u16, "Reference id is not allowed".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_SUBSCRIPTION_NOT_ENABLED.clone(), 400u16, "Organization subscription is not enabled".clone()),
+                stripe_err_spec(STRIPE_ERR_AUTHORIZE_REFERENCE_REQUIRED.clone(), 400u16, "Organization subscriptions require authorizeReference callback to be configured".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_REFERENCE_ID_REQUIRED.clone(), 400u16, "Reference ID is required. Provide referenceId or set activeOrganizationId in session".clone()),
+            ],
+        ))
+        operations.push(stripe_op(
+            "listActiveSubscriptions".clone(),
+            .Get,
+            "/subscription/list".clone(),
+            .Session,
+            "StripeListQuery".clone(),
+            "StripeSubscriptionList".clone(),
+            false,
+            [
+                stripe_err_spec(STRIPE_ERR_UNAUTHORIZED.clone(), 401u16, "Unauthorized".clone()),
+                stripe_err_spec(STRIPE_ERR_REFERENCE_ID_NOT_ALLOWED.clone(), 400u16, "Reference id is not allowed".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_SUBSCRIPTION_NOT_ENABLED.clone(), 400u16, "Organization subscription is not enabled".clone()),
+                stripe_err_spec(STRIPE_ERR_AUTHORIZE_REFERENCE_REQUIRED.clone(), 400u16, "Organization subscriptions require authorizeReference callback to be configured".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_REFERENCE_ID_REQUIRED.clone(), 400u16, "Reference ID is required. Provide referenceId or set activeOrganizationId in session".clone()),
+            ],
+        ))
+        operations.push(stripe_op(
+            "subscriptionSuccess".clone(),
+            .Get,
+            "/subscription/success".clone(),
+            .Public,
+            "StripeSuccessQuery".clone(),
+            "StripeRedirect".clone(),
+            false,
+            Vec.new<ErrorSpec>(),
+        ))
+        operations.push(stripe_op(
+            "createBillingPortal".clone(),
+            .Post,
+            "/subscription/billing-portal".clone(),
+            .Session,
+            "StripeBillingPortalInput".clone(),
+            "StripeRedirectOutput".clone(),
+            false,
+            [
+                stripe_err_spec(STRIPE_ERR_UNAUTHORIZED.clone(), 401u16, "Unauthorized".clone()),
+                stripe_err_spec(STRIPE_ERR_CUSTOMER_NOT_FOUND.clone(), 404u16, "Stripe customer not found for this user".clone()),
+                stripe_err_spec(STRIPE_ERR_UNABLE_TO_CREATE_BILLING_PORTAL.clone(), 500u16, "Unable to create billing portal session".clone()),
+                stripe_err_spec(STRIPE_ERR_REFERENCE_ID_NOT_ALLOWED.clone(), 400u16, "Reference id is not allowed".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_SUBSCRIPTION_NOT_ENABLED.clone(), 400u16, "Organization subscription is not enabled".clone()),
+                stripe_err_spec(STRIPE_ERR_AUTHORIZE_REFERENCE_REQUIRED.clone(), 400u16, "Organization subscriptions require authorizeReference callback to be configured".clone()),
+                stripe_err_spec(STRIPE_ERR_ORGANIZATION_REFERENCE_ID_REQUIRED.clone(), 400u16, "Reference ID is required. Provide referenceId or set activeOrganizationId in session".clone()),
+            ],
+        ))
+        public_types.push(PublicType {
+            name: "StripeUpgradeInput".clone(),
+            fields: [PublicField { name: "plan".clone(), type_name: "str".clone(), optional: false }],
+        })
+        public_types.push(PublicType {
+            name: "StripeUpgradeOutput".clone(),
+            fields: [PublicField { name: "url".clone(), type_name: "str".clone(), optional: true }],
+        })
+        public_types.push(PublicType {
+            name: "StripeCancelInput".clone(),
+            fields: [PublicField { name: "returnUrl".clone(), type_name: "str".clone(), optional: false }],
+        })
+        public_types.push(PublicType {
+            name: "StripeRestoreInput".clone(),
+            fields: [PublicField { name: "referenceId".clone(), type_name: "str".clone(), optional: true }],
+        })
+        public_types.push(PublicType {
+            name: "StripeListQuery".clone(),
+            fields: [PublicField { name: "referenceId".clone(), type_name: "str".clone(), optional: true }],
+        })
+        public_types.push(PublicType {
+            name: "StripeSuccessQuery".clone(),
+            fields: [PublicField { name: "checkoutSessionId".clone(), type_name: "str".clone(), optional: true }],
+        })
+        public_types.push(PublicType {
+            name: "StripeBillingPortalInput".clone(),
+            fields: [PublicField { name: "returnUrl".clone(), type_name: "str".clone(), optional: true }],
+        })
+        public_types.push(PublicType {
+            name: "StripeRedirectOutput".clone(),
+            fields: [
+                PublicField { name: "url".clone(), type_name: "str".clone(), optional: false },
+                PublicField { name: "redirect".clone(), type_name: "bool".clone(), optional: false },
+            ],
+        })
+        public_types.push(PublicType {
+            name: "StripeSubscriptionObject".clone(),
+            fields: [PublicField { name: "id".clone(), type_name: "str".clone(), optional: false }],
+        })
+        public_types.push(PublicType {
+            name: "StripeSubscriptionList".clone(),
+            fields: [PublicField { name: "items".clone(), type_name: "array".clone(), optional: false }],
+        })
+        public_types.push(PublicType {
+            name: "StripeRedirect".clone(),
+            fields: [PublicField { name: "location".clone(), type_name: "str".clone(), optional: true }],
+        })
+    }
+
+    let dependencies: Vec<str> = Vec.new<str>()
+    if config.stripe.organization_enabled {
+        dependencies.push("organization".clone())
+    }
+
+    Feature {
+        name: "stripe".clone(),
+        dependencies: dependencies,
+        capabilities: [.Database, .Clock],
+        public_types: public_types,
+        operations: operations,
+        ..Feature.new("stripe")
+    }
+}

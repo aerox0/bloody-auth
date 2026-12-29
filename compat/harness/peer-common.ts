@@ -52,7 +52,7 @@ export function assertLoopbackPostgresUrl(
 
 export function redactionSecrets(
   url: string,
-  profile: Pick<Profile, "keys" | "delivery">,
+  profile: Pick<Profile, "keys" | "delivery" | "stripe">,
 ): string[] {
   const secrets = new Set<string>();
   if (url) secrets.add(url);
@@ -80,6 +80,15 @@ export function redactionSecrets(
         if (typeof value === "string" && value.length > 0) {
           secrets.add(value);
         }
+      }
+    }
+  }
+  const stripe = profile.stripe;
+  if (stripe) {
+    for (const envName of [stripe.apiKeyEnv, stripe.webhookSecretEnv]) {
+      const value = process.env[envName];
+      if (typeof value === "string" && value.length > 0) {
+        secrets.add(value);
       }
     }
   }

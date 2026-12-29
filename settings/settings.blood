@@ -487,6 +487,7 @@ priv fn parse_models(
     admin: bloody_auth.AdminSettings,
     username: bloody_auth.UsernameSettings,
     last_login_method: bloody_auth.LastLoginMethodSettings,
+    stripe: bloody_auth.StripeSettings,
 ) -> Vec<bloody_auth.ModelConfig> fails { HostError } {
     let models: Vec<bloody_auth.ModelConfig> = bloody_auth.default_model_configs()
     let parsed: Vec<bloody_auth.ModelConfig> = match auth.get("models") {
@@ -617,6 +618,9 @@ priv fn parse_models(
             last_login_method,
             mut_models,
         )
+    }
+    if features.stripe && stripe.enabled {
+        mut_models = bloody_auth.apply_stripe_model_entries(mut_models, stripe)
     }
     mut_models
 }
@@ -3004,6 +3008,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 "oauth_proxy".clone(),
                 "expo".clone(),
                 "electron".clone(),
+                "stripe".clone(),
                 "bearer".clone(),
                 "one_time_token".clone(),
                 "api_key".clone(),
@@ -3040,6 +3045,7 @@ priv fn parse_features(auth: toml.Value) -> bloody_auth.Features fails { HostErr
                 oauth_proxy: opt_bool(table.clone(), "oauth_proxy", defaults.oauth_proxy)?,
                 expo: opt_bool(table.clone(), "expo", defaults.expo)?,
                 electron: opt_bool(table.clone(), "electron", defaults.electron)?,
+                stripe: opt_bool(table.clone(), "stripe", defaults.stripe)?,
                 bearer: opt_bool(table.clone(), "bearer", defaults.bearer)?,
                 one_time_token: opt_bool(table.clone(), "one_time_token", defaults.one_time_token)?,
                 api_key: opt_bool(table.clone(), "api_key", defaults.api_key)?,
@@ -3163,6 +3169,209 @@ priv fn parse_electron(
                     "client_id",
                     defaults.client_id.clone(),
                 )?,
+            }
+        },
+    }
+}
+
+priv struct ParsedStripe {
+    pub settings: bloody_auth.StripeSettings,
+    pub allow_private_ips: bool,
+    pub trust_roots_env: str,
+}
+
+priv fn parse_stripe_plan_line_items(
+    table: toml.Value,
+) -> Vec<bloody_auth.StripePlanLineItem> fails { HostError } {
+    let out: Vec<bloody_auth.StripePlanLineItem> = Vec.new<bloody_auth.StripePlanLineItem>()
+    match table.get("line_items") {
+        .None => out,
+        .Some(.Array { items }) => {
+            for item in items {
+                match item {
+                    .Table { .. } => {
+                        check_keys(item.clone(), [
+                            "price".clone(),
+                            "quantity".clone(),
+                        ], "auth.stripe.plans.line_items")?
+                        let price: str = required_str(item.clone(), "price")?
+                        let quantity: Option<u64> = match item.get("quantity") {
+                            .None => Option.None,
+                            .Some(_) => Option.Some(opt_u64(item, "quantity", 1u64)?),
+                        }
+                        out.push(bloody_auth.StripePlanLineItem {
+                            price: price,
+                            quantity: quantity,
+                        })
+                    },
+                    _ => fail invalid_config("auth.stripe.plans.line_items entries must be tables"),
+                }
+            }
+            out
+        },
+        .Some(_) => fail invalid_config("auth.stripe.plans.line_items must be an array"),
+    }
+}
+
+priv fn parse_stripe_plans(
+    table: toml.Value,
+) -> Vec<bloody_auth.StripePlanConfig> fails { HostError } {
+    let out: Vec<bloody_auth.StripePlanConfig> = Vec.new<bloody_auth.StripePlanConfig>()
+    match table.get("plans") {
+        .None => out,
+        .Some(.Array { items }) => {
+            for item in items {
+                match item {
+                    .Table { .. } => {
+                        check_keys(item.clone(), [
+                            "name".clone(),
+                            "price_id".clone(),
+                            "lookup_key".clone(),
+                            "annual_discount_price_id".clone(),
+                            "annual_discount_lookup_key".clone(),
+                            "limits_json".clone(),
+                            "group".clone(),
+                            "seat_price_id".clone(),
+                            "proration_behavior".clone(),
+                            "line_items".clone(),
+                            "free_trial_days".clone(),
+                            "on_trial_start_effects".clone(),
+                            "on_trial_end_effects".clone(),
+                            "on_trial_expired_effects".clone(),
+                        ], "auth.stripe.plans")?
+                        let name: str = required_str(item.clone(), "name")?
+                        let free_trial_days: Option<u64> = match item.get("free_trial_days") {
+                            .None => Option.None,
+                            .Some(_) => Option.Some(opt_u64(item.clone(), "free_trial_days", 0u64)?),
+                        }
+                        out.push(bloody_auth.StripePlanConfig {
+                            name: name,
+                            price_id: opt_str_option(item.clone(), "price_id".clone())?,
+                            lookup_key: opt_str_option(item.clone(), "lookup_key".clone())?,
+                            annual_discount_price_id: opt_str_option(item.clone(), "annual_discount_price_id".clone())?,
+                            annual_discount_lookup_key: opt_str_option(item.clone(), "annual_discount_lookup_key".clone())?,
+                            limits_json: opt_str_option(item.clone(), "limits_json".clone())?,
+                            group: opt_str_option(item.clone(), "group".clone())?,
+                            seat_price_id: opt_str_option(item.clone(), "seat_price_id".clone())?,
+                            proration_behavior: opt_str_option(item.clone(), "proration_behavior".clone())?,
+                            line_items: parse_stripe_plan_line_items(item.clone())?,
+                            free_trial_days: free_trial_days,
+                            on_trial_start_effects: opt_str_array(item.clone(), "on_trial_start_effects", Vec.new<str>())?,
+                            on_trial_end_effects: opt_str_array(item.clone(), "on_trial_end_effects", Vec.new<str>())?,
+                            on_trial_expired_effects: opt_str_array(item, "on_trial_expired_effects", Vec.new<str>())?,
+                        })
+                    },
+                    _ => fail invalid_config("auth.stripe.plans entries must be tables"),
+                }
+            }
+            out
+        },
+        .Some(_) => fail invalid_config("auth.stripe.plans must be an array"),
+    }
+}
+
+priv fn parse_stripe(
+    auth: toml.Value,
+    features: bloody_auth.Features,
+) -> ParsedStripe needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.StripeSettings = bloody_auth.StripeSettings.default()
+    match table_field(auth, "stripe")? {
+        .None => ParsedStripe {
+            settings: bloody_auth.StripeSettings {
+                enabled: features.stripe,
+                ..defaults.clone()
+            },
+            allow_private_ips: false,
+            trust_roots_env: "".clone(),
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "api_key_env".clone(),
+                "webhook_secret_env".clone(),
+                "api_base_url".clone(),
+                "api_base_url_env".clone(),
+                "trust_roots_env".clone(),
+                "allow_private_ips".clone(),
+                "webhook_tolerance_seconds".clone(),
+                "create_customer_on_sign_up".clone(),
+                "organization_enabled".clone(),
+                "subscription_enabled".clone(),
+                "require_email_verification".clone(),
+                "authorize_reference_mode".clone(),
+                "subscription_table".clone(),
+                "user_customer_id_column".clone(),
+                "organization_customer_id_column".clone(),
+                "plans".clone(),
+                "on_customer_create_effects".clone(),
+                "on_org_customer_create_effects".clone(),
+                "on_event_effects".clone(),
+                "on_subscription_complete_effects".clone(),
+                "on_subscription_created_effects".clone(),
+                "on_subscription_update_effects".clone(),
+                "on_subscription_cancel_effects".clone(),
+                "on_subscription_deleted_effects".clone(),
+            ], "auth.stripe")?
+            let enabled: bool = opt_bool(table.clone(), "enabled", features.stripe)?
+            if !enabled {
+                return ParsedStripe {
+                    settings: defaults,
+                    allow_private_ips: false,
+                    trust_roots_env: "".clone(),
+                }
+            }
+            let api_key_env: str = opt_str(table.clone(), "api_key_env", "STRIPE_SECRET_KEY".clone())?
+            let webhook_secret_env: str = opt_str(table.clone(), "webhook_secret_env", "STRIPE_WEBHOOK_SECRET".clone())?
+            let api_key: str = match std.sys.Env.var(api_key_env) {
+                .Some(v) => v,
+                .None => "".clone(),
+            }
+            let webhook_secret: str = match std.sys.Env.var(webhook_secret_env) {
+                .Some(v) => v,
+                .None => "".clone(),
+            }
+            let api_base_url_env: str = opt_str(table.clone(), "api_base_url_env", "".clone())?
+            let api_base_url: str = if !api_base_url_env.is_empty() {
+                match std.sys.Env.var(api_base_url_env) {
+                    .Some(v) => if v.is_empty() {
+                        defaults.api_base_url.clone()
+                    } else {
+                        v
+                    },
+                    .None => opt_str(table.clone(), "api_base_url", defaults.api_base_url.clone())?,
+                }
+            } else {
+                opt_str(table.clone(), "api_base_url", defaults.api_base_url.clone())?
+            }
+            let allow_private_ips: bool = opt_bool(table.clone(), "allow_private_ips", false)?
+            let trust_roots_env: str = opt_str(table.clone(), "trust_roots_env", "".clone())?
+            ParsedStripe {
+                settings: bloody_auth.StripeSettings {
+                    enabled: true,
+                    api_key: api_key,
+                    webhook_secret: webhook_secret,
+                    api_base_url: api_base_url,
+                    webhook_tolerance_seconds: opt_u64(table.clone(), "webhook_tolerance_seconds", defaults.webhook_tolerance_seconds)?,
+                    create_customer_on_sign_up: opt_bool(table.clone(), "create_customer_on_sign_up", defaults.create_customer_on_sign_up)?,
+                    organization_enabled: opt_bool(table.clone(), "organization_enabled", defaults.organization_enabled)?,
+                    subscription_enabled: opt_bool(table.clone(), "subscription_enabled", defaults.subscription_enabled)?,
+                    require_email_verification: opt_bool(table.clone(), "require_email_verification", defaults.require_email_verification)?,
+                    authorize_reference_mode: opt_str(table.clone(), "authorize_reference_mode", defaults.authorize_reference_mode.clone())?,
+                    subscription_table: opt_str(table.clone(), "subscription_table", defaults.subscription_table.clone())?,
+                    user_customer_id_column: opt_str(table.clone(), "user_customer_id_column", defaults.user_customer_id_column.clone())?,
+                    organization_customer_id_column: opt_str(table.clone(), "organization_customer_id_column", defaults.organization_customer_id_column.clone())?,
+                    plans: parse_stripe_plans(table.clone())?,
+                    on_customer_create_effects: opt_str_array(table.clone(), "on_customer_create_effects", Vec.new<str>())?,
+                    on_org_customer_create_effects: opt_str_array(table.clone(), "on_org_customer_create_effects", Vec.new<str>())?,
+                    on_event_effects: opt_str_array(table.clone(), "on_event_effects", Vec.new<str>())?,
+                    on_subscription_complete_effects: opt_str_array(table.clone(), "on_subscription_complete_effects", Vec.new<str>())?,
+                    on_subscription_created_effects: opt_str_array(table.clone(), "on_subscription_created_effects", Vec.new<str>())?,
+                    on_subscription_update_effects: opt_str_array(table.clone(), "on_subscription_update_effects", Vec.new<str>())?,
+                    on_subscription_cancel_effects: opt_str_array(table.clone(), "on_subscription_cancel_effects", Vec.new<str>())?,
+                    on_subscription_deleted_effects: opt_str_array(table, "on_subscription_deleted_effects", Vec.new<str>())?,
+                },
+                allow_private_ips: allow_private_ips,
+                trust_roots_env: trust_roots_env,
             }
         },
     }
@@ -8552,6 +8761,7 @@ pub fn load_settings(
         "oauth_proxy".clone(),
         "expo".clone(),
         "electron".clone(),
+        "stripe".clone(),
         "bearer".clone(),
         "one_time_token".clone(),
         "api_key".clone(),
@@ -8643,6 +8853,8 @@ pub fn load_settings(
         parse_expo(auth.clone(), features.clone())?
     let electron: bloody_auth.ElectronSettings =
         parse_electron(auth.clone(), features.clone())?
+    let parsed_stripe: ParsedStripe =
+        parse_stripe(auth.clone(), features.clone())?
     let bearer: bloody_auth.BearerSettings =
         parse_bearer(auth.clone(), features.clone())?
     let one_time_token: bloody_auth.OneTimeTokenSettings =
@@ -8707,7 +8919,7 @@ pub fn load_settings(
     let id_generator: Option<bloody_auth.ConfiguredIdGenerator> =
         parse_configured_id_generator(auth.clone())?
     let models: Vec<bloody_auth.ModelConfig> =
-        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone(), admin.clone(), username.clone(), last_login_method.clone())?
+        parse_models(auth.clone(), features.clone(), two_factor.table.clone(), organization.clone(), admin.clone(), username.clone(), last_login_method.clone(), parsed_stripe.settings.clone())?
 
     let defaults_limits: bloody_auth.Limits = bloody_auth.Limits.default()
     let max_body_bytes: u64 = opt_u64(auth, "max_body_bytes", defaults_limits.max_body_bytes)?
@@ -8882,6 +9094,7 @@ pub fn load_settings(
         oauth_proxy: oauth_proxy,
         expo: expo,
         electron: electron,
+        stripe: parsed_stripe.settings.clone(),
         bearer: bearer,
         one_time_token: one_time_token,
         api_key: api_key,
@@ -8915,8 +9128,37 @@ pub fn load_settings(
     }
     let delivery_runtime: bloody_auth.DeliveryRuntime =
         resolve_delivery_runtime(delivery_settings)?
-    let oauth_runtime: bloody_auth.OAuthRuntime =
+    let mut_oauth_runtime: bloody_auth.OAuthRuntime =
         resolve_oauth_runtime(parsed_oauth)?
+    if parsed_stripe.allow_private_ips {
+        mut_oauth_runtime.allow_private_ips = true
+    }
+    if !parsed_stripe.trust_roots_env.is_empty() {
+        let roots_path: str = resolve_env_required(
+            parsed_stripe.trust_roots_env.clone(),
+            "missing_stripe_trust_roots",
+        )?
+        let loaded_stripe_pem: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.read_regular_bounded(roots_path, 1_048_576u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let stripe_pem: Vec<u8> = match loaded_stripe_pem {
+            .Ok(bytes) => bytes.into_vec(),
+            .Err(_) => fail HostError.new(
+                "stripe_trust_roots_unreadable",
+                "stripe trust roots file could not be read",
+            ),
+        }
+        if mut_oauth_runtime.trust_roots_pem.len() > 0u64 && stripe_pem.len() > 0u64 {
+            mut_oauth_runtime.trust_roots_pem.push(10u8)
+        }
+        let mut_si: u64 = 0u64
+        while mut_si < stripe_pem.len() {
+            mut_oauth_runtime.trust_roots_pem.push(stripe_pem[mut_si])
+            mut_si += 1u64
+        }
+    }
 
     Settings {
         config: config,
@@ -8927,6 +9169,6 @@ pub fn load_settings(
         pool: pool,
         database_url: database_url,
         delivery: delivery_runtime,
-        oauth: oauth_runtime,
+        oauth: mut_oauth_runtime,
     }
 }

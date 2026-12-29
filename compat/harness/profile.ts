@@ -1231,6 +1231,83 @@ export type ProfileElectronConfig = {
   clientID?: string;
 };
 
+export type ProfileStripePlanLineItem = {
+  price: string;
+  quantity?: number;
+};
+
+export type ProfileStripePlanConfig = {
+  name: string;
+  priceId?: string;
+  lookupKey?: string;
+  annualDiscountPriceId?: string;
+  annualDiscountLookupKey?: string;
+  limits?: Record<string, unknown>;
+  group?: string;
+  seatPriceId?: string;
+  prorationBehavior?: "create_prorations" | "always_invoice" | "none";
+  lineItems?: ProfileStripePlanLineItem[];
+  freeTrial?: {
+    days: number;
+    onTrialStartEffects?: string[];
+    onTrialEndEffects?: string[];
+    onTrialExpiredEffects?: string[];
+  };
+};
+
+export type ProfileStripeAuthorizeMode =
+  | "none"
+  | "org_owner_admin"
+  | "org_owner"
+  | "org_member"
+  | "allow_all"
+  | "deny_all";
+
+export type ProfileStripeSchemaConfig = {
+  subscription?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+  user?: {
+    fields?: {
+      stripeCustomerId?: string;
+    };
+  };
+  organization?: {
+    fields?: {
+      stripeCustomerId?: string;
+    };
+  };
+};
+
+export type ProfileStripeConfig = {
+  apiKeyEnv: string;
+  webhookSecretEnv: string;
+  apiBaseUrlEnv?: string;
+  trustRootsEnv?: string;
+  allowPrivateIps?: boolean;
+  webhookToleranceSeconds?: number;
+  createCustomerOnSignUp?: boolean;
+  organization?: {
+    enabled: boolean;
+    onCustomerCreateEffects?: string[];
+  };
+  subscription?: {
+    enabled: boolean;
+    requireEmailVerification?: boolean;
+    authorizeReferenceMode?: ProfileStripeAuthorizeMode;
+    plans?: ProfileStripePlanConfig[];
+    onSubscriptionCompleteEffects?: string[];
+    onSubscriptionCreatedEffects?: string[];
+    onSubscriptionUpdateEffects?: string[];
+    onSubscriptionCancelEffects?: string[];
+    onSubscriptionDeletedEffects?: string[];
+  };
+  onCustomerCreateEffects?: string[];
+  onEventEffects?: string[];
+  schema?: ProfileStripeSchemaConfig;
+};
+
 export type Profile = {
   id: string;
   proxyHost?: "127.0.0.1" | "localhost";
@@ -1247,6 +1324,7 @@ export type Profile = {
   oauthProxy?: ProfileOAuthProxyConfig;
   expo?: ProfileExpoConfig;
   electron?: ProfileElectronConfig;
+  stripe?: ProfileStripeConfig;
   bearer?: ProfileBearerConfig;
   oneTimeToken?: ProfileOneTimeTokenConfig;
   apiKey?: ProfileApiKeyConfig;
@@ -1311,6 +1389,7 @@ const PROFILE_KEYS = new Set([
   "oauthProxy",
   "expo",
   "electron",
+  "stripe",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -1356,6 +1435,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "oauthProxy",
   "expo",
   "electron",
+  "stripe",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -2942,6 +3022,397 @@ export function parseElectronConfig(value: unknown): ProfileElectronConfig {
       throw new TypeError("electron.clientID must be a cookie name token");
     }
     config.clientID = clientID;
+  }
+  return config;
+}
+
+const STRIPE_PRORATION_BEHAVIORS = new Set([
+  "create_prorations",
+  "always_invoice",
+  "none",
+]);
+
+const STRIPE_AUTHORIZE_MODES = new Set<ProfileStripeAuthorizeMode>([
+  "none",
+  "org_owner_admin",
+  "org_owner",
+  "org_member",
+  "allow_all",
+  "deny_all",
+]);
+
+function parseStripeEffectList(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an array of strings`);
+  }
+  return value.map((item, idx) =>
+    profileOptionText(item, `${label}[${idx}]`, 128),
+  );
+}
+
+function parseStripePlanConfig(
+  value: unknown,
+  label: string,
+): ProfileStripePlanConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "name",
+      "priceId",
+      "lookupKey",
+      "annualDiscountPriceId",
+      "annualDiscountLookupKey",
+      "limits",
+      "group",
+      "seatPriceId",
+      "prorationBehavior",
+      "lineItems",
+      "freeTrial",
+    ]),
+    label,
+  );
+  rejectCallbackValue(value, label);
+  const name = profileOptionText(value.name, `${label}.name`, 128);
+  if (!name) throw new TypeError(`${label}.name must not be empty`);
+  const plan: ProfileStripePlanConfig = { name };
+  if (value.priceId !== undefined) {
+    plan.priceId = profileOptionText(value.priceId, `${label}.priceId`, 256);
+  }
+  if (value.lookupKey !== undefined) {
+    plan.lookupKey = profileOptionText(
+      value.lookupKey,
+      `${label}.lookupKey`,
+      256,
+    );
+  }
+  if (value.annualDiscountPriceId !== undefined) {
+    plan.annualDiscountPriceId = profileOptionText(
+      value.annualDiscountPriceId,
+      `${label}.annualDiscountPriceId`,
+      256,
+    );
+  }
+  if (value.annualDiscountLookupKey !== undefined) {
+    plan.annualDiscountLookupKey = profileOptionText(
+      value.annualDiscountLookupKey,
+      `${label}.annualDiscountLookupKey`,
+      256,
+    );
+  }
+  if (value.limits !== undefined) {
+    if (!isPlainRecord(value.limits)) {
+      throw new TypeError(`${label}.limits must be a plain object`);
+    }
+    plan.limits = structuredClone(value.limits);
+  }
+  if (value.group !== undefined) {
+    plan.group = profileOptionText(value.group, `${label}.group`, 128);
+  }
+  if (value.seatPriceId !== undefined) {
+    plan.seatPriceId = profileOptionText(
+      value.seatPriceId,
+      `${label}.seatPriceId`,
+      256,
+    );
+  }
+  if (value.prorationBehavior !== undefined) {
+    if (
+      typeof value.prorationBehavior !== "string" ||
+      !STRIPE_PRORATION_BEHAVIORS.has(value.prorationBehavior)
+    ) {
+      throw new TypeError(`${label}.prorationBehavior is invalid`);
+    }
+    plan.prorationBehavior = value.prorationBehavior as
+      | "create_prorations"
+      | "always_invoice"
+      | "none";
+  }
+  if (value.lineItems !== undefined) {
+    if (!Array.isArray(value.lineItems)) {
+      throw new TypeError(`${label}.lineItems must be an array`);
+    }
+    plan.lineItems = value.lineItems.map((item, idx) => {
+      if (!isPlainRecord(item)) {
+        throw new TypeError(`${label}.lineItems[${idx}] must be a plain object`);
+      }
+      assertKnownKeys(
+        item,
+        new Set(["price", "quantity"]),
+        `${label}.lineItems[${idx}]`,
+      );
+      const price = profileOptionText(
+        item.price,
+        `${label}.lineItems[${idx}].price`,
+        256,
+      );
+      if (!price) {
+        throw new TypeError(`${label}.lineItems[${idx}].price must not be empty`);
+      }
+      const lineItem: ProfileStripePlanLineItem = { price };
+      if (item.quantity !== undefined) {
+        lineItem.quantity = profilePositiveIntegerValue(
+          item.quantity,
+          `${label}.lineItems[${idx}].quantity`,
+        );
+      }
+      return lineItem;
+    });
+  }
+  if (value.freeTrial !== undefined) {
+    if (!isPlainRecord(value.freeTrial)) {
+      throw new TypeError(`${label}.freeTrial must be a plain object`);
+    }
+    assertKnownKeys(
+      value.freeTrial,
+      new Set([
+        "days",
+        "onTrialStartEffects",
+        "onTrialEndEffects",
+        "onTrialExpiredEffects",
+      ]),
+      `${label}.freeTrial`,
+    );
+    const days = profilePositiveIntegerValue(
+      value.freeTrial.days,
+      `${label}.freeTrial.days`,
+    );
+    const freeTrial: NonNullable<ProfileStripePlanConfig["freeTrial"]> = {
+      days,
+    };
+    if (value.freeTrial.onTrialStartEffects !== undefined) {
+      freeTrial.onTrialStartEffects = parseStripeEffectList(
+        value.freeTrial.onTrialStartEffects,
+        `${label}.freeTrial.onTrialStartEffects`,
+      );
+    }
+    if (value.freeTrial.onTrialEndEffects !== undefined) {
+      freeTrial.onTrialEndEffects = parseStripeEffectList(
+        value.freeTrial.onTrialEndEffects,
+        `${label}.freeTrial.onTrialEndEffects`,
+      );
+    }
+    if (value.freeTrial.onTrialExpiredEffects !== undefined) {
+      freeTrial.onTrialExpiredEffects = parseStripeEffectList(
+        value.freeTrial.onTrialExpiredEffects,
+        `${label}.freeTrial.onTrialExpiredEffects`,
+      );
+    }
+    plan.freeTrial = freeTrial;
+  }
+  return plan;
+}
+
+export function parseStripeConfig(value: unknown): ProfileStripeConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile stripe must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "apiKeyEnv",
+      "webhookSecretEnv",
+      "apiBaseUrlEnv",
+      "trustRootsEnv",
+      "allowPrivateIps",
+      "webhookToleranceSeconds",
+      "createCustomerOnSignUp",
+      "organization",
+      "subscription",
+      "onCustomerCreateEffects",
+      "onEventEffects",
+      "schema",
+    ]),
+    "stripe",
+  );
+  rejectCallbackValue(value, "stripe");
+  const apiKeyEnv = profileOptionText(value.apiKeyEnv, "stripe.apiKeyEnv", 128);
+  const webhookSecretEnv = profileOptionText(
+    value.webhookSecretEnv,
+    "stripe.webhookSecretEnv",
+    128,
+  );
+  if (!apiKeyEnv) throw new TypeError("stripe.apiKeyEnv must not be empty");
+  if (!webhookSecretEnv) {
+    throw new TypeError("stripe.webhookSecretEnv must not be empty");
+  }
+  const config: ProfileStripeConfig = {
+    apiKeyEnv,
+    webhookSecretEnv,
+  };
+  if (value.apiBaseUrlEnv !== undefined) {
+    config.apiBaseUrlEnv = profileOptionText(
+      value.apiBaseUrlEnv,
+      "stripe.apiBaseUrlEnv",
+      128,
+    );
+  }
+  if (value.trustRootsEnv !== undefined) {
+    config.trustRootsEnv = profileOptionText(
+      value.trustRootsEnv,
+      "stripe.trustRootsEnv",
+      128,
+    );
+  }
+  if (value.allowPrivateIps !== undefined) {
+    if (typeof value.allowPrivateIps !== "boolean") {
+      throw new TypeError("stripe.allowPrivateIps must be a boolean");
+    }
+    config.allowPrivateIps = value.allowPrivateIps;
+  }
+  if (value.webhookToleranceSeconds !== undefined) {
+    const tol = profileNonNegativeInteger(
+      value.webhookToleranceSeconds,
+      "stripe.webhookToleranceSeconds",
+    );
+    if (tol > 86_400) {
+      throw new TypeError(
+        "stripe.webhookToleranceSeconds must be at most 86400",
+      );
+    }
+    config.webhookToleranceSeconds = tol;
+  }
+  if (value.createCustomerOnSignUp !== undefined) {
+    if (typeof value.createCustomerOnSignUp !== "boolean") {
+      throw new TypeError("stripe.createCustomerOnSignUp must be a boolean");
+    }
+    config.createCustomerOnSignUp = value.createCustomerOnSignUp;
+  }
+  if (value.organization !== undefined) {
+    if (!isPlainRecord(value.organization)) {
+      throw new TypeError("stripe.organization must be a plain object");
+    }
+    assertKnownKeys(
+      value.organization,
+      new Set(["enabled", "onCustomerCreateEffects"]),
+      "stripe.organization",
+    );
+    if (typeof value.organization.enabled !== "boolean") {
+      throw new TypeError("stripe.organization.enabled must be a boolean");
+    }
+    config.organization = {
+      enabled: value.organization.enabled,
+      ...(value.organization.onCustomerCreateEffects !== undefined
+        ? {
+            onCustomerCreateEffects: parseStripeEffectList(
+              value.organization.onCustomerCreateEffects,
+              "stripe.organization.onCustomerCreateEffects",
+            ),
+          }
+        : {}),
+    };
+  }
+  if (value.subscription !== undefined) {
+    if (!isPlainRecord(value.subscription)) {
+      throw new TypeError("stripe.subscription must be a plain object");
+    }
+    assertKnownKeys(
+      value.subscription,
+      new Set([
+        "enabled",
+        "requireEmailVerification",
+        "authorizeReferenceMode",
+        "plans",
+        "onSubscriptionCompleteEffects",
+        "onSubscriptionCreatedEffects",
+        "onSubscriptionUpdateEffects",
+        "onSubscriptionCancelEffects",
+        "onSubscriptionDeletedEffects",
+      ]),
+      "stripe.subscription",
+    );
+    if (typeof value.subscription.enabled !== "boolean") {
+      throw new TypeError("stripe.subscription.enabled must be a boolean");
+    }
+    const sub: NonNullable<ProfileStripeConfig["subscription"]> = {
+      enabled: value.subscription.enabled,
+    };
+    if (value.subscription.requireEmailVerification !== undefined) {
+      if (typeof value.subscription.requireEmailVerification !== "boolean") {
+        throw new TypeError(
+          "stripe.subscription.requireEmailVerification must be a boolean",
+        );
+      }
+      sub.requireEmailVerification = value.subscription.requireEmailVerification;
+    }
+    if (value.subscription.authorizeReferenceMode !== undefined) {
+      if (
+        typeof value.subscription.authorizeReferenceMode !== "string" ||
+        !STRIPE_AUTHORIZE_MODES.has(
+          value.subscription.authorizeReferenceMode as ProfileStripeAuthorizeMode,
+        )
+      ) {
+        throw new TypeError(
+          "stripe.subscription.authorizeReferenceMode is invalid",
+        );
+      }
+      sub.authorizeReferenceMode = value.subscription
+        .authorizeReferenceMode as ProfileStripeAuthorizeMode;
+    }
+    if (value.subscription.plans !== undefined) {
+      if (!Array.isArray(value.subscription.plans)) {
+        throw new TypeError("stripe.subscription.plans must be an array");
+      }
+      sub.plans = value.subscription.plans.map((p, idx) =>
+        parseStripePlanConfig(p, `stripe.subscription.plans[${idx}]`),
+      );
+    }
+    if (value.subscription.onSubscriptionCompleteEffects !== undefined) {
+      sub.onSubscriptionCompleteEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionCompleteEffects,
+        "stripe.subscription.onSubscriptionCompleteEffects",
+      );
+    }
+    if (value.subscription.onSubscriptionCreatedEffects !== undefined) {
+      sub.onSubscriptionCreatedEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionCreatedEffects,
+        "stripe.subscription.onSubscriptionCreatedEffects",
+      );
+    }
+    if (value.subscription.onSubscriptionUpdateEffects !== undefined) {
+      sub.onSubscriptionUpdateEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionUpdateEffects,
+        "stripe.subscription.onSubscriptionUpdateEffects",
+      );
+    }
+    if (value.subscription.onSubscriptionCancelEffects !== undefined) {
+      sub.onSubscriptionCancelEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionCancelEffects,
+        "stripe.subscription.onSubscriptionCancelEffects",
+      );
+    }
+    if (value.subscription.onSubscriptionDeletedEffects !== undefined) {
+      sub.onSubscriptionDeletedEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionDeletedEffects,
+        "stripe.subscription.onSubscriptionDeletedEffects",
+      );
+    }
+    config.subscription = sub;
+  }
+  if (value.onCustomerCreateEffects !== undefined) {
+    config.onCustomerCreateEffects = parseStripeEffectList(
+      value.onCustomerCreateEffects,
+      "stripe.onCustomerCreateEffects",
+    );
+  }
+  if (value.onEventEffects !== undefined) {
+    config.onEventEffects = parseStripeEffectList(
+      value.onEventEffects,
+      "stripe.onEventEffects",
+    );
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("stripe.schema must be a plain object");
+    }
+    assertKnownKeys(
+      value.schema,
+      new Set(["subscription", "user", "organization"]),
+      "stripe.schema",
+    );
+    config.schema = structuredClone(value.schema) as ProfileStripeSchemaConfig;
   }
   return config;
 }
@@ -11984,6 +12455,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.electron !== undefined) {
     reference.electron = parseElectronConfig(profile.electron);
   }
+  if (profile.stripe !== undefined) {
+    reference.stripe = parseStripeConfig(profile.stripe);
+  }
   if (profile.bearer !== undefined) {
     reference.bearer = parseBearerConfig(profile.bearer);
   }
@@ -12091,6 +12565,7 @@ export function validateReferenceProfile(
   if (value.oauthProxy !== undefined) parseOAuthProxyConfig(value.oauthProxy);
   if (value.expo !== undefined) parseExpoConfig(value.expo);
   if (value.electron !== undefined) parseElectronConfig(value.electron);
+  if (value.stripe !== undefined) parseStripeConfig(value.stripe);
   if (value.bearer !== undefined) parseBearerConfig(value.bearer);
   if (value.oneTimeToken !== undefined) {
     parseOneTimeTokenConfig(value.oneTimeToken);

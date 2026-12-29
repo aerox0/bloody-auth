@@ -1,0 +1,350 @@
+namespace bloody_auth
+
+priv fn stripe_test_config(subscription_enabled: bool, org_enabled: bool) -> Config {
+    let base: Config = Config.default()
+    let secret: str = "01234567890123456789012345678901".clone()
+    let keys: KeyRing = KeyRing.single(secret.clone())
+    let cookies: CookieSettings = CookieSettings {
+        secret: secret,
+        ..base.cookies
+    }
+    let plans: Vec<StripePlanConfig> = [
+        StripePlanConfig {
+            name: "Starter".clone(),
+            price_id: Option.Some("price_starter_monthly".clone()),
+            lookup_key: Option.Some("starter_monthly".clone()),
+            annual_discount_price_id: Option.Some("price_starter_annual".clone()),
+            annual_discount_lookup_key: Option.Some("starter_annual".clone()),
+            limits_json: Option.Some("{\"projects\":5}".clone()),
+            free_trial_days: Option.Some(14u64),
+        },
+        StripePlanConfig {
+            name: "Team".clone(),
+            price_id: Option.Some("price_team_base".clone()),
+            seat_price_id: Option.Some("price_team_seat".clone()),
+            proration_behavior: Option.Some("create_prorations".clone()),
+        },
+    ]
+    let stripe_settings: StripeSettings = StripeSettings {
+        enabled: true,
+        api_key: "sk_test_unit_01".clone(),
+        webhook_secret: "whsec_unit_secret_01".clone(),
+        api_base_url: "https://api.stripe.com".clone(),
+        webhook_tolerance_seconds: 300u64,
+        create_customer_on_sign_up: true,
+        organization_enabled: org_enabled,
+        subscription_enabled: subscription_enabled,
+        require_email_verification: false,
+        authorize_reference_mode: if org_enabled {
+            "org_owner_admin".clone()
+        } else {
+            "none".clone()
+        },
+        plans: if subscription_enabled { plans } else { Vec.new<StripePlanConfig>() },
+        ..StripeSettings.default()
+    }
+    let org_settings: OrganizationSettings = if org_enabled {
+        OrganizationSettings {
+            enabled: true,
+            ..OrganizationSettings.default()
+        }
+    } else {
+        OrganizationSettings.default()
+    }
+    let features: Features = Features {
+        stripe: true,
+        organization: org_enabled,
+        ..base.features
+    }
+    let with_features: Config = Config {
+        keys: keys,
+        cookies: cookies,
+        features: features,
+        organization: org_settings,
+        stripe: stripe_settings,
+        ..base
+    }
+    let with_org: Config = if org_enabled {
+        apply_organization_models(with_features)
+    } else {
+        with_features
+    }
+    apply_stripe_models(with_org)
+}
+
+test "stripe_raw_byte_signature_verifies_exact_bytes_and_rejects_reformatted_json" {
+    let secret: str = "whsec_test_raw_bytes_01"
+    let ts: i64 = 1_700_000_000i64
+    let raw_compact: str = "{\"id\":\"evt_1\",\"object\":\"event\",\"type\":\"customer.updated\"}"
+    let raw_bytes: Vec<u8> = std.bytes.of_str(raw_compact)
+    let expected_hex: str = stripe_compute_webhook_signature("1700000000".clone(), raw_bytes.view_of(), secret.clone())
+    let sig_header: str = "t=1700000000,v1=${expected_hex}"
+
+    // Exact raw bytes verify cleanly
+    verify_stripe_signature(raw_bytes.view_of(), sig_header.clone(), secret.clone(), 300u64, ts + 10i64)?
+
+    // Multiple v1 signatures (key rotation): first wrong, second valid -> accepted
+    let rotated_header: str = "t=1700000000,v1=0000000000000000000000000000000000000000000000000000000000000000,v1=${expected_hex}"
+    verify_stripe_signature(raw_bytes.view_of(), rotated_header, secret.clone(), 300u64, ts + 10i64)?
+
+    // Reformatted JSON (changed whitespace under original signature) MUST fail
+    let reformatted: str = "{\n  \"id\": \"evt_1\",\n  \"object\": \"event\",\n  \"type\": \"customer.updated\"\n}"
+    let reformatted_bytes: Vec<u8> = std.bytes.of_str(reformatted)
+    let reformatted_outcome: Result<(), AuthError> = try {
+        verify_stripe_signature(reformatted_bytes.view_of(), sig_header.clone(), secret.clone(), 300u64, ts + 10i64)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match reformatted_outcome {
+        .Err(err) => {
+            assert err.status == 400u16
+            assert err.code == STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT
+        },
+        .Ok(_) => assert false,
+    }
+
+    // Tampered signature byte MUST fail
+    let bad_header: str = "t=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let bad_outcome: Result<(), AuthError> = try {
+        verify_stripe_signature(raw_bytes.view_of(), bad_header, secret.clone(), 300u64, ts + 10i64)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_outcome is Result.Err { .. }
+}
+
+test "stripe_webhook_signature_tolerance_and_missing_inputs" {
+    let secret: str = "whsec_tolerance_01"
+    let ts: i64 = 1_700_000_000i64
+    let raw: Vec<u8> = std.bytes.of_str("{\"id\":\"evt_2\",\"type\":\"ping\"}".clone())
+    let hex: str = stripe_compute_webhook_signature("1700000000".clone(), raw.view_of(), secret.clone())
+    let sig: str = "t=1700000000,v1=${hex}"
+
+    // At boundary (age == 300) passes; age == 301 fails
+    verify_stripe_signature(raw.view_of(), sig.clone(), secret.clone(), 300u64, ts + 300i64)?
+    let expired: Result<(), AuthError> = try {
+        verify_stripe_signature(raw.view_of(), sig.clone(), secret.clone(), 300u64, ts + 301i64)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match expired {
+        .Err(err) => {
+            assert err.status == 400u16
+            assert err.code == STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT
+        },
+        .Ok(_) => assert false,
+    }
+
+    // tolerance == 0 disables expiry check
+    verify_stripe_signature(raw.view_of(), sig.clone(), secret.clone(), 0u64, ts + 999_999i64)?
+
+    // Missing signature -> 400 STRIPE_SIGNATURE_NOT_FOUND
+    let no_sig: Result<(), AuthError> = try {
+        verify_stripe_signature(raw.view_of(), "".clone(), secret.clone(), 300u64, ts)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match no_sig {
+        .Err(err) => {
+            assert err.status == 400u16
+            assert err.code == STRIPE_ERR_SIGNATURE_NOT_FOUND
+        },
+        .Ok(_) => assert false,
+    }
+
+    // Missing webhook secret -> 500 STRIPE_WEBHOOK_SECRET_NOT_FOUND
+    let no_secret: Result<(), AuthError> = try {
+        verify_stripe_signature(raw.view_of(), sig, "".clone(), 300u64, ts)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match no_secret {
+        .Err(err) => {
+            assert err.status == 500u16
+            assert err.code == STRIPE_ERR_WEBHOOK_SECRET_NOT_FOUND
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "stripe_plan_lookup_item_resolution_seats_and_search_escape" {
+    let config: Config = stripe_test_config(true, true)
+    assert stripe_escape_search_value("a\"b\\c".clone()) == "a\\\"b\\\\c"
+
+    // Case-insensitive plan lookup
+    match stripe_find_plan_by_name(config.clone(), "STARTER".clone()) {
+        .Some(p) => assert p.price_id == Option.Some("price_starter_monthly".clone()),
+        .None => assert false,
+    }
+    assert stripe_find_plan_by_name(config.clone(), "missing".clone()) is Option.None
+
+    // Multi-item subscription resolves base plan + seat quantity
+    let sub_json: std.json.Value = std.json.Value.parse(
+        "{\"id\":\"sub_1\",\"status\":\"active\",\"items\":{\"data\":[{\"id\":\"si_base\",\"quantity\":1,\"price\":{\"id\":\"price_team_base\",\"recurring\":{\"interval\":\"month\"}}},{\"id\":\"si_seat\",\"quantity\":7,\"price\":{\"id\":\"price_team_seat\",\"recurring\":{\"interval\":\"month\"}}}]}}".clone(),
+    )?
+    match stripe_resolve_plan_item(config, sub_json.clone()) {
+        .Some((item, .Some(plan))) => {
+            assert plan.name == "Team"
+            assert stripe_resolve_quantity(sub_json, item, plan.seat_price_id) == 7i64
+        },
+        _ => assert false,
+    }
+}
+
+test "stripe_feature_conditional_routes_and_config_validation" {
+    // Full subscriptions enabled: 7 operations (1 webhook + 6 subscription routes)
+    let full_cfg: Config = stripe_test_config(true, false)
+    validate_config(full_cfg.clone())?
+    let _ = configure(full_cfg.clone())?
+    let full_feat: Feature = stripe_feature(full_cfg)?
+    assert full_feat.operations.len() == 7u64
+
+    // Subscriptions disabled: ONLY stripeWebhook mounted (no 6 subscription routes)
+    let no_sub_cfg: Config = stripe_test_config(false, false)
+    validate_config(no_sub_cfg.clone())?
+    let _ = configure(no_sub_cfg.clone())?
+    let no_sub_feat: Feature = stripe_feature(no_sub_cfg)?
+    assert no_sub_feat.operations.len() == 1u64
+    assert no_sub_feat.operations[0u64].id == "stripeWebhook"
+
+    // Organization enabled requires organization feature
+    let org_cfg: Config = stripe_test_config(true, true)
+    validate_config(org_cfg.clone())?
+    let _ = configure(org_cfg)?
+
+    let bad_org_cfg: Config = Config {
+        features: Features {
+            organization: false,
+            ..stripe_test_config(true, true).features
+        },
+        ..stripe_test_config(true, true)
+    }
+    let bad_org_res: Result<(), AuthError> = try {
+        validate_config(bad_org_cfg)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_org_res is Result.Err { .. }
+
+    // Non-HTTPS api_base_url rejected
+    let bad_url_base: Config = stripe_test_config(false, false)
+    let bad_url_cfg: Config = Config {
+        stripe: StripeSettings {
+            api_base_url: "http://api.stripe.com".clone(),
+            ..bad_url_base.stripe.clone()
+        },
+        ..bad_url_base
+    }
+    let bad_url_res: Result<(), AuthError> = try {
+        validate_config(bad_url_cfg)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_url_res is Result.Err { .. }
+}
+
+priv layer StripeNoTouchDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        assert false
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } {
+        assert false
+        fail sql.Error.Internal
+    }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        assert false
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        assert false
+        fail sql.Error.Internal
+    }
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        assert false
+        fail sql.Error.Internal
+    }
+}
+
+test "stripe_accept_event_rejects_bad_json_and_v2_thin_events_after_valid_sig" {
+    let config: Config = stripe_test_config(true, false)
+    let secret: str = config.stripe.webhook_secret.clone()
+    let now_sec_str: str = "0".clone()
+
+    // Valid signature over malformed JSON MUST fail 400 FAILED_TO_CONSTRUCT_STRIPE_EVENT with zero DB touches
+    let bad_json: Vec<u8> = std.bytes.of_str("{not-valid-json".clone())
+    let bad_json_sig: str = "t=${now_sec_str},v1=${stripe_compute_webhook_signature(now_sec_str.clone(), bad_json.view_of(), secret.clone())}"
+    let bad_json_res: Result<Reply, AuthError> = provide {
+        StripeNoTouchDb,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        EmailServices.None,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        try {
+            Result.Ok(accept_event(config.clone(), bad_json.view_of(), Option.Some(bad_json_sig))?)
+        } catch {
+            err => Result.Err(err),
+        }
+    }
+    match bad_json_res {
+        .Err(err) => {
+            assert err.status == 400u16
+            assert err.code == STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT
+        },
+        .Ok(_) => assert false,
+    }
+
+    // Valid signature over v2.core.event MUST fail 400 FAILED_TO_CONSTRUCT_STRIPE_EVENT with zero DB touches
+    let thin_raw: Vec<u8> = std.bytes.of_str("{\"id\":\"evt_thin\",\"object\":\"v2.core.event\",\"type\":\"v2.billing\"}".clone())
+    let thin_sig: str = "t=${now_sec_str},v1=${stripe_compute_webhook_signature(now_sec_str.clone(), thin_raw.view_of(), secret.clone())}"
+    let thin_res: Result<Reply, AuthError> = provide {
+        StripeNoTouchDb,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        EmailServices.None,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        try {
+            Result.Ok(accept_event(config.clone(), thin_raw.view_of(), Option.Some(thin_sig))?)
+        } catch {
+            err => Result.Err(err),
+        }
+    }
+    match thin_res {
+        .Err(err) => {
+            assert err.status == 400u16
+            assert err.code == STRIPE_ERR_FAILED_TO_CONSTRUCT_EVENT
+        },
+        .Ok(_) => assert false,
+    }
+
+    // Unknown event type with valid signature succeeds 200 without touching DB
+    let unknown_raw: Vec<u8> = std.bytes.of_str("{\"id\":\"evt_unk\",\"object\":\"event\",\"type\":\"invoice.paid\",\"data\":{\"object\":{}}}".clone())
+    let unknown_sig: str = "t=${now_sec_str},v1=${stripe_compute_webhook_signature(now_sec_str, unknown_raw.view_of(), secret)}"
+    let unknown_reply: Reply = provide {
+        StripeNoTouchDb,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        EmailServices.None,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        accept_event(config, unknown_raw.view_of(), Option.Some(unknown_sig))?
+    }
+    assert unknown_reply.status == 200u16
+    assert (std.bytes.to_str(unknown_reply.body.view_of()) ?? "") == "{\"success\":true}"
+}

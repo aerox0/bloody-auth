@@ -570,6 +570,88 @@ pub fn ElectronSettings.default() -> ElectronSettings {
     }
 }
 
+pub const DEFAULT_STRIPE_API_BASE_URL: str = "https://api.stripe.com"
+pub const DEFAULT_STRIPE_WEBHOOK_TOLERANCE_SECONDS: u64 = 300u64
+pub const MAX_STRIPE_WEBHOOK_TOLERANCE_SECONDS: u64 = 86_400u64
+
+@derive(Eq)
+pub struct StripePlanLineItem {
+    pub price: str,
+    pub quantity: Option<u64> = Option.None,
+}
+
+@derive(Eq)
+pub struct StripePlanConfig {
+    pub name: str,
+    pub price_id: Option<str> = Option.None,
+    pub lookup_key: Option<str> = Option.None,
+    pub annual_discount_price_id: Option<str> = Option.None,
+    pub annual_discount_lookup_key: Option<str> = Option.None,
+    pub limits_json: Option<str> = Option.None,
+    pub group: Option<str> = Option.None,
+    pub seat_price_id: Option<str> = Option.None,
+    pub proration_behavior: Option<str> = Option.None,
+    pub line_items: Vec<StripePlanLineItem> = Vec.new<StripePlanLineItem>(),
+    pub free_trial_days: Option<u64> = Option.None,
+    pub on_trial_start_effects: Vec<str> = Vec.new<str>(),
+    pub on_trial_end_effects: Vec<str> = Vec.new<str>(),
+    pub on_trial_expired_effects: Vec<str> = Vec.new<str>(),
+}
+
+/// Matched `@better-auth/stripe` plugin options.
+@derive(Eq)
+pub struct StripeSettings {
+    pub enabled: bool,
+    pub api_key: str,
+    pub webhook_secret: str,
+    pub api_base_url: str,
+    pub webhook_tolerance_seconds: u64,
+    pub create_customer_on_sign_up: bool,
+    pub organization_enabled: bool,
+    pub subscription_enabled: bool,
+    pub require_email_verification: bool,
+    pub authorize_reference_mode: str,
+    pub subscription_table: str,
+    pub user_customer_id_column: str,
+    pub organization_customer_id_column: str,
+    pub plans: Vec<StripePlanConfig>,
+    pub on_customer_create_effects: Vec<str>,
+    pub on_org_customer_create_effects: Vec<str>,
+    pub on_event_effects: Vec<str>,
+    pub on_subscription_complete_effects: Vec<str>,
+    pub on_subscription_created_effects: Vec<str>,
+    pub on_subscription_update_effects: Vec<str>,
+    pub on_subscription_cancel_effects: Vec<str>,
+    pub on_subscription_deleted_effects: Vec<str>,
+}
+
+pub fn StripeSettings.default() -> StripeSettings {
+    StripeSettings {
+        enabled: false,
+        api_key: "".clone(),
+        webhook_secret: "".clone(),
+        api_base_url: DEFAULT_STRIPE_API_BASE_URL.clone(),
+        webhook_tolerance_seconds: DEFAULT_STRIPE_WEBHOOK_TOLERANCE_SECONDS,
+        create_customer_on_sign_up: false,
+        organization_enabled: false,
+        subscription_enabled: false,
+        require_email_verification: false,
+        authorize_reference_mode: "none".clone(),
+        subscription_table: "subscription".clone(),
+        user_customer_id_column: "stripeCustomerId".clone(),
+        organization_customer_id_column: "stripeCustomerId".clone(),
+        plans: Vec.new<StripePlanConfig>(),
+        on_customer_create_effects: Vec.new<str>(),
+        on_org_customer_create_effects: Vec.new<str>(),
+        on_event_effects: Vec.new<str>(),
+        on_subscription_complete_effects: Vec.new<str>(),
+        on_subscription_created_effects: Vec.new<str>(),
+        on_subscription_update_effects: Vec.new<str>(),
+        on_subscription_cancel_effects: Vec.new<str>(),
+        on_subscription_deleted_effects: Vec.new<str>(),
+    }
+}
+
 /// Matched `oauthProxy` plugin options. `secret` is a dedicated key ring for
 /// purpose encryption; `None` uses the main key ring. `vendor_url` is the
 /// resolved hosting-provider base URL (validated as a parseable URL, matching
@@ -916,6 +998,7 @@ pub struct Features {
     pub oauth_proxy: bool = false,
     pub expo: bool = false,
     pub electron: bool = false,
+    pub stripe: bool = false,
     pub bearer: bool = false,
     pub one_time_token: bool = false,
     pub api_key: bool = false,
@@ -3995,6 +4078,136 @@ pub fn apply_organization_models(config: Config) -> Config {
     }
 }
 
+/// Additional `stripeCustomerId` field contributed by `@better-auth/stripe` to
+/// `user` (always when Stripe is enabled) and `organization` (when
+/// `stripe.organization.enabled` is true). Server-owned (`input: false`).
+pub fn stripe_customer_id_field(column: str) -> AdditionalField {
+    AdditionalField {
+        name: "stripeCustomerId".clone(),
+        column: column.clone(),
+        field_type: .String,
+        required: false,
+        has_default: false,
+        default_json: "".clone(),
+        input: false,
+        returned: true,
+        unique: false,
+        index: false,
+        validator: Option.None,
+        transform: Option.None,
+    }
+}
+
+pub fn stripe_subscription_model_config(table: str) -> ModelConfig {
+    ModelConfig {
+        model: "subscription".clone(),
+        table: table.clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    }
+}
+
+/// Apply Stripe model and field contributions while preserving any configured
+/// table/column mappings.
+pub fn apply_stripe_model_entries(
+    models: Vec<ModelConfig>,
+    settings: StripeSettings,
+) -> Vec<ModelConfig> {
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    let mut_user_seen: bool = false
+    let mut_org_seen: bool = false
+    let mut_sub_seen: bool = false
+    for entry in models {
+        if entry.model == "user" {
+            mut_user_seen = true
+            let fields: Vec<AdditionalField> = Vec.new<AdditionalField>()
+            let mut_have: bool = false
+            for field in entry.additional_fields {
+                if field.name == "stripeCustomerId" {
+                    mut_have = true
+                }
+                fields.push(field.clone())
+            }
+            if !mut_have {
+                fields.push(stripe_customer_id_field(
+                    settings.user_customer_id_column.clone(),
+                ))
+            }
+            out.push(ModelConfig {
+                additional_fields: fields,
+                ..entry.clone()
+            })
+        } else if entry.model == "organization" && settings.organization_enabled {
+            mut_org_seen = true
+            let fields: Vec<AdditionalField> = Vec.new<AdditionalField>()
+            let mut_have: bool = false
+            for field in entry.additional_fields {
+                if field.name == "stripeCustomerId" {
+                    mut_have = true
+                }
+                fields.push(field.clone())
+            }
+            if !mut_have {
+                fields.push(stripe_customer_id_field(
+                    settings.organization_customer_id_column.clone(),
+                ))
+            }
+            out.push(ModelConfig {
+                additional_fields: fields,
+                ..entry.clone()
+            })
+        } else if entry.model == "subscription" {
+            mut_sub_seen = true
+            if settings.subscription_enabled {
+                out.push(ModelConfig {
+                    table: if entry.table == "subscription" && !settings.subscription_table.is_empty() {
+                        settings.subscription_table.clone()
+                    } else {
+                        entry.table.clone()
+                    },
+                    ..entry.clone()
+                })
+            }
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !mut_user_seen {
+        let user_entry: ModelConfig = default_model_config("user", "user")
+        user_entry.additional_fields.push(stripe_customer_id_field(
+            settings.user_customer_id_column.clone(),
+        ))
+        out.push(user_entry)
+    }
+    if settings.organization_enabled && !mut_org_seen {
+        let org_entry: ModelConfig =
+            organization_model_config("organization".clone(), "organization".clone())
+        org_entry.additional_fields.push(stripe_customer_id_field(
+            settings.organization_customer_id_column.clone(),
+        ))
+        out.push(org_entry)
+    }
+    if settings.subscription_enabled && !mut_sub_seen {
+        out.push(stripe_subscription_model_config(
+            settings.subscription_table.clone(),
+        ))
+    }
+    out
+}
+
+pub fn apply_stripe_models(config: Config) -> Config {
+    if !config.features.stripe || !config.stripe.enabled {
+        return config.clone()
+    }
+    Config {
+        models: apply_stripe_model_entries(
+            config.models.clone(),
+            config.stripe.clone(),
+        ),
+        ..config.clone()
+    }
+}
+
 pub fn api_key_model_config(table: str) -> ModelConfig {
     ModelConfig {
         model: "apikey".clone(),
@@ -4482,6 +4695,7 @@ pub struct Config {
     pub oauth_proxy: OAuthProxySettings = OAuthProxySettings.default(),
     pub expo: ExpoSettings = ExpoSettings.default(),
     pub electron: ElectronSettings = ElectronSettings.default(),
+    pub stripe: StripeSettings = StripeSettings.default(),
     pub bearer: BearerSettings = BearerSettings.default(),
     pub one_time_token: OneTimeTokenSettings = OneTimeTokenSettings.default(),
     pub api_key: ApiKeySettings = ApiKeySettings.default(),
@@ -4588,6 +4802,7 @@ pub fn Config.default() -> Config {
         oauth_proxy: OAuthProxySettings.default(),
         expo: ExpoSettings.default(),
         electron: ElectronSettings.default(),
+        stripe: StripeSettings.default(),
         bearer: BearerSettings.default(),
         one_time_token: OneTimeTokenSettings.default(),
         api_key: ApiKeySettings.default(),
@@ -8613,6 +8828,208 @@ priv fn validate_electron(config: Config) -> () fails { AuthError } {
     }
 }
 
+priv fn stripe_ascii_lower_config(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lower)
+        i += 1u64
+    }
+    out
+}
+
+priv fn valid_stripe_authorize_mode(mode: str) -> bool {
+    mode == "none"
+        || mode == "org_owner_admin"
+        || mode == "org_owner"
+        || mode == "org_member"
+        || mode == "allow_all"
+        || mode == "deny_all"
+}
+
+priv fn valid_stripe_proration_behavior(value: str) -> bool {
+    value == "create_prorations"
+        || value == "always_invoice"
+        || value == "none"
+}
+
+priv fn validate_stripe(config: Config) -> () fails { AuthError } {
+    let settings: StripeSettings = config.stripe
+    if config.features.stripe != settings.enabled {
+        fail invalid_config()
+    }
+    let mut_user: Option<ModelConfig> = Option.None
+    let mut_org: Option<ModelConfig> = Option.None
+    let mut_sub: Option<ModelConfig> = Option.None
+    for entry in config.models.clone() {
+        if entry.model == "user" {
+            mut_user = Option.Some(entry.clone())
+        } else if entry.model == "organization" {
+            mut_org = Option.Some(entry.clone())
+        } else if entry.model == "subscription" {
+            mut_sub = Option.Some(entry.clone())
+        }
+    }
+    let mut_user_cust: Option<AdditionalField> = Option.None
+    match mut_user {
+        .Some(user_model) => {
+            for field in user_model.additional_fields {
+                if field.name == "stripeCustomerId" {
+                    mut_user_cust = Option.Some(field.clone())
+                }
+            }
+        },
+        .None => fail invalid_config(),
+    }
+    let mut_org_cust: Option<AdditionalField> = Option.None
+    match mut_org {
+        .Some(org_model) => {
+            for field in org_model.additional_fields {
+                if field.name == "stripeCustomerId" {
+                    mut_org_cust = Option.Some(field.clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    if !settings.enabled {
+        if mut_sub is Option.Some { .. }
+            || mut_user_cust is Option.Some { .. }
+            || mut_org_cust is Option.Some { .. }
+        {
+            fail invalid_config()
+        }
+        let defaults: StripeSettings = StripeSettings.default()
+        if settings.api_key != defaults.api_key
+            || settings.webhook_secret != defaults.webhook_secret
+            || settings.api_base_url != defaults.api_base_url
+            || settings.webhook_tolerance_seconds != defaults.webhook_tolerance_seconds
+            || settings.create_customer_on_sign_up != defaults.create_customer_on_sign_up
+            || settings.organization_enabled != defaults.organization_enabled
+            || settings.subscription_enabled != defaults.subscription_enabled
+            || settings.require_email_verification != defaults.require_email_verification
+            || settings.authorize_reference_mode != defaults.authorize_reference_mode
+            || settings.subscription_table != defaults.subscription_table
+            || settings.plans.len() != 0u64
+            || settings.on_customer_create_effects.len() != 0u64
+            || settings.on_org_customer_create_effects.len() != 0u64
+            || settings.on_event_effects.len() != 0u64
+            || settings.on_subscription_complete_effects.len() != 0u64
+            || settings.on_subscription_created_effects.len() != 0u64
+            || settings.on_subscription_update_effects.len() != 0u64
+            || settings.on_subscription_cancel_effects.len() != 0u64
+            || settings.on_subscription_deleted_effects.len() != 0u64
+        {
+            fail invalid_config()
+        }
+        return
+    }
+    if settings.api_base_url.is_empty()
+        || !settings.api_base_url.starts_with("https://")
+    {
+        fail invalid_config()
+    }
+    let parsed_base: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(settings.api_base_url.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed_base {
+        .Some(_) => (),
+        .None => fail invalid_config(),
+    }
+    if settings.webhook_tolerance_seconds > MAX_STRIPE_WEBHOOK_TOLERANCE_SECONDS {
+        fail invalid_config()
+    }
+    if !valid_stripe_authorize_mode(settings.authorize_reference_mode.clone()) {
+        fail invalid_config()
+    }
+    if !valid_effect_names(settings.on_customer_create_effects.clone())
+        || !valid_effect_names(settings.on_org_customer_create_effects.clone())
+        || !valid_effect_names(settings.on_event_effects.clone())
+        || !valid_effect_names(settings.on_subscription_complete_effects.clone())
+        || !valid_effect_names(settings.on_subscription_created_effects.clone())
+        || !valid_effect_names(settings.on_subscription_update_effects.clone())
+        || !valid_effect_names(settings.on_subscription_cancel_effects.clone())
+        || !valid_effect_names(settings.on_subscription_deleted_effects.clone())
+    {
+        fail invalid_config()
+    }
+    match mut_user_cust {
+        .Some(field) => if !(field.field_type is FieldType.String) || field.input {
+            fail invalid_config()
+        },
+        .None => fail invalid_config(),
+    }
+    if settings.organization_enabled {
+        if !config.features.organization {
+            fail invalid_config()
+        }
+        match mut_org_cust {
+            .Some(field) => if !(field.field_type is FieldType.String) || field.input {
+                fail invalid_config()
+            },
+            .None => fail invalid_config(),
+        }
+    } else if mut_org_cust is Option.Some { .. } {
+        fail invalid_config()
+    }
+    if !settings.subscription_enabled {
+        if mut_sub is Option.Some { .. } {
+            fail invalid_config()
+        }
+        return
+    }
+    match mut_sub {
+        .Some(_) => (),
+        .None => fail invalid_config(),
+    }
+    let seen_plans: Vec<str> = Vec.new<str>()
+    for plan in settings.plans {
+        let lower_name: str = stripe_ascii_lower_config(plan.name.trim().clone())
+        if lower_name.is_empty() || seen_plans.contains(lower_name.clone()) {
+            fail invalid_config()
+        }
+        seen_plans.push(lower_name)
+        match plan.proration_behavior.clone() {
+            .Some(pb) => if !valid_stripe_proration_behavior(pb) {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match plan.free_trial_days {
+            .Some(days) => if days == 0u64 {
+                fail invalid_config()
+            },
+            .None => (),
+        }
+        match plan.limits_json.clone() {
+            .Some(limits_text) => {
+                let valid_limits: bool = try {
+                    match std.json.Value.parse(limits_text)? {
+                        .Object { .. } => true,
+                        _ => false,
+                    }
+                } catch {
+                    _ => false,
+                }
+                if !valid_limits {
+                    fail invalid_config()
+                }
+            },
+            .None => (),
+        }
+        if !valid_effect_names(plan.on_trial_start_effects.clone())
+            || !valid_effect_names(plan.on_trial_end_effects.clone())
+            || !valid_effect_names(plan.on_trial_expired_effects.clone())
+        {
+            fail invalid_config()
+        }
+    }
+}
+
 priv fn validate_one_time_token(config: Config) -> () fails { AuthError } {
     let settings: OneTimeTokenSettings = config.one_time_token
     if config.features.one_time_token != settings.enabled {
@@ -10400,6 +10817,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     validate_oauth_proxy(config.clone())?
     validate_expo(config.clone())?
     validate_electron(config.clone())?
+    validate_stripe(config.clone())?
     validate_bearer(config.clone())?
     validate_one_time_token(config.clone())?
     validate_api_key(config.clone())?

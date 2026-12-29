@@ -24,6 +24,7 @@ import {
   parseOAuthProxyConfig,
   parseExpoConfig,
   parseElectronConfig,
+  parseStripeConfig,
   parseBearerConfig,
   parseOneTimeTokenConfig,
   parseApiKeyConfig,
@@ -3253,6 +3254,8 @@ function hostConfigToml(
     profile.electron !== undefined
       ? parseElectronConfig(profile.electron)
       : undefined;
+  const stripeConfig =
+    profile.stripe !== undefined ? parseStripeConfig(profile.stripe) : undefined;
   const apiKeyConfig =
     profile.apiKey !== undefined ? parseApiKeyConfig(profile.apiKey) : undefined;
   const jwtConfig =
@@ -3518,6 +3521,27 @@ function hostConfigToml(
   const onApiError = hostOnApiErrorOptions(profile);
   const policy = hostPolicyOptions(profile);
   const mappings = hostModelMappings(profile);
+  if (
+    stripeConfig !== undefined &&
+    stripeConfig.subscription?.enabled === true &&
+    stripeConfig.schema?.subscription !== undefined
+  ) {
+    const subSchema = stripeConfig.schema.subscription;
+    const subFields: Array<{ canonical: string; column: string }> = [];
+    if (subSchema.fields) {
+      for (const [canonical, column] of Object.entries(subSchema.fields)) {
+        if (typeof column === "string" && column.length > 0) {
+          subFields.push({ canonical, column });
+        }
+      }
+    }
+    mappings.push({
+      model: "subscription",
+      table: subSchema.modelName ?? "subscription",
+      fields: subFields,
+      additionalFields: [],
+    });
+  }
   const verification = hostVerificationOptions(profile);
   const idOptions = hostIdGeneration(profile);
   const verificationHookLines: string[] = [];
@@ -3700,6 +3724,7 @@ function hostConfigToml(
     `oauth_proxy = ${oauthProxyEnabled ? "true" : "false"}`,
     `expo = ${expoConfig !== undefined ? "true" : "false"}`,
     `electron = ${electronConfig !== undefined ? "true" : "false"}`,
+    `stripe = ${stripeConfig !== undefined ? "true" : "false"}`,
     `bearer = ${bearerConfig !== undefined ? "true" : "false"}`,
     `one_time_token = ${oneTimeTokenConfig !== undefined ? "true" : "false"}`,
     `api_key = ${apiKeyConfig !== undefined ? "true" : "false"}`,
@@ -4213,6 +4238,109 @@ function hostConfigToml(
           `redirect_cookie_expires_in = ${electronConfig.redirectCookieExpiresIn ?? 120}`,
           `cookie_prefix = ${tomlString(electronConfig.cookiePrefix ?? "better-auth")}`,
           `client_id = ${tomlString(electronConfig.clientID ?? "electron")}`,
+        ]
+      : []),
+    ...(stripeConfig !== undefined
+      ? [
+          "",
+          "[auth.stripe]",
+          "enabled = true",
+          `api_key_env = ${tomlString(stripeConfig.apiKeyEnv)}`,
+          `webhook_secret_env = ${tomlString(stripeConfig.webhookSecretEnv)}`,
+          ...(stripeConfig.apiBaseUrlEnv !== undefined
+            ? [`api_base_url_env = ${tomlString(stripeConfig.apiBaseUrlEnv)}`]
+            : []),
+          ...(stripeConfig.trustRootsEnv !== undefined
+            ? [`trust_roots_env = ${tomlString(stripeConfig.trustRootsEnv)}`]
+            : []),
+          `allow_private_ips = ${stripeConfig.allowPrivateIps ? "true" : "false"}`,
+          `webhook_tolerance_seconds = ${stripeConfig.webhookToleranceSeconds ?? 300}`,
+          `create_customer_on_sign_up = ${stripeConfig.createCustomerOnSignUp ? "true" : "false"}`,
+          `organization_enabled = ${stripeConfig.organization?.enabled ? "true" : "false"}`,
+          `subscription_enabled = ${stripeConfig.subscription?.enabled ? "true" : "false"}`,
+          `require_email_verification = ${stripeConfig.subscription?.requireEmailVerification ? "true" : "false"}`,
+          `authorize_reference_mode = ${tomlString(stripeConfig.subscription?.authorizeReferenceMode ?? "none")}`,
+          ...(stripeConfig.schema?.subscription?.modelName !== undefined
+            ? [`subscription_table = ${tomlString(stripeConfig.schema.subscription.modelName)}`]
+            : []),
+          ...(stripeConfig.schema?.user?.fields?.stripeCustomerId !== undefined
+            ? [`user_customer_id_column = ${tomlString(stripeConfig.schema.user.fields.stripeCustomerId)}`]
+            : []),
+          ...(stripeConfig.schema?.organization?.fields?.stripeCustomerId !== undefined
+            ? [`organization_customer_id_column = ${tomlString(stripeConfig.schema.organization.fields.stripeCustomerId)}`]
+            : []),
+          ...(includeProbeFixtures && stripeConfig.onCustomerCreateEffects?.length
+            ? [`on_customer_create_effects = ${JSON.stringify(stripeConfig.onCustomerCreateEffects)}`]
+            : []),
+          ...(includeProbeFixtures && stripeConfig.organization?.onCustomerCreateEffects?.length
+            ? [`on_org_customer_create_effects = ${JSON.stringify(stripeConfig.organization.onCustomerCreateEffects)}`]
+            : []),
+          ...(includeProbeFixtures && stripeConfig.onEventEffects?.length
+            ? [`on_event_effects = ${JSON.stringify(stripeConfig.onEventEffects)}`]
+            : []),
+          ...(includeProbeFixtures && stripeConfig.subscription?.onSubscriptionCompleteEffects?.length
+            ? [`on_subscription_complete_effects = ${JSON.stringify(stripeConfig.subscription.onSubscriptionCompleteEffects)}`]
+            : []),
+          ...(includeProbeFixtures && stripeConfig.subscription?.onSubscriptionCreatedEffects?.length
+            ? [`on_subscription_created_effects = ${JSON.stringify(stripeConfig.subscription.onSubscriptionCreatedEffects)}`]
+            : []),
+          ...(includeProbeFixtures && stripeConfig.subscription?.onSubscriptionUpdateEffects?.length
+            ? [`on_subscription_update_effects = ${JSON.stringify(stripeConfig.subscription.onSubscriptionUpdateEffects)}`]
+            : []),
+          ...(includeProbeFixtures && stripeConfig.subscription?.onSubscriptionCancelEffects?.length
+            ? [`on_subscription_cancel_effects = ${JSON.stringify(stripeConfig.subscription.onSubscriptionCancelEffects)}`]
+            : []),
+          ...(includeProbeFixtures && stripeConfig.subscription?.onSubscriptionDeletedEffects?.length
+            ? [`on_subscription_deleted_effects = ${JSON.stringify(stripeConfig.subscription.onSubscriptionDeletedEffects)}`]
+            : []),
+          ...(stripeConfig.subscription?.enabled
+            ? (stripeConfig.subscription.plans ?? []).flatMap((plan) => [
+                "",
+                "[[auth.stripe.plans]]",
+                `name = ${tomlString(plan.name)}`,
+                ...(plan.priceId !== undefined
+                  ? [`price_id = ${tomlString(plan.priceId)}`]
+                  : []),
+                ...(plan.lookupKey !== undefined
+                  ? [`lookup_key = ${tomlString(plan.lookupKey)}`]
+                  : []),
+                ...(plan.annualDiscountPriceId !== undefined
+                  ? [`annual_discount_price_id = ${tomlString(plan.annualDiscountPriceId)}`]
+                  : []),
+                ...(plan.annualDiscountLookupKey !== undefined
+                  ? [`annual_discount_lookup_key = ${tomlString(plan.annualDiscountLookupKey)}`]
+                  : []),
+                ...(plan.limits !== undefined
+                  ? [`limits_json = ${tomlString(JSON.stringify(plan.limits))}`]
+                  : []),
+                ...(plan.group !== undefined
+                  ? [`group = ${tomlString(plan.group)}`]
+                  : []),
+                ...(plan.seatPriceId !== undefined
+                  ? [`seat_price_id = ${tomlString(plan.seatPriceId)}`]
+                  : []),
+                ...(plan.prorationBehavior !== undefined
+                  ? [`proration_behavior = ${tomlString(plan.prorationBehavior)}`]
+                  : []),
+                ...(plan.freeTrial?.days !== undefined
+                  ? [`free_trial_days = ${plan.freeTrial.days}`]
+                  : []),
+                ...(includeProbeFixtures && plan.freeTrial?.onTrialStartEffects?.length
+                  ? [`on_trial_start_effects = ${JSON.stringify(plan.freeTrial.onTrialStartEffects)}`]
+                  : []),
+                ...(includeProbeFixtures && plan.freeTrial?.onTrialEndEffects?.length
+                  ? [`on_trial_end_effects = ${JSON.stringify(plan.freeTrial.onTrialEndEffects)}`]
+                  : []),
+                ...(includeProbeFixtures && plan.freeTrial?.onTrialExpiredEffects?.length
+                  ? [`on_trial_expired_effects = ${JSON.stringify(plan.freeTrial.onTrialExpiredEffects)}`]
+                  : []),
+                ...(plan.lineItems ?? []).flatMap((li) => [
+                  "[[auth.stripe.plans.line_items]]",
+                  `price = ${tomlString(li.price)}`,
+                  ...(li.quantity !== undefined ? [`quantity = ${li.quantity}`] : []),
+                ]),
+              ])
+            : []),
         ]
       : []),
     ...(bearerConfig !== undefined

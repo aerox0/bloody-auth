@@ -122,6 +122,7 @@ pub struct Call {
     pub route_params: Vec<RouteParam> = Vec.new<RouteParam>(),
     pub headers: Vec<Header> = Vec.new<Header>(),
     pub emulated_session: Option<SessionContext> = Option.None,
+    pub raw_body: Vec<u8> = Vec.new<u8>(),
 }
 
 /// One operation answer: status, body bytes and ordered headers. Multiple
@@ -595,6 +596,8 @@ pub fn execute_operation(
                 expo_handle_op(op.id.clone(), call)?
             } else if electron_operation(op.id.clone()) {
                 electron_handle_op(op.id.clone(), call)?
+            } else if stripe_operation(op.id.clone()) {
+                stripe_handle_op(op.id.clone(), call)?
             } else if two_factor_operation(op.id.clone()) {
                 two_factor_handle_op(op.id.clone(), call)?
             } else if email_otp_operation(op.id.clone()) {
@@ -630,6 +633,9 @@ pub fn execute_operation(
             } else if admin_operation(op.id.clone()) {
                 admin_handle_op(op.id.clone(), call)
             } else if organization_operation(op.id.clone()) {
+                if op.id == "deleteOrganization" {
+                    stripe_before_delete_organization(call.clone())?
+                }
                 organization_handle_op(op.id.clone(), call)?
             } else if op.id == "listUserAccounts" {
                 list_accounts(call)
@@ -756,10 +762,11 @@ pub fn dispatch_handle(
         .None => {},
     }
     let allowed_types: Vec<str> = if method is http.Method.Post
-        && route_path == "/get-session"
+        && (route_path == "/get-session" || route_path == "/stripe/webhook")
     {
-        // Upstream `/get-session` declares disableBody: true, so POST bodies
-        // (including malformed/non-JSON ones) are ignored rather than rejected.
+        // Upstream `/get-session` and `/stripe/webhook` declare disableBody: true,
+        // so bodies are not pre-parsed as JSON or restricted by media type before
+        // the handler runs (and `/stripe/webhook` verifies raw bytes first).
         Vec.new<str>()
     } else {
         allowed_media_types_for_path(route_path.clone())
@@ -773,6 +780,12 @@ pub fn dispatch_handle(
     )
 
     let body_bytes: [u8] = req.body_bytes()
+    let raw_body: Vec<u8> = Vec.with_capacity<u8>(body_bytes.len())
+    let mut_bi: u64 = 0u64
+    while mut_bi < body_bytes.len() {
+        raw_body.push(body_bytes[mut_bi])
+        mut_bi += 1u64
+    }
     let input: str = std.bytes.to_str(body_bytes) ?? ""
     let query: str = std.bytes.to_str(req.query()) ?? ""
     let content_type: Option<str> = req.header("Content-Type")
@@ -821,6 +834,7 @@ pub fn dispatch_handle(
         config: auth.config.clone(),
         route_params: route_params,
         headers: request_headers_from_raw(req.rx.view_of()),
+        raw_body: raw_body,
     }
     let resolved: Option<str> = resolve_ip(call)
     match resolved {
@@ -1055,6 +1069,7 @@ pub fn dispatch_invoke(
         pending_headers: Vec.new<Header>(),
         config: auth.config.clone(),
         headers: ctx.headers.clone(),
+        raw_body: std.bytes.of_str(input.clone()),
     }
     let bearer_call: Call = bearer_before_call(auth.config.clone(), initial_call)
     let api_key_call: Call = match api_key_before_call(auth.config.clone(), bearer_call) {
