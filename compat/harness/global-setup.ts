@@ -105,9 +105,13 @@ export async function setup(): Promise<() => Promise<void>> {
     adminPool.on("error", () => {});
     const deadline = Date.now() + READY_TIMEOUT_MS;
     let lastError: unknown;
+    let serverVersion = "";
     for (;;) {
       try {
-        await adminPool.query("SELECT 1");
+        const versionRes = await adminPool.query<{ server_version: string }>(
+          "SHOW server_version",
+        );
+        serverVersion = versionRes.rows[0]?.server_version?.trim() ?? "";
         break;
       } catch (error) {
         lastError = error;
@@ -160,6 +164,7 @@ export async function setup(): Promise<() => Promise<void>> {
       containerId,
       port,
       password,
+      serverVersion,
     });
     const temporary = `${infoPath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
     await writeFile(temporary, info, { encoding: "utf8", mode: 0o600 });
