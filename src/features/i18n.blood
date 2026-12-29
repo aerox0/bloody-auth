@@ -1,0 +1,637 @@
+namespace bloody_auth
+
+/// Matched `@better-auth/i18n` feature registration. Like upstream
+/// `packages/i18n/src/index.ts`, i18n contributes no HTTP routes; it installs
+/// an error-localization after-hook that preserves HTTP status and error codes.
+pub fn i18n_feature(config: Config) -> Feature fails { AuthError } {
+    if !config.features.i18n || !config.i18n.enabled {
+        fail AuthError.new(
+            .InvalidInput,
+            500u16,
+            "invalid_config".clone(),
+            "i18n feature is not enabled".clone(),
+        )
+    }
+    if config.i18n.translations.len() == 0u64 {
+        fail AuthError.new(
+            .InvalidInput,
+            500u16,
+            "invalid_config".clone(),
+            "i18n plugin: translations object is empty. At least one locale must be provided.".clone(),
+        )
+    }
+    Feature {
+        name: "i18n".clone(),
+        hooks: [.AfterRoute],
+        ..Feature.new("i18n")
+    }
+}
+
+/// i18n defines no public HTTP endpoints; direct feature dispatch fails closed
+/// with 404.
+pub fn i18n_handle(_call: Call) -> Reply fails { AuthError } {
+    fail AuthError.new(.Unsupported, 404u16, "not_found".clone(), "not found".clone())
+}
+
+priv struct AcceptLanguageEntry {
+    pub raw: str,
+    pub base: str,
+    pub quality: u64,
+    pub order: u64,
+}
+
+/// Parse a quality value like "0.8", "1", "0.95", ".5" into 0..=10000.
+/// Non-numeric values yield 0; missing q defaults to 10000 (1.0).
+priv fn i18n_parse_quality(text: str) -> u64 {
+    let s: str = text.trim().clone()
+    if s.is_empty() {
+        return 0u64
+    }
+    let mut_i: u64 = 0u64
+    let mut_whole: u64 = 0u64
+    let mut_seen_digit: bool = false
+    while mut_i < s.len {
+        let b: u8 = s.byte(mut_i)
+        if b >= 48u8 && b <= 57u8 {
+            mut_seen_digit = true
+            if mut_whole < 1000u64 {
+                mut_whole = mut_whole * 10u64 + (b - 48u8).to_u64()
+            }
+            mut_i += 1u64
+        } else {
+            break
+        }
+    }
+    let mut_frac: u64 = 0u64
+    let mut_scale: u64 = 1000u64
+    if mut_i < s.len && s.byte(mut_i) == 46u8 {
+        mut_i += 1u64
+        while mut_i < s.len {
+            let b: u8 = s.byte(mut_i)
+            if b >= 48u8 && b <= 57u8 {
+                mut_seen_digit = true
+                if mut_scale > 0u64 {
+                    mut_frac = mut_frac + (b - 48u8).to_u64() * mut_scale
+                    mut_scale = mut_scale / 10u64
+                }
+                mut_i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if !mut_seen_digit {
+        return 0u64
+    }
+    let total: u64 = mut_whole * 10000u64 + mut_frac
+    if total > 10000u64 {
+        10000u64
+    } else {
+        total
+    }
+}
+
+priv fn i18n_base_locale(tag: str) -> str {
+    let mut_i: u64 = 0u64
+    while mut_i < tag.len {
+        let b: u8 = tag.byte(mut_i)
+        if b == 45u8 || b == 95u8 {
+            return tag[0u64..mut_i].clone()
+        }
+        mut_i += 1u64
+    }
+    tag.clone()
+}
+
+priv fn i18n_parse_accept_language_entries(header: str) -> Vec<AcceptLanguageEntry> {
+    let entries: Vec<AcceptLanguageEntry> = Vec.new<AcceptLanguageEntry>()
+    if header.trim().is_empty() {
+        return entries
+    }
+    let parts: Vec<str> = header.split(",")
+    let mut_order: u64 = 0u64
+    for part in parts {
+        let trimmed: str = part.trim().clone()
+        if trimmed.is_empty() {
+            continue
+        }
+        let segments: Vec<str> = trimmed.split(";")
+        let raw_tag: str = segments[0u64].trim().clone()
+        if raw_tag.is_empty() || raw_tag == "*" {
+            continue
+        }
+        let base_tag: str = i18n_base_locale(raw_tag.clone())
+        if base_tag.is_empty() {
+            continue
+        }
+        let mut_quality: u64 = 10000u64
+        let mut_si: u64 = 1u64
+        while mut_si < segments.len() {
+            let param: str = segments[mut_si].trim().clone()
+            let eq_opt: Option<u64> = try {
+                Option.Some(param.find("=")?)
+            } catch {
+                _ => Option.None,
+            }
+            match eq_opt {
+                .Some(eq_pos) => {
+                    let pname: str = param[0u64..eq_pos].trim().clone()
+                    if pname == "q" || pname == "Q" {
+                        let pval: str = param[eq_pos + 1u64..param.len].trim().clone()
+                        mut_quality = i18n_parse_quality(pval)
+                        break
+                    }
+                },
+                .None => (),
+            }
+            mut_si += 1u64
+        }
+        // RFC 9110 §12.4.2: a quality value of 0 means "not acceptable".
+        if mut_quality == 0u64 {
+            continue
+        }
+        entries.push(AcceptLanguageEntry {
+            raw: raw_tag,
+            base: base_tag,
+            quality: mut_quality,
+            order: mut_order,
+        })
+        mut_order += 1u64
+    }
+    // Stable descending sort by quality (ties preserve header order).
+    let mut_i: u64 = 1u64
+    while mut_i < entries.len() {
+        let current: AcceptLanguageEntry = entries[mut_i].clone()
+        let mut_j: u64 = mut_i
+        while mut_j > 0u64 && entries[mut_j - 1u64].quality < current.quality {
+            entries[mut_j] = entries[mut_j - 1u64].clone()
+            mut_j -= 1u64
+        }
+        entries[mut_j] = current
+        mut_i += 1u64
+    }
+    entries
+}
+
+/// Parse an `Accept-Language` header into base language tags sorted stably by
+/// descending `q=` weight (matching `packages/i18n/src/index.ts`).
+pub fn i18n_parse_accept_language(header: str) -> Vec<str> {
+    let entries: Vec<AcceptLanguageEntry> = i18n_parse_accept_language_entries(header)
+    let out: Vec<str> = Vec.with_capacity<str>(entries.len())
+    for entry in entries {
+        out.push(entry.base.clone())
+    }
+    out
+}
+
+priv fn i18n_match_available(
+    settings: I18nSettings,
+    candidate: str,
+) -> Option<str> {
+    if candidate.is_empty() {
+        return Option.None
+    }
+    for table in settings.translations {
+        if table.locale == candidate {
+            return Option.Some(table.locale.clone())
+        }
+    }
+    for table in settings.translations {
+        if table.locale.eq_ignore_ascii_case(candidate.clone()) {
+            return Option.Some(table.locale.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn i18n_match_accept_language(
+    settings: I18nSettings,
+    header: str,
+) -> Option<str> {
+    let entries: Vec<AcceptLanguageEntry> = i18n_parse_accept_language_entries(header)
+    for entry in entries {
+        match i18n_match_available(settings.clone(), entry.raw.clone()) {
+            .Some(found) => return Option.Some(found),
+            .None => (),
+        }
+        if entry.base != entry.raw {
+            match i18n_match_available(settings.clone(), entry.base.clone()) {
+                .Some(found) => return Option.Some(found),
+                .None => (),
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn i18n_header_value(call: Call, name: str) -> Option<str> {
+    for h in call.headers {
+        if h.name.eq_ignore_ascii_case(name.clone()) {
+            return Option.Some(h.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn i18n_percent_decode(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, raw)
+    out
+}
+
+priv fn i18n_cookie_value(wire: str, name: str) -> Option<str> {
+    let parts: Vec<str> = wire.split(";")
+    for part in parts {
+        let trimmed: str = part.trim().clone()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq_idx: Option<u64> = try {
+            Option.Some(trimmed.find("=")?)
+        } catch {
+            _ => Option.None,
+        }
+        match eq_idx {
+            .Some(pos) => {
+                let key: str = trimmed[0u64..pos].trim().clone()
+                if key == name {
+                    let raw_val: str = trimmed[pos + 1u64..trimmed.len].trim().clone()
+                    return Option.Some(i18n_percent_decode(raw_val))
+                }
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn i18n_query_value(query: str, name: str) -> Option<str> {
+    if query.is_empty() {
+        return Option.None
+    }
+    let clean: str = if query.byte(0u64) == 63u8 {
+        query[1u64..query.len].clone()
+    } else {
+        query.clone()
+    }
+    let parts: Vec<str> = clean.split("&")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        let eq_idx: Option<u64> = try {
+            Option.Some(part.find("=")?)
+        } catch {
+            _ => Option.None,
+        }
+        match eq_idx {
+            .Some(pos) => {
+                let key: str = i18n_percent_decode(part[0u64..pos].clone())
+                if key == name {
+                    let val: str = i18n_percent_decode(part[pos + 1u64..part.len].clone())
+                    return Option.Some(val)
+                }
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn i18n_effective_default_locale(settings: I18nSettings) -> str {
+    if !settings.default_locale.is_empty() {
+        settings.default_locale.clone()
+    } else {
+        DEFAULT_I18N_LOCALE.clone()
+    }
+}
+
+/// Pure locale detection given an optional pre-resolved session user locale.
+pub fn i18n_detect_locale_static(
+    settings: I18nSettings,
+    call: Call,
+    session_user_locale: Option<str>,
+) -> str {
+    for strategy in settings.detection {
+        if strategy == "header" {
+            match i18n_header_value(call.clone(), "Accept-Language".clone()) {
+                .Some(header) => match i18n_match_accept_language(settings.clone(), header) {
+                    .Some(found) => return found,
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else if strategy == "cookie" {
+            let cookie_wire: Option<str> = match call.cookie.clone() {
+                .Some(v) => Option.Some(v),
+                .None => i18n_header_value(call.clone(), "Cookie".clone()),
+            }
+            match cookie_wire {
+                .Some(wire) => match i18n_cookie_value(wire, settings.locale_cookie.clone()) {
+                    .Some(cookie_locale) => match i18n_match_available(settings.clone(), cookie_locale) {
+                        .Some(found) => return found,
+                        .None => (),
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else if strategy == "session" {
+            match session_user_locale.clone() {
+                .Some(user_locale) => match i18n_match_available(settings.clone(), user_locale) {
+                    .Some(found) => return found,
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else if strategy == "callback" {
+            let cb_locale: Option<str> = match settings.callback_kind {
+                .None => Option.None,
+                .Header => i18n_header_value(call.clone(), settings.callback_name.clone()),
+                .Query => i18n_query_value(call.query.clone(), settings.callback_name.clone()),
+                .Fixed => Option.Some(settings.callback_locale.clone()),
+            }
+            match cb_locale {
+                .Some(val) => match i18n_match_available(settings.clone(), val) {
+                    .Some(found) => return found,
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+    }
+    i18n_effective_default_locale(settings)
+}
+
+priv fn i18n_json_string_field(json_text: str, field: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(json_text)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                if keys[mut_i] == field {
+                    match values[mut_i].clone() {
+                        .Str { value } => return Option.Some(value),
+                        _ => return Option.None,
+                    }
+                }
+                mut_i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn i18n_resolve_session_user_locale(
+    settings: I18nSettings,
+    call: Call,
+) -> Option<str> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    // Resolve the authenticated session user whenever a session credential is
+    // present (covering both Policy.Session/Fresh/Stored routes and
+    // Policy.Public routes that load session context internally, such as
+    // /account-info, /organization/*, /api-key/*, and /multi-session/*).
+    let has_cred: bool = call.emulated_session is Option.Some { .. }
+        || call.principal is Option.Some { .. }
+        || call.cookie is Option.Some { .. }
+    if !has_cred {
+        return Option.None
+    }
+    let resolved: (Option<SessionContext>, Vec<Header>) =
+        optional_session_context_no_refresh(call.clone())
+    match resolved.0 {
+        .Some(ctx) => {
+            match i18n_json_string_field(ctx.user_json.clone(), settings.user_locale_field.clone()) {
+                .Some(val) => Option.Some(val),
+                .None => {
+                    let addl: Option<str> = try {
+                        Option.Some(user_additional_json_with_config(
+                            call.config.clone(),
+                            ctx.user.id.clone(),
+                        )?)
+                    } catch {
+                        _ => Option.None,
+                    }
+                    match addl {
+                        .Some(addl_json) => i18n_json_string_field(
+                            addl_json,
+                            settings.user_locale_field.clone(),
+                        ),
+                        .None => Option.None,
+                    }
+                },
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn i18n_detect_locale(
+    settings: I18nSettings,
+    call: Call,
+) -> str needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    let mut_needs_session: bool = false
+    for strategy in settings.detection {
+        if strategy == "session" {
+            mut_needs_session = true
+        }
+    }
+    let session_locale: Option<str> = if mut_needs_session {
+        i18n_resolve_session_user_locale(settings.clone(), call.clone())
+    } else {
+        Option.None
+    }
+    i18n_detect_locale_static(settings, call, session_locale)
+}
+
+pub fn i18n_lookup_translation(
+    settings: I18nSettings,
+    locale: str,
+    code: str,
+) -> Option<str> {
+    for table in settings.translations {
+        if table.locale == locale {
+            for entry in table.entries {
+                if entry.code == code {
+                    return Option.Some(entry.message.clone())
+                }
+            }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+priv fn i18n_rewrite_error_json(
+    settings: I18nSettings,
+    locale: str,
+    body_bytes: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let body_text_opt: Option<str> = try {
+        Option.Some(std.bytes.to_str(body_bytes.view_of())?)
+    } catch {
+        _ => Option.None,
+    }
+    let body_text: str = match body_text_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(body_text)?
+    } catch {
+        _ => return Option.None,
+    }
+    match parsed {
+        .Object { keys, values } => {
+            let mut_code: Option<str> = Option.None
+            let mut_orig_message: Option<str> = Option.None
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                if keys[mut_i] == "code" {
+                    match values[mut_i].clone() {
+                        .Str { value } => if !value.is_empty() {
+                            mut_code = Option.Some(value)
+                        },
+                        _ => (),
+                    }
+                } else if keys[mut_i] == "message" {
+                    match values[mut_i].clone() {
+                        .Str { value } => {
+                            mut_orig_message = Option.Some(value)
+                        },
+                        _ => (),
+                    }
+                }
+                mut_i += 1u64
+            }
+            let error_code: str = match mut_code {
+                .Some(c) => c,
+                .None => return Option.None,
+            }
+            let translated: str = match i18n_lookup_translation(
+                settings,
+                locale,
+                error_code.clone(),
+            ) {
+                .Some(t) => t,
+                .None => return Option.None,
+            }
+            // Rebuild JSON preserving `code`, localized `message`,
+            // `originalMessage` (matching upstream `APIError` payload), and
+            // any extra fields on the error body.
+            let out: str = "{\"code\":${json_quote(error_code)},\"message\":${json_quote(translated)}"
+            match mut_orig_message {
+                .Some(orig) => {
+                    out.push(",\"originalMessage\":")
+                    out.push(json_quote(orig))
+                },
+                .None => (),
+            }
+            let mut_j: u64 = 0u64
+            while mut_j < keys.len() && mut_j < values.len() {
+                let k: str = keys[mut_j].clone()
+                if k != "code" && k != "message" && k != "originalMessage" {
+                    out.push(",")
+                    out.push(json_quote(k))
+                    out.push(":")
+                    out.push(values[mut_j].encode())
+                }
+                mut_j += 1u64
+            }
+            out.push("}")
+            Option.Some(std.bytes.of_str(out))
+        },
+        _ => Option.None,
+    }
+}
+
+/// Pure testable error-reply localizer. Preserves HTTP status, `code`,
+/// headers, and extra JSON fields; never alters non-error replies or unmapped
+/// error codes.
+pub fn i18n_translate_reply_static(
+    settings: I18nSettings,
+    call: Call,
+    session_user_locale: Option<str>,
+    move reply: Reply,
+) -> Reply {
+    if !settings.enabled || reply.status < 400u16 || reply.body.len() == 0u64 {
+        return reply
+    }
+    let locale: str = i18n_detect_locale_static(settings.clone(), call, session_user_locale)
+    match i18n_rewrite_error_json(settings, locale, reply.body.clone()) {
+        .Some(new_body) => Reply {
+            status: reply.status,
+            body: new_body,
+            headers: reply.headers,
+        },
+        .None => reply,
+    }
+}
+
+/// Runtime error-reply localizer invoked from dispatch after-hooks.
+pub fn i18n_after_reply(
+    call: Call,
+    move reply: Reply,
+) -> Reply needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    if !call.config.features.i18n || !call.config.i18n.enabled {
+        return reply
+    }
+    if reply.status < 400u16 || reply.body.len() == 0u64 {
+        return reply
+    }
+    let locale: str = i18n_detect_locale(call.config.i18n.clone(), call.clone())
+    match i18n_rewrite_error_json(call.config.i18n.clone(), locale, reply.body.clone()) {
+        .Some(new_body) => Reply {
+            status: reply.status,
+            body: new_body,
+            headers: reply.headers,
+        },
+        .None => reply,
+    }
+}
+
+/// Localize an `AuthError` message for direct/library invocation while
+/// preserving its exact `kind`, `status`, and `code`.
+pub fn i18n_localize_auth_error(
+    call: Call,
+    err: AuthError,
+) -> AuthError needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+} {
+    if !call.config.features.i18n || !call.config.i18n.enabled {
+        return err.clone()
+    }
+    if err.code.is_empty() || err.code == EMPTY_ERROR_BODY_CODE {
+        return err.clone()
+    }
+    let locale: str = i18n_detect_locale(call.config.i18n.clone(), call)
+    match i18n_lookup_translation(call.config.i18n.clone(), locale, err.code.clone()) {
+        .Some(translated) => AuthError {
+            message: translated,
+            ..err.clone()
+        },
+        .None => err.clone(),
+    }
+}

@@ -219,6 +219,29 @@ const scimCoveredOperations = new Set([
   "reconcileSCIMProjection",
 ]);
 
+const expoCoveredOperations = new Set(["expoAuthorizationProxy"]);
+
+const electronCoveredOperations = new Set([
+  "electronInitOAuthProxy",
+  "electronTransferUser",
+  "electronToken",
+]);
+
+const stripeCoveredOperations = new Set([
+  "stripeWebhook",
+  "upgradeSubscription",
+  "cancelSubscription",
+  "restoreSubscription",
+  "listActiveSubscriptions",
+  "subscriptionSuccess",
+  "createBillingPortal",
+]);
+
+const openApiCoveredOperations = new Set([
+  "generateOpenAPISchema",
+  "openAPIReference",
+]);
+
 const organizationCoveredOperations = new Set([
   "acceptInvitation",
   "addTeamMember",
@@ -353,7 +376,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(248);
+    expect(coveredNonCore).toHaveLength(261);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -443,6 +466,18 @@ describe("versioned contract inventory", () => {
           (row.feature === "scim" &&
             (row.mode === "http" || row.mode === "library") &&
             scimCoveredOperations.has(row.operation)) ||
+          (row.feature === "expo" &&
+            row.mode === "http" &&
+            expoCoveredOperations.has(row.operation)) ||
+          (row.feature === "electron" &&
+            row.mode === "http" &&
+            electronCoveredOperations.has(row.operation)) ||
+          (row.feature === "stripe" &&
+            row.mode === "http" &&
+            stripeCoveredOperations.has(row.operation)) ||
+          (row.feature === "open-api" &&
+            row.mode === "http" &&
+            openApiCoveredOperations.has(row.operation)) ||
           isRedirectsCovered(row),
       ),
     ).toBe(true);
@@ -556,6 +591,26 @@ describe("versioned contract inventory", () => {
               (row.mode === "http" || row.mode === "library") &&
               scimCoveredOperations.has(row.operation)
             ) &&
+            !(
+              row.feature === "expo" &&
+              row.mode === "http" &&
+              expoCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "electron" &&
+              row.mode === "http" &&
+              electronCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "stripe" &&
+              row.mode === "http" &&
+              stripeCoveredOperations.has(row.operation)
+            ) &&
+            !(
+              row.feature === "open-api" &&
+              row.mode === "http" &&
+              openApiCoveredOperations.has(row.operation)
+            ) &&
             !isRedirectsCovered(row),
         )
         .every((row) => row.status === "uncovered"),
@@ -597,6 +652,12 @@ describe("versioned contract inventory", () => {
         mcpCimd?: string;
         sso?: string;
         scim?: string;
+        mobile?: string;
+        stripe?: string;
+        publicMetadata?: string;
+        declarations?: string;
+        bindings?: string;
+        tools?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -631,7 +692,7 @@ describe("versioned contract inventory", () => {
       }>;
     };
     expect(matrix.schema).toBe(1);
-    expect(matrix.plan).toBe("2026-12-23-05-protocols");
+    expect(matrix.plan).toBe("2026-12-23-06-release");
     expect(matrix.betterAuth).toEqual({
       version: x.version,
       commit: x.commit,
@@ -711,7 +772,10 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.apiKey).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.2 API-key/i);
     expect(matrix.claimBoundary.scope).toMatch(/4 Plan 05 Task 5\.3 JWT/i);
-    expect(matrix.claimBoundary.scope).toMatch(/281\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/294\/844 covered rows/i);
+    expect(matrix.claimBoundary.scope).toMatch(/4 Plan 06 Task 6\.1 Expo\/Electron/i);
+    expect(matrix.claimBoundary.scope).toMatch(/7 Plan 06 Task 6\.2 Stripe/i);
+    expect(matrix.claimBoundary.scope).toMatch(/2 Plan 06 Task 6\.3 OpenAPI/i);
     expect(matrix.claimBoundary.scope).toMatch(/26 Plan 05 Task 5\.13 SCIM/i);
     expect(matrix.claimBoundary.scope).toMatch(/7 Plan 05 Task 5\.9 OAuth protected resource/i);
     expect(matrix.claimBoundary.jwt).toMatch(/Plan 05 Task 5\.3/i);
@@ -912,6 +976,73 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/unaudited/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/SCIM JavaScript/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/verifyBearerToken/i);
+    expect(matrix.claimBoundary.mobile).toMatch(/Plan 06 Task 6\.1/i);
+    expect(matrix.claimBoundary.mobile).toMatch(/4 native-client HTTP/i);
+    expect(matrix.claimBoundary.mobile).toMatch(/compat\/cases\/mobile\.test\.ts/i);
+    expect(matrix.claimBoundary.mobile).toMatch(/PKCE S256/i);
+    expect(matrix.claimBoundary.mobile).toMatch(/untrusted custom-scheme/i);
+    expect(matrix.claimBoundary.mobile).toMatch(/28 Expo\/Electron JavaScript/i);
+    expect(matrix.claimBoundary.mobile).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.mobile).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.mobile).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/Expo and Electron JavaScript/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/Expo\/Electron disclosures/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/Plan 06 Task 6\.2/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/7 Stripe HTTP/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/compat\/cases\/stripe\.test\.ts/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/compat\/peers\/stripe\.ts/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/std\.crypto\.ct_eq/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/whitespace-reformatted JSON/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/6 @better-auth\/stripe JavaScript/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/unaudited/i);
+    expect(matrix.claimBoundary.stripe).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.stripe).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/6 @better-auth\/stripe JavaScript/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/Stripe disclosures:/i);
+    const stripeRows = matrix.rows.filter((row) => row.feature === "stripe");
+    expect(stripeRows).toHaveLength(13);
+    expect(stripeRows.filter((row) => row.status === "covered")).toHaveLength(7);
+    expect(stripeRows.filter((row) => row.status === "uncovered")).toHaveLength(6);
+    expect(matrix.claimBoundary.publicMetadata).toMatch(/Plan 06 Task 6\.3/i);
+    expect(matrix.claimBoundary.publicMetadata).toMatch(/2 OpenAPI HTTP/i);
+    expect(matrix.claimBoundary.publicMetadata).toMatch(/compat\/cases\/public_metadata\.test\.ts/i);
+    expect(matrix.claimBoundary.publicMetadata).toMatch(/\/set-password/i);
+    expect(matrix.claimBoundary.publicMetadata).toMatch(/29 @better-auth\/i18n/i);
+    expect(matrix.claimBoundary.publicMetadata).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.publicMetadata).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/Plan 06 Task 6\.5/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/vanilla.*react.*vue.*svelte.*solid.*lynx/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/node.*next-js.*svelte-kit.*solid-start.*tanstack-start.*tanstack-start-solid/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/Set-Cookie/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/without comma-combining/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/parseSetCookieHeader/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/without installing full framework server runtimes/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/compat\/cases\/bindings\.test\.ts/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/Bindings\/SSR disclosures:/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.bindings).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.tools).toMatch(/Plan 06 Task 6\.6/i);
+    expect(matrix.claimBoundary.tools).toMatch(/bloody_auth_admin\.main/i);
+    expect(matrix.claimBoundary.tools).toMatch(/compat\/probes\/helpers\.blood/i);
+    expect(matrix.claimBoundary.tools).toMatch(/fixture_login/i);
+    expect(matrix.claimBoundary.tools).toMatch(/compat\/cases\/tools\.test\.ts/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/Tools\/test-utils disclosures:/i);
+    expect(matrix.claimBoundary.tools).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.tools).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/test-utils JavaScript/i);
+    const testUtilsRows = matrix.rows.filter((row) => row.feature === "test-utils");
+    expect(testUtilsRows).toHaveLength(1);
+    expect(testUtilsRows.every((row) => row.status === "uncovered")).toBe(true);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/openAPI/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/29 @better-auth\/i18n/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/i18n\/OpenAPI disclosures:/i);
+    const openApiRows = matrix.rows.filter((row) => row.feature === "open-api");
+    expect(openApiRows).toHaveLength(3);
+    expect(openApiRows.filter((row) => row.status === "covered")).toHaveLength(2);
+    expect(openApiRows.filter((row) => row.status === "uncovered")).toHaveLength(1);
+    const i18nRows = matrix.rows.filter((row) => row.feature === "i18n");
+    expect(i18nRows).toHaveLength(29);
+    expect(i18nRows.every((row) => row.status === "uncovered")).toBe(true);
     expect(matrix.claimBoundary.oauthProvider).toMatch(/Plan 05 Tasks 5\.9\/5\.10/i);
     expect(matrix.claimBoundary.oauthProvider).not.toMatch(
       /CIMD remains uncovered|resources\/CIMD remain uncovered|CIMD\/backchannel-logout behavior is not implemented/i,
@@ -1070,8 +1201,35 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(281);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 281);
+    expect(matrix.summary.coveredRows).toBe(294);
+    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 294);
+    const actualCoveredRows = matrix.rows.filter(
+      (row) => row.status === "covered",
+    );
+    const actualUncoveredRows = matrix.rows.filter(
+      (row) => row.status === "uncovered",
+    );
+    expect(matrix.summary.coveredRows).toBe(actualCoveredRows.length);
+    expect(matrix.summary.uncoveredRows).toBe(actualUncoveredRows.length);
+    const mobileRows = matrix.rows.filter(
+      (row) => row.feature === "expo" || row.feature === "electron",
+    );
+    expect(mobileRows).toHaveLength(32);
+    expect(mobileRows.filter((row) => row.status === "covered")).toHaveLength(4);
+    expect(mobileRows.filter((row) => row.status === "uncovered")).toHaveLength(28);
+    for (const row of mobileRows) {
+      if (row.mode === "http") {
+        expect(row.status, row.operation).toBe("covered");
+        expect(row.planGate, row.operation).toBe("06");
+        expect(row.cases, row.operation).toEqual(["compat/cases/mobile.test.ts"]);
+        expect(row.results, row.operation).toBe("passed");
+      } else {
+        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.results, row.operation).toBe("not-run");
+        expect(row.notes, row.operation).toMatch(/Plan 06 Task 6\.1/);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
+      }
+    }
     const keyOf = (row: {
       feature: string;
       operation: string;
@@ -1094,13 +1252,13 @@ describe("versioned contract inventory", () => {
       expect(entry?.publicErrors).toEqual(row.publicErrors);
       expect(entry?.status).toBe(row.status);
       if (row.status === "covered") {
-        expect(["03", "04", "05"]).toContain(entry?.planGate);
+        expect(["03", "04", "05", "06"]).toContain(entry?.planGate);
         expect(entry?.results).toBe("passed");
         expect(entry?.configs.length).toBeGreaterThan(0);
         expect(entry?.cases.length).toBeGreaterThan(0);
         expect(entry?.pairings).toEqual(allPairings);
         expect(entry?.hosts).toEqual(allHosts);
-        expect(entry?.notes).toMatch(/Plan 0[345]/);
+        expect(entry?.notes).toMatch(/Plan 0[3456]/);
       } else {
         expect(entry?.results).toBe("not-run");
         expect(entry?.configs).toEqual([]);

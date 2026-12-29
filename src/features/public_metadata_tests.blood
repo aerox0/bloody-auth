@@ -1,0 +1,380 @@
+namespace bloody_auth
+
+priv fn test_i18n_settings(
+    detection: Vec<str>,
+    default_locale: str,
+) -> I18nSettings {
+    I18nSettings {
+        enabled: true,
+        default_locale: default_locale.clone(),
+        detection: detection.clone(),
+        locale_cookie: "lang".clone(),
+        user_locale_field: "locale".clone(),
+        callback_kind: .None,
+        callback_name: "".clone(),
+        callback_locale: "".clone(),
+        translations: [
+            I18nLocaleTable {
+                locale: "en".clone(),
+                entries: [
+                    I18nTranslationEntry {
+                        code: "INVALID_EMAIL_OR_PASSWORD".clone(),
+                        message: "Invalid email or password".clone(),
+                    },
+                    I18nTranslationEntry {
+                        code: "UNAUTHORIZED".clone(),
+                        message: "Unauthorized".clone(),
+                    },
+                ],
+            },
+            I18nLocaleTable {
+                locale: "fr".clone(),
+                entries: [
+                    I18nTranslationEntry {
+                        code: "INVALID_EMAIL_OR_PASSWORD".clone(),
+                        message: "Refusé".clone(),
+                    },
+                    I18nTranslationEntry {
+                        code: "UNAUTHORIZED".clone(),
+                        message: "Non autorisé".clone(),
+                    },
+                ],
+            },
+            I18nLocaleTable {
+                locale: "de".clone(),
+                entries: [
+                    I18nTranslationEntry {
+                        code: "INVALID_EMAIL_OR_PASSWORD".clone(),
+                        message: "Ungültige Anmeldedaten".clone(),
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn test_i18n_call(
+    headers: Vec<Header>,
+    cookie: Option<str>,
+    query: str,
+) -> Call {
+    Call {
+        input: "".clone(),
+        principal: .None,
+        policy: .Public,
+        context: TrustedContext.untrusted(),
+        origin: .None,
+        method: .Post,
+        path: "/api/auth/sign-in/email".clone(),
+        base_path: "/api/auth".clone(),
+        query: query.clone(),
+        host: "127.0.0.1".clone(),
+        remote_addr: "127.0.0.1".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: cookie.clone(),
+        user_agent: .None,
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: RequestPolicy.from_config(
+            Config.default(),
+            Vec.new<str>(),
+            .None,
+            .None,
+            .None,
+        ),
+        pending_headers: Vec.new<Header>(),
+        config: Config.default(),
+        headers: headers.clone(),
+    }
+}
+
+test "i18n_accept_language_weights_ties_base_fallback_and_case_insensitivity" {
+    let parsed_weighted: Vec<str> = i18n_parse_accept_language("de;q=0.2, fr-CA;q=0.9, en;q=0.5".clone())
+    assert parsed_weighted.len() == 3u64
+    assert parsed_weighted[0u64] == "fr"
+    assert parsed_weighted[1u64] == "en"
+    assert parsed_weighted[2u64] == "de"
+
+    // Stable tie-breaking preserves header order when weights are equal
+    let parsed_ties: Vec<str> = i18n_parse_accept_language("fr;q=0.8, de;q=0.8, en;q=0.8".clone())
+    assert parsed_ties.len() == 3u64
+    assert parsed_ties[0u64] == "fr"
+    assert parsed_ties[1u64] == "de"
+    assert parsed_ties[2u64] == "en"
+
+    let settings: I18nSettings = test_i18n_settings(["header".clone()], "en".clone())
+    // Case-insensitive matching & base fallback: FR-ca -> fr
+    let call_upper: Call = test_i18n_call(
+        [Header { name: "accept-language".clone(), value: "es;q=0.95, FR-ca;q=0.8, en;q=0.5".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(settings.clone(), call_upper, .None) == "fr"
+
+    // Unsupported locales fall back to default_locale
+    let call_unknown: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "ja, ko;q=0.9".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(settings.clone(), call_unknown, .None) == "en"
+
+    // RFC 9110 §12.4.2: q=0 / q=0.0 / malformed q=abc are excluded; OWS around `=` is parsed.
+    let parsed_q0: Vec<str> = i18n_parse_accept_language("fr;q=0, de;q=0.0, es;q=abc, en; q = 0.2".clone())
+    assert parsed_q0.len() == 1u64
+    assert parsed_q0[0u64] == "en"
+
+    let call_q0: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "fr;q=0, de; q = 0.4, en; q = 0.2".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(settings.clone(), call_q0, .None) == "de"
+
+    let call_all_q0: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "fr;q=0.0, de;q=abc".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(settings.clone(), call_all_q0, .None) == "en"
+
+    let call_ows: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "fr; q = 0.2, de; q = 0.8".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(settings, call_ows, .None) == "de"
+}
+
+test "i18n_detection_precedence_cookie_session_and_callbacks" {
+    let cookie_first: I18nSettings = test_i18n_settings(
+        ["cookie".clone(), "header".clone()],
+        "en".clone(),
+    )
+    let call_both: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "de".clone() }],
+        .Some("other=1; lang=fr".clone()),
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(cookie_first, call_both.clone(), .None) == "fr"
+
+    let header_first: I18nSettings = test_i18n_settings(
+        ["header".clone(), "cookie".clone()],
+        "en".clone(),
+    )
+    assert i18n_detect_locale_static(header_first, call_both, .None) == "de"
+
+    let session_first: I18nSettings = test_i18n_settings(
+        ["session".clone(), "header".clone()],
+        "en".clone(),
+    )
+    let call_hdr: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "de".clone() }],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(session_first.clone(), call_hdr.clone(), .Some("fr".clone())) == "fr"
+    assert i18n_detect_locale_static(session_first, call_hdr.clone(), .None) == "de"
+
+    // Callback header
+    let cb_header: I18nSettings = I18nSettings {
+        detection: ["callback".clone(), "header".clone()],
+        callback_kind: .Header,
+        callback_name: "X-Custom-Locale".clone(),
+        ..test_i18n_settings(["callback".clone()], "en".clone())
+    }
+    let call_cb_hdr: Call = test_i18n_call(
+        [
+            Header { name: "X-Custom-Locale".clone(), value: "fr".clone() },
+            Header { name: "Accept-Language".clone(), value: "de".clone() },
+        ],
+        .None,
+        "".clone(),
+    )
+    assert i18n_detect_locale_static(cb_header, call_cb_hdr, .None) == "fr"
+
+    // Callback query
+    let cb_query: I18nSettings = I18nSettings {
+        detection: ["callback".clone()],
+        callback_kind: .Query,
+        callback_name: "lang".clone(),
+        ..test_i18n_settings(["callback".clone()], "en".clone())
+    }
+    let call_cb_q: Call = test_i18n_call(Vec.new<Header>(), .None, "foo=1&lang=de".clone())
+    assert i18n_detect_locale_static(cb_query, call_cb_q, .None) == "de"
+
+    // Callback fixed
+    let cb_fixed: I18nSettings = I18nSettings {
+        detection: ["callback".clone()],
+        callback_kind: .Fixed,
+        callback_locale: "fr".clone(),
+        ..test_i18n_settings(["callback".clone()], "en".clone())
+    }
+    assert i18n_detect_locale_static(cb_fixed, call_hdr, .None) == "fr"
+}
+
+test "i18n_translate_reply_preserves_status_code_headers_and_extra_fields" {
+    let settings: I18nSettings = test_i18n_settings(["header".clone()], "en".clone())
+    let call_fr: Call = test_i18n_call(
+        [Header { name: "Accept-Language".clone(), value: "fr".clone() }],
+        .None,
+        "".clone(),
+    )
+    let raw_error: str = "{\"code\":\"INVALID_EMAIL_OR_PASSWORD\",\"message\":\"Invalid email or password\",\"details\":{\"attempts\":2}}"
+    let err_reply: Reply = Reply.bytes(401u16, std.bytes.of_str(raw_error))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+        .with_added_header("X-Trace".clone(), "keep-me".clone())
+    let translated: Reply = i18n_translate_reply_static(settings.clone(), call_fr.clone(), .None, move err_reply)
+    assert translated.status == 401u16
+    assert translated.header("X-Trace".clone()) is .Some(trace) && trace == "keep-me"
+    let body_text: str = std.bytes.to_str(translated.body.view_of()) ?? ""
+    assert body_text.contains("\"code\":\"INVALID_EMAIL_OR_PASSWORD\"".clone())
+    assert body_text.contains("\"message\":\"Refusé\"".clone())
+    assert body_text.contains("\"originalMessage\":\"Invalid email or password\"".clone())
+    assert body_text.contains("\"details\":{\"attempts\":2}".clone())
+
+    // Unmapped error code stays untouched
+    let unmapped_text: str = "{\"code\":\"PASSWORD_TOO_SHORT\",\"message\":\"Password too short\"}"
+    let unmapped_reply: Reply = Reply.bytes(400u16, std.bytes.of_str(unmapped_text.clone()))
+        .with_added_header("Content-Type".clone(), "application/json".clone())
+    let after_unmapped: Reply = i18n_translate_reply_static(settings.clone(), call_fr.clone(), .None, move unmapped_reply)
+    assert after_unmapped.status == 400u16
+    assert (std.bytes.to_str(after_unmapped.body.view_of()) ?? "") == unmapped_text
+
+    // Non-error 200 response stays untouched
+    let ok_text: str = "{\"code\":\"INVALID_EMAIL_OR_PASSWORD\",\"message\":\"Invalid email or password\"}"
+    let ok_reply: Reply = Reply.bytes(200u16, std.bytes.of_str(ok_text.clone()))
+    let after_ok: Reply = i18n_translate_reply_static(settings, call_fr, .None, move ok_reply)
+    assert after_ok.status == 200u16
+    assert (std.bytes.to_str(after_ok.body.view_of()) ?? "") == ok_text
+}
+
+test "open_api_public_schema_excludes_server_only_and_renders_safe_html" {
+    let secret: str = "synthetic-openapi-unit-secret-0123456789abcdef"
+    let tf: TwoFactorSettings = TwoFactorSettings {
+        enabled: true,
+        ..TwoFactorSettings.default()
+    }
+    let org: OrganizationSettings = OrganizationSettings {
+        enabled: true,
+        ..OrganizationSettings.default()
+    }
+    let uname: UsernameSettings = UsernameSettings {
+        enabled: true,
+        ..UsernameSettings.default()
+    }
+    let models0: Vec<ModelConfig> = default_model_configs()
+    let models1: Vec<ModelConfig> = apply_two_factor_model_entries(models0, tf.table.clone())
+    let models2: Vec<ModelConfig> = apply_organization_model_entries(models1, org.clone())
+    let models3: Vec<ModelConfig> = apply_username_model_entries(uname.clone(), models2)
+    let cfg: Config = Config {
+        origin: "http://127.0.0.1:4317".clone(),
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret,
+            ..CookieSettings.default()
+        },
+        models: models3,
+        features: Features {
+            open_api: true,
+            username: true,
+            two_factor: true,
+            organization: true,
+            ..Features.default()
+        },
+        open_api: OpenApiSettings {
+            enabled: true,
+            path: "/docs".clone(),
+            disable_default_reference: false,
+            theme: "moon".clone(),
+            nonce: .Some("safe-nonce-123".clone()),
+        },
+        two_factor: tf,
+        organization: org,
+        username: uname,
+        ..Config.default()
+    }
+    let auth: Auth = configure(cfg.clone())?
+    let doc: str = public_schema_for(cfg.clone(), auth.registry.clone())
+    assert doc.contains("\"openapi\":\"3.1.1\"".clone())
+    assert doc.contains("\"/sign-in/email\"".clone())
+    assert doc.contains("\"/sign-in/username\"".clone())
+    assert doc.contains("\"/callback/{id}\"".clone())
+    assert doc.contains("\"/reset-password/{token}\"".clone())
+    assert doc.contains("\"getSessionPost\"".clone())
+    // Strictly exclude server-only / privileged / self routes
+    assert !doc.contains("\"/set-password\"".clone())
+    assert !doc.contains("\"/organization/add-member\"".clone())
+    assert !doc.contains("\"/two-factor/view-backup-codes\"".clone())
+    assert !doc.contains("\"/two-factor/generate-totp\"".clone())
+    assert !doc.contains("\"/open-api/generate-schema\"".clone())
+    assert !doc.contains("\"/docs\"".clone())
+    assert !doc.contains("\"/reference\"".clone())
+
+    // Registry-only public_schema also excludes server-only routes
+    let reg_doc: str = public_schema(auth.registry.clone())
+    assert reg_doc.contains("\"/sign-in/email\"".clone())
+    assert !reg_doc.contains("\"/set-password\"".clone())
+
+    // Defense-in-depth UTF-8-safe HTML escaping of nonce and </script> inside JSON
+    let utf8_escaped: str = open_api_html_escape("Refusé — café 日本語 <script>&\"'".clone())
+    assert utf8_escaped == "Refusé — café 日本語 &lt;script&gt;&amp;&quot;&#39;"
+    let utf8_json_safe: str = open_api_script_safe_json("{\"msg\":\"Refusé — café 日本語 </script>\"}".clone())
+    assert utf8_json_safe == "{\"msg\":\"Refusé — café 日本語 \\u003c/script>\"}"
+
+    let xss_html: str = open_api_render_reference_html(
+        "{\"x\":\"Refusé — café 日本語 </script><script>alert(1)</script>\"}".clone(),
+        "moon".clone(),
+        .Some("abc\" onclick=\"alert(1)<x>".clone()),
+    )
+    assert xss_html.contains("theme: \"moon\"".clone())
+    assert xss_html.contains("nonce=\"abc&quot; onclick=&quot;alert(1)&lt;x&gt;\"".clone())
+    assert xss_html.contains("Refusé — café 日本語 ".clone())
+    assert !xss_html.contains("onclick=\"alert(1)\"".clone())
+    assert !xss_html.contains("</script><script>alert(1)".clone())
+    assert xss_html.contains("\\u003c/script>".clone())
+
+    // disable_default_reference fails with 404 NOT_FOUND on /reference while keeping schema 200
+    let disabled_ref_cfg: Config = Config {
+        open_api: OpenApiSettings {
+            enabled: true,
+            path: "/reference".clone(),
+            disable_default_reference: true,
+            theme: "default".clone(),
+            nonce: .None,
+        },
+        ..cfg
+    }
+    let disabled_auth: Auth = configure(disabled_ref_cfg.clone())?
+    let ref_call: Call = Call {
+        method: .Get,
+        path: "/api/auth/reference".clone(),
+        base_path: "/api/auth".clone(),
+        config: disabled_ref_cfg.clone(),
+        op_id: "openAPIReference".clone(),
+        ..test_i18n_call(Vec.new<Header>(), .None, "".clone())
+    }
+    let ref_err: Result<Reply, AuthError> = try {
+        Result.Ok(open_api_handle_with_registry(disabled_auth.registry.clone(), ref_call)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert ref_err is .Err(e) && e.status == 404u16 && e.code == "NOT_FOUND"
+
+    let schema_call: Call = Call {
+        method: .Get,
+        path: "/api/auth/open-api/generate-schema".clone(),
+        base_path: "/api/auth".clone(),
+        config: disabled_ref_cfg,
+        op_id: "generateOpenAPISchema".clone(),
+        ..test_i18n_call(Vec.new<Header>(), .None, "".clone())
+    }
+    let schema_reply: Reply = open_api_handle_with_registry(disabled_auth.registry, schema_call)?
+    assert schema_reply.status == 200u16
+}

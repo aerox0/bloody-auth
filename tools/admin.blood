@@ -1,0 +1,720 @@
+namespace bloody_auth_admin
+
+// Standalone privileged operational administration CLI:
+//   - `secret`                       emit one CSPRNG secret (>=32 random bytes, base64url) on stdout
+//   - `check <config.toml>`          validate config & DB URL without binding a listener or migrating
+//   - `create-admin <config.toml>`   create one privileged admin user from private stdin JSON
+//
+// Never binds a public HTTP listener, never runs migrations, never reads
+// passwords from CLI argv, and never writes secrets, passwords, hashes, or
+// database URLs to stdout or stderr.
+
+const MAX_STDIN_BYTES: u64 = 65_536u64
+const SECRET_RANDOM_BYTES: u64 = 32u64
+
+@derive(std.Json)
+priv struct CheckSummary {
+    pub ok: bool,
+    pub basePath: str,
+    pub schema: str,
+    pub idGeneration: str,
+    pub adminEnabled: bool,
+    pub publicOperations: u64,
+}
+
+@derive(std.Json)
+priv struct CreatedAdminSummary {
+    pub id: str,
+    pub email: str,
+    pub name: str,
+    pub role: str,
+    pub emailVerified: bool,
+    pub createdAt: str,
+    pub updatedAt: str,
+}
+
+priv struct AdminCreateInput {
+    pub email: str,
+    pub password: str,
+    pub name: str,
+    pub role: str,
+    pub email_verified: bool,
+}
+
+priv struct AdminCliError {
+    pub code: str,
+    pub message: str,
+}
+
+priv fn cli_error(code: str, message: str) -> AdminCliError {
+    AdminCliError {
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "bloody_auth_admin: usage: secret | check <config.toml> | create-admin <config.toml>",
+    )
+    1u8
+}
+
+priv fn print_cli_error(err: AdminCliError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody_auth_admin: ${err.code}: ${err.message}")
+}
+
+priv fn print_host_error(err: bloody_auth_settings.HostError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody_auth_admin: ${err.code}: ${err.message}")
+}
+
+priv fn print_auth_error(err: bloody_auth.AuthError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody_auth_admin: ${err.code}: ${err.message}")
+}
+
+priv fn write_stdout_line(line: str) -> bool needs { std.sys.Stdio } {
+    let text: str = "${line}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    written.is_ok()
+}
+
+priv fn id_generation_label(kind: bloody_auth.IdGeneration) -> str {
+    match kind {
+        .Text => "text".clone(),
+        .Uuid => "uuid".clone(),
+        .Serial => "serial".clone(),
+        .Configured => "configured".clone(),
+    }
+}
+
+priv fn pool_config_for(
+    settings: bloody_auth_settings.Settings,
+) -> Result<sql.pg.PoolConfig, bloody_auth_settings.HostError> {
+    let parsed: pg.Config = try {
+        pg.Config.from_url(settings.database_url.clone())?
+    } catch {
+        _ => return Result.Err(bloody_auth_settings.HostError.new(
+            "invalid_database_url",
+            "invalid database URL",
+        )),
+    }
+    let pg_cfg: pg.Config = pg.Config {
+        connect_timeout_ms: settings.pool.connect_timeout_ms,
+        application_name: "bloody_auth_admin".clone(),
+        ..parsed
+    }
+    let base: sql.pg.PoolConfig = sql.pg.PoolConfig.from_pg(pg_cfg)
+    let ms_ns: u64 = 1_000_000u64
+    Result.Ok(sql.pg.PoolConfig {
+        max_size: settings.pool.max_size,
+        min_idle: settings.pool.min_idle,
+        acquire_timeout_ms: settings.pool.acquire_timeout_ms,
+        idle_ttl_ns: std.u64.saturating_mul(settings.pool.idle_ttl_ms, ms_ns),
+        max_lifetime_ns: std.u64.saturating_mul(settings.pool.max_lifetime_ms, ms_ns),
+        test_on_checkout: settings.pool.test_on_checkout,
+        ..base
+    })
+}
+
+priv fn generate_secret_value() -> Result<str, AdminCliError> needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(SECRET_RANDOM_BYTES)?
+    } catch {
+        _ => return Result.Err(cli_error(
+            "random_unavailable",
+            "secure random generator unavailable",
+        )),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() < SECRET_RANDOM_BYTES {
+        return Result.Err(cli_error(
+            "random_unavailable",
+            "insufficient entropy generated",
+        ))
+    }
+    let encoded: str = std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad)
+    Result.Ok(encoded)
+}
+
+priv fn run_secret() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    let generated: str = match generate_secret_value() {
+        .Ok(value) => value,
+        .Err(err) => {
+            print_cli_error(err)
+            return 1u8
+        },
+    }
+    if !write_stdout_line(generated) {
+        print_cli_error(cli_error("write_failed", "failed to write secret"))
+        return 1u8
+    }
+    0u8
+}
+
+priv fn load_and_validate(
+    path: str,
+) -> Result<(bloody_auth_settings.Settings, bloody_auth.Auth), u8> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if path.is_empty() {
+        return Result.Err(usage())
+    }
+    let settings: bloody_auth_settings.Settings = try {
+        bloody_auth_settings.load_settings(path)?
+    } catch {
+        err => {
+            print_host_error(err)
+            return Result.Err(1u8)
+        },
+    }
+    let standalone_ok: Result<(), bloody_auth_settings.HostError> = try {
+        bloody_auth_settings.validate_standalone_settings(settings.clone())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match standalone_ok {
+        .Ok(()) => (),
+        .Err(err) => {
+            print_host_error(err)
+            return Result.Err(1u8)
+        },
+    }
+    let auth: bloody_auth.Auth = try {
+        bloody_auth.configure(settings.config.clone())?
+    } catch {
+        err => {
+            print_auth_error(err)
+            return Result.Err(1u8)
+        },
+    }
+    match pool_config_for(settings.clone()) {
+        .Ok(_) => (),
+        .Err(err) => {
+            print_host_error(err)
+            return Result.Err(1u8)
+        },
+    }
+    Result.Ok((settings, auth))
+}
+
+priv fn run_check(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let (settings, auth) = match load_and_validate(path) {
+        .Ok(pair) => pair,
+        .Err(code) => return code,
+    }
+    let mut_public_ops: u64 = 0u64
+    for op in auth.registry.operations.clone() {
+        if op.visibility == bloody_auth.Visibility.Public {
+            mut_public_ops += 1u64
+        }
+    }
+    let summary: CheckSummary = CheckSummary {
+        ok: true,
+        basePath: settings.config.base_path.clone(),
+        schema: settings.config.schema_name.clone(),
+        idGeneration: id_generation_label(settings.config.id_generation),
+        adminEnabled: settings.config.features.admin && settings.config.admin.enabled,
+        publicOperations: mut_public_ops,
+    }
+    if !write_stdout_line(std.json.encode(summary)) {
+        print_cli_error(cli_error("write_failed", "failed to write check summary"))
+        return 1u8
+    }
+    0u8
+}
+
+priv fn has_control_char(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_admin_role(
+    config: bloody_auth.Config,
+    raw_role: str,
+) -> Result<str, AdminCliError> {
+    if raw_role.trim().is_empty() || has_control_char(raw_role.clone()) {
+        return Result.Err(cli_error("invalid_role", "role must be a non-empty string"))
+    }
+    let role_defs: Vec<bloody_auth.AccessRoleDefinition> =
+        bloody_auth.admin_effective_role_definitions(config.clone())
+    let known_names: Vec<str> = Vec.new<str>()
+    for def in role_defs {
+        known_names.push(def.name.clone())
+    }
+    let admin_roles: Vec<str> = Vec.new<str>()
+    for r in config.admin.admin_roles.clone() {
+        let trimmed: str = r.trim().clone()
+        if !trimmed.is_empty() {
+            admin_roles.push(trimmed)
+        }
+    }
+    if admin_roles.len() == 0u64 && !config.admin.admin_roles_explicit {
+        admin_roles.push("admin".clone())
+    }
+    let parts: Vec<str> = raw_role.split(",")
+    let normalized: Vec<str> = Vec.new<str>()
+    let mut_has_admin_role: bool = false
+    for part in parts {
+        let name: str = part.trim().clone()
+        if name.is_empty() {
+            return Result.Err(cli_error("invalid_role", "role contains an empty segment"))
+        }
+        if !known_names.contains(name.clone()) {
+            return Result.Err(cli_error("invalid_role", "requested role is not configured"))
+        }
+        if admin_roles.contains(name.clone()) {
+            mut_has_admin_role = true
+        }
+        normalized.push(name)
+    }
+    if !mut_has_admin_role {
+        return Result.Err(cli_error(
+            "denied_role",
+            "requested role does not grant admin privileges",
+        ))
+    }
+    let mut_joined: str = ""
+    let i: u64 = 0u64
+    while i < normalized.len() {
+        if i > 0u64 {
+            mut_joined.push(",")
+        }
+        mut_joined.push(normalized[i].clone())
+        i += 1u64
+    }
+    Result.Ok(mut_joined)
+}
+
+priv fn parse_admin_create_input(
+    config: bloody_auth.Config,
+    raw_text: str,
+) -> Result<AdminCreateInput, AdminCliError> {
+    let trimmed: str = raw_text.trim().clone()
+    if trimmed.is_empty() {
+        return Result.Err(cli_error("invalid_input", "stdin payload is empty"))
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        _ => return Result.Err(cli_error(
+            "invalid_input",
+            "stdin payload must be valid JSON",
+        )),
+    }
+    let (keys, values) = match parsed {
+        .Object { keys, values } => (keys, values),
+        _ => return Result.Err(cli_error(
+            "invalid_input",
+            "stdin payload must be a JSON object",
+        )),
+    }
+    let mut_email: Option<str> = Option.None
+    let mut_password: Option<str> = Option.None
+    let mut_name: Option<str> = Option.None
+    let mut_role: Option<str> = Option.None
+    let mut_email_verified: bool = false
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        let key: str = keys[i].clone()
+        let val: std.json.Value = values[i].clone()
+        if key == "email" {
+            match val {
+                .Str { value } => mut_email = Option.Some(value),
+                _ => return Result.Err(cli_error("invalid_input", "email must be a string")),
+            }
+        } else if key == "password" {
+            match val {
+                .Str { value } => mut_password = Option.Some(value),
+                _ => return Result.Err(cli_error("invalid_input", "password must be a string")),
+            }
+        } else if key == "name" {
+            match val {
+                .Str { value } => mut_name = Option.Some(value),
+                _ => return Result.Err(cli_error("invalid_input", "name must be a string")),
+            }
+        } else if key == "role" {
+            match val {
+                .Str { value } => mut_role = Option.Some(value),
+                .Null => (),
+                _ => return Result.Err(cli_error("invalid_input", "role must be a string")),
+            }
+        } else if key == "emailVerified" {
+            match val {
+                .Bool { value } => mut_email_verified = value,
+                _ => return Result.Err(cli_error(
+                    "invalid_input",
+                    "emailVerified must be a boolean",
+                )),
+            }
+        } else {
+            return Result.Err(cli_error("invalid_input", "unexpected field in stdin payload"))
+        }
+        i += 1u64
+    }
+    let raw_email: str = match mut_email {
+        .Some(value) => value,
+        .None => return Result.Err(cli_error("invalid_input", "email is required")),
+    }
+    let email: str = bloody_auth.credential_unicode_lower(raw_email)
+    if !bloody_auth.valid_email(email.clone()) {
+        return Result.Err(cli_error("invalid_email", "email address is invalid"))
+    }
+    let password: str = match mut_password {
+        .Some(value) => value,
+        .None => return Result.Err(cli_error("invalid_input", "password is required")),
+    }
+    let pass_len: u64 = bloody_auth.utf16_length(password.clone())
+    if pass_len < bloody_auth.effective_min_password(config.email_password.clone()) {
+        return Result.Err(cli_error("password_too_short", "password is too short"))
+    }
+    if pass_len > bloody_auth.effective_max_password(config.email_password.clone()) {
+        return Result.Err(cli_error("password_too_long", "password is too long"))
+    }
+    let name: str = match mut_name {
+        .Some(value) => value,
+        .None => return Result.Err(cli_error("invalid_input", "name is required")),
+    }
+    if name.trim().is_empty() {
+        return Result.Err(cli_error("invalid_input", "name must not be empty"))
+    }
+    let raw_role: str = match mut_role {
+        .Some(value) => value,
+        .None => "admin".clone(),
+    }
+    let role: str = validate_admin_role(config, raw_role)?
+    Result.Ok(AdminCreateInput {
+        email: email,
+        password: password,
+        name: name,
+        role: role,
+        email_verified: mut_email_verified,
+    })
+}
+
+priv fn wipe_bytes(mut buf: std.bytes.Bytes) {
+    let mut_i: u64 = 0u64
+    let len: u64 = buf.len()
+    while mut_i < len {
+        buf.set(mut_i, 0u8)
+        mut_i += 1u64
+    }
+    buf.clear()
+}
+
+priv fn read_private_stdin() -> Result<str, AdminCliError> needs { std.sys.Stdio } {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        defer wipe_bytes(mut chunk)
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            _ => return Result.Err(cli_error("stdin_read_failed", "failed to read stdin")),
+        }
+        if n == 0u64 {
+            break
+        }
+        if raw.len() + chunk.len() > MAX_STDIN_BYTES {
+            return Result.Err(cli_error("invalid_input", "stdin payload exceeds size limit"))
+        }
+        let view: [u8] = chunk.view_of()
+        let mut_i: u64 = 0u64
+        while mut_i < view.len {
+            raw.push(view[mut_i])
+            mut_i += 1u64
+        }
+    }
+    let text: str = try {
+        std.bytes.to_str(raw.view_of())?
+    } catch {
+        _ => return Result.Err(cli_error("invalid_input", "stdin payload is not valid UTF-8")),
+    }
+    Result.Ok(text)
+}
+
+priv fn run_create_admin_in_db(
+    config: bloody_auth.Config,
+    payload: AdminCreateInput,
+) -> Result<CreatedAdminSummary, AdminCliError> needs {
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.PasswordKdfBudget,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let existing: Result<Option<bloody_auth.User>, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.find_user_by_email_with_config(
+            config.clone(),
+            payload.email.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match existing {
+        .Ok(.Some(_)) => return Result.Err(cli_error(
+            "user_already_exists",
+            "a user with that email already exists",
+        )),
+        .Ok(.None) => (),
+        .Err(err) => return Result.Err(cli_error(err.code, err.message)),
+    }
+    let hashed: Result<str, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.hash_password(payload.password.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let encoded_password: str = match hashed {
+        .Ok(hash) => hash,
+        .Err(err) => return Result.Err(cli_error(err.code, err.message)),
+    }
+    let now: str = bloody_auth.format_iso_millis(std.sys.Clock.wall())
+    let user: bloody_auth.User = bloody_auth.User {
+        id: "".clone(),
+        name: payload.name.clone(),
+        email: payload.email.clone(),
+        email_verified: payload.email_verified,
+        image: Option.None,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+    let fields_json: str = "{\"role\":${bloody_auth.json_quote(payload.role.clone())}}"
+    let created_res: Result<bloody_auth.User, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.create_admin_identity_with_config(
+            config,
+            user,
+            fields_json,
+            Option.Some(encoded_password),
+            false,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let created: bloody_auth.User = match created_res {
+        .Ok(u) => u,
+        .Err(err) => return Result.Err(cli_error(err.code, err.message)),
+    }
+    Result.Ok(CreatedAdminSummary {
+        id: created.id.clone(),
+        email: created.email.clone(),
+        name: created.name.clone(),
+        role: payload.role.clone(),
+        emailVerified: created.email_verified,
+        createdAt: created.created_at.clone(),
+        updatedAt: created.updated_at.clone(),
+    })
+}
+
+priv fn run_create_admin(path: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+} {
+    let (settings, _auth) = match load_and_validate(path) {
+        .Ok(pair) => pair,
+        .Err(code) => return code,
+    }
+    if !settings.config.features.admin || !settings.config.admin.enabled {
+        print_cli_error(cli_error(
+            "admin_disabled",
+            "admin feature is not enabled in configuration",
+        ))
+        return 1u8
+    }
+    let stdin_text: str = match read_private_stdin() {
+        .Ok(text) => text,
+        .Err(err) => {
+            print_cli_error(err)
+            return 1u8
+        },
+    }
+    let payload: AdminCreateInput = match parse_admin_create_input(
+        settings.config.clone(),
+        stdin_text,
+    ) {
+        .Ok(value) => value,
+        .Err(err) => {
+            print_cli_error(err)
+            return 1u8
+        },
+    }
+    let pool_cfg: sql.pg.PoolConfig = match pool_config_for(settings.clone()) {
+        .Ok(value) => value,
+        .Err(err) => {
+            print_host_error(err)
+            return 1u8
+        },
+    }
+    let outcome: Result<CreatedAdminSummary, AdminCliError> = try {
+        provide {
+            sql.pg.Open(pool_cfg),
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+        } {
+            run_create_admin_in_db(settings.config.clone(), payload)
+        }
+    } catch {
+        _ => Result.Err(cli_error(
+            "database_error",
+            "database operation failed",
+        )),
+    }
+    match outcome {
+        .Ok(summary) => {
+            if !write_stdout_line(std.json.encode(summary)) {
+                print_cli_error(cli_error("write_failed", "failed to write admin summary"))
+                return 1u8
+            }
+            0u8
+        },
+        .Err(err) => {
+            print_cli_error(err)
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let command: Option<str> = std.sys.Env.arg(0u64)
+        let arg1: Option<str> = std.sys.Env.arg(1u64)
+        let arg2: Option<str> = std.sys.Env.arg(2u64)
+        match command {
+            .Some(name) => {
+                if name == "secret" {
+                    match arg1 {
+                        .None => run_secret(),
+                        .Some(_) => usage(),
+                    }
+                } else if name == "check" {
+                    match (arg1, arg2) {
+                        (.Some(config_path), .None) => run_check(config_path),
+                        _ => usage(),
+                    }
+                } else if name == "create-admin" {
+                    match (arg1, arg2) {
+                        (.Some(config_path), .None) => run_create_admin(config_path),
+                        _ => usage(),
+                    }
+                } else {
+                    usage()
+                }
+            },
+            .None => usage(),
+        }
+    }
+}
+
+test "admin_cli_secret_generates_32_byte_base64url" {
+    provide { std.sys.Random.Live } {
+        let s1: str = match generate_secret_value() {
+            .Ok(v) => v,
+            .Err(_) => "".clone(),
+        }
+        let s2: str = match generate_secret_value() {
+            .Ok(v) => v,
+            .Err(_) => "".clone(),
+        }
+        assert s1.len >= 43u64
+        assert s2.len >= 43u64
+        assert s1 != s2
+    }
+}
+
+test "admin_cli_parses_valid_and_rejects_denied_roles" {
+    let secret: str = "synthetic-admin-unit-secret-0123456789abcdef"
+    let cfg: bloody_auth.Config = bloody_auth.Config {
+        keys: bloody_auth.KeyRing.single(secret),
+        cookies: bloody_auth.CookieSettings {
+            secret: secret.clone(),
+            ..bloody_auth.CookieSettings.default()
+        },
+        features: bloody_auth.Features {
+            admin: true,
+            ..bloody_auth.Features.default()
+        },
+        admin: bloody_auth.AdminSettings {
+            enabled: true,
+            ..bloody_auth.AdminSettings.default()
+        },
+        ..bloody_auth.Config.default()
+    }
+    let valid: Result<AdminCreateInput, AdminCliError> = parse_admin_create_input(
+        cfg.clone(),
+        "{\"email\":\"Admin@Example.Test\",\"password\":\"StrongPass123!\",\"name\":\"Ops\"}".clone(),
+    )
+    assert valid.is_ok()
+    match valid {
+        .Ok(parsed) => {
+            assert parsed.email == "admin@example.test"
+            assert parsed.role == "admin"
+        },
+        .Err(_) => assert false,
+    }
+    let denied: Result<AdminCreateInput, AdminCliError> = parse_admin_create_input(
+        cfg.clone(),
+        "{\"email\":\"user@example.test\",\"password\":\"StrongPass123!\",\"name\":\"NotAdmin\",\"role\":\"user\"}".clone(),
+    )
+    assert denied.is_err()
+    match denied {
+        .Err(err) => assert err.code == "denied_role",
+        .Ok(_) => assert false,
+    }
+    let unknown: Result<AdminCreateInput, AdminCliError> = parse_admin_create_input(
+        cfg.clone(),
+        "{\"email\":\"user@example.test\",\"password\":\"StrongPass123!\",\"name\":\"Unknown\",\"role\":\"superuser\"}".clone(),
+    )
+    assert unknown.is_err()
+    match unknown {
+        .Err(err) => assert err.code == "invalid_role",
+        .Ok(_) => assert false,
+    }
+    let extra_field: Result<AdminCreateInput, AdminCliError> = parse_admin_create_input(
+        cfg.clone(),
+        "{\"email\":\"a@example.test\",\"password\":\"StrongPass123!\",\"name\":\"Ops\",\"extra\":1}".clone(),
+    )
+    assert extra_field.is_err()
+
+    let empty_roles_cfg: bloody_auth.Config = bloody_auth.Config {
+        admin: bloody_auth.AdminSettings {
+            enabled: true,
+            admin_roles: Vec.new<str>(),
+            admin_roles_explicit: true,
+            ..bloody_auth.AdminSettings.default()
+        },
+        ..cfg
+    }
+    let denied_explicit_empty: Result<AdminCreateInput, AdminCliError> = parse_admin_create_input(
+        empty_roles_cfg,
+        "{\"email\":\"a@example.test\",\"password\":\"StrongPass123!\",\"name\":\"Ops\",\"role\":\"admin\"}".clone(),
+    )
+    assert denied_explicit_empty.is_err()
+    match denied_explicit_empty {
+        .Err(err) => assert err.code == "denied_role",
+        .Ok(_) => assert false,
+    }
+}

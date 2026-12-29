@@ -1220,6 +1220,135 @@ export type ProfileCustomSessionConfig = {
   fields: ProfileCustomSessionField[];
 };
 
+export type ProfileExpoConfig = {
+  disableOriginOverride?: boolean;
+};
+
+export type ProfileElectronConfig = {
+  codeExpiresIn?: number;
+  redirectCookieExpiresIn?: number;
+  cookiePrefix?: string;
+  clientID?: string;
+};
+
+export type ProfileStripePlanLineItem = {
+  price: string;
+  quantity?: number;
+};
+
+export type ProfileStripePlanConfig = {
+  name: string;
+  priceId?: string;
+  lookupKey?: string;
+  annualDiscountPriceId?: string;
+  annualDiscountLookupKey?: string;
+  limits?: Record<string, unknown>;
+  group?: string;
+  seatPriceId?: string;
+  prorationBehavior?: "create_prorations" | "always_invoice" | "none";
+  lineItems?: ProfileStripePlanLineItem[];
+  freeTrial?: {
+    days: number;
+    onTrialStartEffects?: string[];
+    onTrialEndEffects?: string[];
+    onTrialExpiredEffects?: string[];
+  };
+};
+
+export type ProfileStripeAuthorizeMode =
+  | "none"
+  | "org_owner_admin"
+  | "org_owner"
+  | "org_member"
+  | "allow_all"
+  | "deny_all";
+
+export type ProfileStripeSchemaConfig = {
+  subscription?: {
+    modelName?: string;
+    fields?: Record<string, string>;
+  };
+  user?: {
+    fields?: {
+      stripeCustomerId?: string;
+    };
+  };
+  organization?: {
+    fields?: {
+      stripeCustomerId?: string;
+    };
+  };
+};
+
+export type ProfileStripeConfig = {
+  apiKeyEnv: string;
+  webhookSecretEnv: string;
+  apiBaseUrlEnv?: string;
+  trustRootsEnv?: string;
+  allowPrivateIps?: boolean;
+  webhookToleranceSeconds?: number;
+  createCustomerOnSignUp?: boolean;
+  organization?: {
+    enabled: boolean;
+    onCustomerCreateEffects?: string[];
+  };
+  subscription?: {
+    enabled: boolean;
+    requireEmailVerification?: boolean;
+    authorizeReferenceMode?: ProfileStripeAuthorizeMode;
+    plans?: ProfileStripePlanConfig[];
+    onSubscriptionCompleteEffects?: string[];
+    onSubscriptionCreatedEffects?: string[];
+    onSubscriptionUpdateEffects?: string[];
+    onSubscriptionCancelEffects?: string[];
+    onSubscriptionDeletedEffects?: string[];
+  };
+  onCustomerCreateEffects?: string[];
+  onEventEffects?: string[];
+  schema?: ProfileStripeSchemaConfig;
+};
+
+export type ProfileI18nDetection = "header" | "cookie" | "session" | "callback";
+
+export type ProfileI18nCallback =
+  | { kind: "header"; name: string }
+  | { kind: "query"; name: string }
+  | { kind: "fixed"; locale: string };
+
+export type ProfileI18nConfig = {
+  translations: Record<string, Record<string, string>>;
+  defaultLocale?: string;
+  detection?: ProfileI18nDetection[];
+  localeCookie?: string;
+  userLocaleField?: string;
+  callback?: ProfileI18nCallback;
+};
+
+export type ProfileOpenApiTheme =
+  | "alternate"
+  | "default"
+  | "moon"
+  | "purple"
+  | "solarized"
+  | "bluePlanet"
+  | "saturn"
+  | "kepler"
+  | "mars"
+  | "deepSpace"
+  | "laserwave"
+  | "none";
+
+export type ProfileOpenApiConfig = {
+  path?: string;
+  disableDefaultReference?: boolean;
+  theme?: ProfileOpenApiTheme;
+  nonce?: string;
+};
+
+export type ProfileTestUtilsConfig = {
+  captureOTP?: boolean;
+};
+
 export type Profile = {
   id: string;
   proxyHost?: "127.0.0.1" | "localhost";
@@ -1234,6 +1363,12 @@ export type Profile = {
   genericOAuth?: ProfileGenericOAuthConfig;
   oauthPopup?: ProfileOAuthPopupConfig;
   oauthProxy?: ProfileOAuthProxyConfig;
+  expo?: ProfileExpoConfig;
+  electron?: ProfileElectronConfig;
+  stripe?: ProfileStripeConfig;
+  i18n?: ProfileI18nConfig;
+  openApi?: ProfileOpenApiConfig;
+  testUtils?: ProfileTestUtilsConfig;
   bearer?: ProfileBearerConfig;
   oneTimeToken?: ProfileOneTimeTokenConfig;
   apiKey?: ProfileApiKeyConfig;
@@ -1296,6 +1431,12 @@ const PROFILE_KEYS = new Set([
   "genericOAuth",
   "oauthPopup",
   "oauthProxy",
+  "expo",
+  "electron",
+  "stripe",
+  "i18n",
+  "openApi",
+  "testUtils",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -1339,6 +1480,12 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "genericOAuth",
   "oauthPopup",
   "oauthProxy",
+  "expo",
+  "electron",
+  "stripe",
+  "i18n",
+  "openApi",
+  "testUtils",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -2839,6 +2986,851 @@ export function parseBearerConfig(value: unknown): ProfileBearerConfig {
     config.requireSignature = value.requireSignature;
   }
   return config;
+}
+
+export function parseExpoConfig(value: unknown): ProfileExpoConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile expo must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["disableOriginOverride"]), "expo");
+  rejectCallbackValue(value, "expo");
+  const config: ProfileExpoConfig = {};
+  if (value.disableOriginOverride !== undefined) {
+    if (typeof value.disableOriginOverride !== "boolean") {
+      throw new TypeError("expo.disableOriginOverride must be a boolean");
+    }
+    config.disableOriginOverride = value.disableOriginOverride;
+  }
+  return config;
+}
+
+export function parseElectronConfig(value: unknown): ProfileElectronConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile electron must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "codeExpiresIn",
+      "redirectCookieExpiresIn",
+      "cookiePrefix",
+      "clientID",
+    ]),
+    "electron",
+  );
+  rejectCallbackValue(value, "electron");
+  const config: ProfileElectronConfig = {};
+  if (value.codeExpiresIn !== undefined) {
+    const codeExpiresIn = profilePositiveIntegerValue(
+      value.codeExpiresIn,
+      "electron.codeExpiresIn",
+    );
+    if (codeExpiresIn <= 0) {
+      throw new TypeError("electron.codeExpiresIn must be a positive integer");
+    }
+    if (codeExpiresIn > 34_560_000) {
+      throw new TypeError("electron.codeExpiresIn exceeds the cookie limit");
+    }
+    config.codeExpiresIn = codeExpiresIn;
+  }
+  if (value.redirectCookieExpiresIn !== undefined) {
+    const redirectCookieExpiresIn = profileNonNegativeInteger(
+      value.redirectCookieExpiresIn,
+      "electron.redirectCookieExpiresIn",
+    );
+    if (redirectCookieExpiresIn > 34_560_000) {
+      throw new TypeError(
+        "electron.redirectCookieExpiresIn exceeds the cookie limit",
+      );
+    }
+    config.redirectCookieExpiresIn = redirectCookieExpiresIn;
+  }
+  if (value.cookiePrefix !== undefined) {
+    const cookiePrefix = profileOptionText(
+      value.cookiePrefix,
+      "electron.cookiePrefix",
+      128,
+    );
+    if (
+      cookiePrefix.length === 0 ||
+      /[;,=\s\u0000-\u001f\u007f]/.test(cookiePrefix)
+    ) {
+      throw new TypeError("electron.cookiePrefix must be a cookie name token");
+    }
+    config.cookiePrefix = cookiePrefix;
+  }
+  if (value.clientID !== undefined) {
+    const clientID = profileOptionText(
+      value.clientID,
+      "electron.clientID",
+      128,
+    );
+    if (
+      clientID.length === 0 ||
+      /[;,=\s\u0000-\u001f\u007f]/.test(clientID)
+    ) {
+      throw new TypeError("electron.clientID must be a cookie name token");
+    }
+    config.clientID = clientID;
+  }
+  return config;
+}
+
+const STRIPE_PRORATION_BEHAVIORS = new Set([
+  "create_prorations",
+  "always_invoice",
+  "none",
+]);
+
+const STRIPE_AUTHORIZE_MODES = new Set<ProfileStripeAuthorizeMode>([
+  "none",
+  "org_owner_admin",
+  "org_owner",
+  "org_member",
+  "allow_all",
+  "deny_all",
+]);
+
+function parseStripeEffectList(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an array of strings`);
+  }
+  return value.map((item, idx) =>
+    profileOptionText(item, `${label}[${idx}]`, 128),
+  );
+}
+
+function parseStripePlanConfig(
+  value: unknown,
+  label: string,
+): ProfileStripePlanConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object`);
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "name",
+      "priceId",
+      "lookupKey",
+      "annualDiscountPriceId",
+      "annualDiscountLookupKey",
+      "limits",
+      "group",
+      "seatPriceId",
+      "prorationBehavior",
+      "lineItems",
+      "freeTrial",
+    ]),
+    label,
+  );
+  rejectCallbackValue(value, label);
+  const name = profileOptionText(value.name, `${label}.name`, 128);
+  if (!name) throw new TypeError(`${label}.name must not be empty`);
+  const plan: ProfileStripePlanConfig = { name };
+  if (value.priceId !== undefined) {
+    plan.priceId = profileOptionText(value.priceId, `${label}.priceId`, 256);
+  }
+  if (value.lookupKey !== undefined) {
+    plan.lookupKey = profileOptionText(
+      value.lookupKey,
+      `${label}.lookupKey`,
+      256,
+    );
+  }
+  if (value.annualDiscountPriceId !== undefined) {
+    plan.annualDiscountPriceId = profileOptionText(
+      value.annualDiscountPriceId,
+      `${label}.annualDiscountPriceId`,
+      256,
+    );
+  }
+  if (value.annualDiscountLookupKey !== undefined) {
+    plan.annualDiscountLookupKey = profileOptionText(
+      value.annualDiscountLookupKey,
+      `${label}.annualDiscountLookupKey`,
+      256,
+    );
+  }
+  if (value.limits !== undefined) {
+    if (!isPlainRecord(value.limits)) {
+      throw new TypeError(`${label}.limits must be a plain object`);
+    }
+    plan.limits = structuredClone(value.limits);
+  }
+  if (value.group !== undefined) {
+    plan.group = profileOptionText(value.group, `${label}.group`, 128);
+  }
+  if (value.seatPriceId !== undefined) {
+    plan.seatPriceId = profileOptionText(
+      value.seatPriceId,
+      `${label}.seatPriceId`,
+      256,
+    );
+  }
+  if (value.prorationBehavior !== undefined) {
+    if (
+      typeof value.prorationBehavior !== "string" ||
+      !STRIPE_PRORATION_BEHAVIORS.has(value.prorationBehavior)
+    ) {
+      throw new TypeError(`${label}.prorationBehavior is invalid`);
+    }
+    plan.prorationBehavior = value.prorationBehavior as
+      | "create_prorations"
+      | "always_invoice"
+      | "none";
+  }
+  if (value.lineItems !== undefined) {
+    if (!Array.isArray(value.lineItems)) {
+      throw new TypeError(`${label}.lineItems must be an array`);
+    }
+    plan.lineItems = value.lineItems.map((item, idx) => {
+      if (!isPlainRecord(item)) {
+        throw new TypeError(`${label}.lineItems[${idx}] must be a plain object`);
+      }
+      assertKnownKeys(
+        item,
+        new Set(["price", "quantity"]),
+        `${label}.lineItems[${idx}]`,
+      );
+      const price = profileOptionText(
+        item.price,
+        `${label}.lineItems[${idx}].price`,
+        256,
+      );
+      if (!price) {
+        throw new TypeError(`${label}.lineItems[${idx}].price must not be empty`);
+      }
+      const lineItem: ProfileStripePlanLineItem = { price };
+      if (item.quantity !== undefined) {
+        lineItem.quantity = profilePositiveIntegerValue(
+          item.quantity,
+          `${label}.lineItems[${idx}].quantity`,
+        );
+      }
+      return lineItem;
+    });
+  }
+  if (value.freeTrial !== undefined) {
+    if (!isPlainRecord(value.freeTrial)) {
+      throw new TypeError(`${label}.freeTrial must be a plain object`);
+    }
+    assertKnownKeys(
+      value.freeTrial,
+      new Set([
+        "days",
+        "onTrialStartEffects",
+        "onTrialEndEffects",
+        "onTrialExpiredEffects",
+      ]),
+      `${label}.freeTrial`,
+    );
+    const days = profilePositiveIntegerValue(
+      value.freeTrial.days,
+      `${label}.freeTrial.days`,
+    );
+    const freeTrial: NonNullable<ProfileStripePlanConfig["freeTrial"]> = {
+      days,
+    };
+    if (value.freeTrial.onTrialStartEffects !== undefined) {
+      freeTrial.onTrialStartEffects = parseStripeEffectList(
+        value.freeTrial.onTrialStartEffects,
+        `${label}.freeTrial.onTrialStartEffects`,
+      );
+    }
+    if (value.freeTrial.onTrialEndEffects !== undefined) {
+      freeTrial.onTrialEndEffects = parseStripeEffectList(
+        value.freeTrial.onTrialEndEffects,
+        `${label}.freeTrial.onTrialEndEffects`,
+      );
+    }
+    if (value.freeTrial.onTrialExpiredEffects !== undefined) {
+      freeTrial.onTrialExpiredEffects = parseStripeEffectList(
+        value.freeTrial.onTrialExpiredEffects,
+        `${label}.freeTrial.onTrialExpiredEffects`,
+      );
+    }
+    plan.freeTrial = freeTrial;
+  }
+  return plan;
+}
+
+export function parseStripeConfig(value: unknown): ProfileStripeConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile stripe must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "apiKeyEnv",
+      "webhookSecretEnv",
+      "apiBaseUrlEnv",
+      "trustRootsEnv",
+      "allowPrivateIps",
+      "webhookToleranceSeconds",
+      "createCustomerOnSignUp",
+      "organization",
+      "subscription",
+      "onCustomerCreateEffects",
+      "onEventEffects",
+      "schema",
+    ]),
+    "stripe",
+  );
+  rejectCallbackValue(value, "stripe");
+  const apiKeyEnv = profileOptionText(value.apiKeyEnv, "stripe.apiKeyEnv", 128);
+  const webhookSecretEnv = profileOptionText(
+    value.webhookSecretEnv,
+    "stripe.webhookSecretEnv",
+    128,
+  );
+  if (!apiKeyEnv) throw new TypeError("stripe.apiKeyEnv must not be empty");
+  if (!webhookSecretEnv) {
+    throw new TypeError("stripe.webhookSecretEnv must not be empty");
+  }
+  const config: ProfileStripeConfig = {
+    apiKeyEnv,
+    webhookSecretEnv,
+  };
+  if (value.apiBaseUrlEnv !== undefined) {
+    config.apiBaseUrlEnv = profileOptionText(
+      value.apiBaseUrlEnv,
+      "stripe.apiBaseUrlEnv",
+      128,
+    );
+  }
+  if (value.trustRootsEnv !== undefined) {
+    config.trustRootsEnv = profileOptionText(
+      value.trustRootsEnv,
+      "stripe.trustRootsEnv",
+      128,
+    );
+  }
+  if (value.allowPrivateIps !== undefined) {
+    if (typeof value.allowPrivateIps !== "boolean") {
+      throw new TypeError("stripe.allowPrivateIps must be a boolean");
+    }
+    config.allowPrivateIps = value.allowPrivateIps;
+  }
+  if (value.webhookToleranceSeconds !== undefined) {
+    const tol = profileNonNegativeInteger(
+      value.webhookToleranceSeconds,
+      "stripe.webhookToleranceSeconds",
+    );
+    if (tol > 86_400) {
+      throw new TypeError(
+        "stripe.webhookToleranceSeconds must be at most 86400",
+      );
+    }
+    config.webhookToleranceSeconds = tol;
+  }
+  if (value.createCustomerOnSignUp !== undefined) {
+    if (typeof value.createCustomerOnSignUp !== "boolean") {
+      throw new TypeError("stripe.createCustomerOnSignUp must be a boolean");
+    }
+    config.createCustomerOnSignUp = value.createCustomerOnSignUp;
+  }
+  if (value.organization !== undefined) {
+    if (!isPlainRecord(value.organization)) {
+      throw new TypeError("stripe.organization must be a plain object");
+    }
+    assertKnownKeys(
+      value.organization,
+      new Set(["enabled", "onCustomerCreateEffects"]),
+      "stripe.organization",
+    );
+    if (typeof value.organization.enabled !== "boolean") {
+      throw new TypeError("stripe.organization.enabled must be a boolean");
+    }
+    config.organization = {
+      enabled: value.organization.enabled,
+      ...(value.organization.onCustomerCreateEffects !== undefined
+        ? {
+            onCustomerCreateEffects: parseStripeEffectList(
+              value.organization.onCustomerCreateEffects,
+              "stripe.organization.onCustomerCreateEffects",
+            ),
+          }
+        : {}),
+    };
+  }
+  if (value.subscription !== undefined) {
+    if (!isPlainRecord(value.subscription)) {
+      throw new TypeError("stripe.subscription must be a plain object");
+    }
+    assertKnownKeys(
+      value.subscription,
+      new Set([
+        "enabled",
+        "requireEmailVerification",
+        "authorizeReferenceMode",
+        "plans",
+        "onSubscriptionCompleteEffects",
+        "onSubscriptionCreatedEffects",
+        "onSubscriptionUpdateEffects",
+        "onSubscriptionCancelEffects",
+        "onSubscriptionDeletedEffects",
+      ]),
+      "stripe.subscription",
+    );
+    if (typeof value.subscription.enabled !== "boolean") {
+      throw new TypeError("stripe.subscription.enabled must be a boolean");
+    }
+    const sub: NonNullable<ProfileStripeConfig["subscription"]> = {
+      enabled: value.subscription.enabled,
+    };
+    if (value.subscription.requireEmailVerification !== undefined) {
+      if (typeof value.subscription.requireEmailVerification !== "boolean") {
+        throw new TypeError(
+          "stripe.subscription.requireEmailVerification must be a boolean",
+        );
+      }
+      sub.requireEmailVerification = value.subscription.requireEmailVerification;
+    }
+    if (value.subscription.authorizeReferenceMode !== undefined) {
+      if (
+        typeof value.subscription.authorizeReferenceMode !== "string" ||
+        !STRIPE_AUTHORIZE_MODES.has(
+          value.subscription.authorizeReferenceMode as ProfileStripeAuthorizeMode,
+        )
+      ) {
+        throw new TypeError(
+          "stripe.subscription.authorizeReferenceMode is invalid",
+        );
+      }
+      sub.authorizeReferenceMode = value.subscription
+        .authorizeReferenceMode as ProfileStripeAuthorizeMode;
+    }
+    if (value.subscription.plans !== undefined) {
+      if (!Array.isArray(value.subscription.plans)) {
+        throw new TypeError("stripe.subscription.plans must be an array");
+      }
+      sub.plans = value.subscription.plans.map((p, idx) =>
+        parseStripePlanConfig(p, `stripe.subscription.plans[${idx}]`),
+      );
+    }
+    if (value.subscription.onSubscriptionCompleteEffects !== undefined) {
+      sub.onSubscriptionCompleteEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionCompleteEffects,
+        "stripe.subscription.onSubscriptionCompleteEffects",
+      );
+    }
+    if (value.subscription.onSubscriptionCreatedEffects !== undefined) {
+      sub.onSubscriptionCreatedEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionCreatedEffects,
+        "stripe.subscription.onSubscriptionCreatedEffects",
+      );
+    }
+    if (value.subscription.onSubscriptionUpdateEffects !== undefined) {
+      sub.onSubscriptionUpdateEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionUpdateEffects,
+        "stripe.subscription.onSubscriptionUpdateEffects",
+      );
+    }
+    if (value.subscription.onSubscriptionCancelEffects !== undefined) {
+      sub.onSubscriptionCancelEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionCancelEffects,
+        "stripe.subscription.onSubscriptionCancelEffects",
+      );
+    }
+    if (value.subscription.onSubscriptionDeletedEffects !== undefined) {
+      sub.onSubscriptionDeletedEffects = parseStripeEffectList(
+        value.subscription.onSubscriptionDeletedEffects,
+        "stripe.subscription.onSubscriptionDeletedEffects",
+      );
+    }
+    config.subscription = sub;
+  }
+  if (value.onCustomerCreateEffects !== undefined) {
+    config.onCustomerCreateEffects = parseStripeEffectList(
+      value.onCustomerCreateEffects,
+      "stripe.onCustomerCreateEffects",
+    );
+  }
+  if (value.onEventEffects !== undefined) {
+    config.onEventEffects = parseStripeEffectList(
+      value.onEventEffects,
+      "stripe.onEventEffects",
+    );
+  }
+  if (value.schema !== undefined) {
+    if (!isPlainRecord(value.schema)) {
+      throw new TypeError("stripe.schema must be a plain object");
+    }
+    assertKnownKeys(
+      value.schema,
+      new Set(["subscription", "user", "organization"]),
+      "stripe.schema",
+    );
+    const schema: ProfileStripeSchemaConfig = {};
+    const subscriptionFields = new Set([
+      "plan",
+      "referenceId",
+      "stripeCustomerId",
+      "stripeSubscriptionId",
+      "status",
+      "periodStart",
+      "periodEnd",
+      "cancelAtPeriodEnd",
+      "cancelAt",
+      "canceledAt",
+      "endedAt",
+      "seats",
+      "trialStart",
+      "trialEnd",
+      "billingInterval",
+      "stripeScheduleId",
+    ]);
+    if (value.schema.subscription !== undefined) {
+      if (!isPlainRecord(value.schema.subscription)) {
+        throw new TypeError("stripe.schema.subscription must be a plain object");
+      }
+      assertKnownKeys(
+        value.schema.subscription,
+        new Set(["modelName", "fields"]),
+        "stripe.schema.subscription",
+      );
+      const subSchema: { modelName?: string; fields?: Record<string, string> } =
+        {};
+      if (value.schema.subscription.modelName !== undefined) {
+        if (
+          typeof value.schema.subscription.modelName !== "string" ||
+          !API_KEY_COLUMN_NAME.test(value.schema.subscription.modelName)
+        ) {
+          throw new TypeError(
+            "stripe.schema.subscription.modelName must be a valid table name",
+          );
+        }
+        subSchema.modelName = value.schema.subscription.modelName;
+      }
+      if (value.schema.subscription.fields !== undefined) {
+        if (!isPlainRecord(value.schema.subscription.fields)) {
+          throw new TypeError(
+            "stripe.schema.subscription.fields must be a plain object",
+          );
+        }
+        const fields: Record<string, string> = {};
+        for (const [canonical, column] of Object.entries(
+          value.schema.subscription.fields,
+        )) {
+          if (!subscriptionFields.has(canonical)) {
+            throw new TypeError(
+              `stripe.schema.subscription.fields.${canonical} is not a subscription field`,
+            );
+          }
+          if (typeof column !== "string" || !API_KEY_COLUMN_NAME.test(column)) {
+            throw new TypeError(
+              `stripe.schema.subscription.fields.${canonical} must be a column name`,
+            );
+          }
+          fields[canonical] = column;
+        }
+        if (Object.keys(fields).length > 0) {
+          subSchema.fields = fields;
+        }
+      }
+      schema.subscription = subSchema;
+    }
+    for (const modelKey of ["user", "organization"] as const) {
+      const modelVal = value.schema[modelKey];
+      if (modelVal !== undefined) {
+        if (!isPlainRecord(modelVal)) {
+          throw new TypeError(`stripe.schema.${modelKey} must be a plain object`);
+        }
+        assertKnownKeys(
+          modelVal,
+          new Set(["fields"]),
+          `stripe.schema.${modelKey}`,
+        );
+        const modelSchema: { fields?: { stripeCustomerId?: string } } = {};
+        if (modelVal.fields !== undefined) {
+          if (!isPlainRecord(modelVal.fields)) {
+            throw new TypeError(
+              `stripe.schema.${modelKey}.fields must be a plain object`,
+            );
+          }
+          assertKnownKeys(
+            modelVal.fields,
+            new Set(["stripeCustomerId"]),
+            `stripe.schema.${modelKey}.fields`,
+          );
+          if (modelVal.fields.stripeCustomerId !== undefined) {
+            if (
+              typeof modelVal.fields.stripeCustomerId !== "string" ||
+              !API_KEY_COLUMN_NAME.test(modelVal.fields.stripeCustomerId)
+            ) {
+              throw new TypeError(
+                `stripe.schema.${modelKey}.fields.stripeCustomerId must be a column name`,
+              );
+            }
+            modelSchema.fields = {
+              stripeCustomerId: modelVal.fields.stripeCustomerId,
+            };
+          }
+        }
+        schema[modelKey] = modelSchema;
+      }
+    }
+    config.schema = schema;
+  }
+  return config;
+}
+
+const I18N_DETECTION_STRATEGIES = new Set<ProfileI18nDetection>([
+  "header",
+  "cookie",
+  "session",
+  "callback",
+]);
+
+const OPEN_API_THEMES = new Set<ProfileOpenApiTheme>([
+  "alternate",
+  "default",
+  "moon",
+  "purple",
+  "solarized",
+  "bluePlanet",
+  "saturn",
+  "kepler",
+  "mars",
+  "deepSpace",
+  "laserwave",
+  "none",
+]);
+
+const I18N_LOCALE_TOKEN = /^[A-Za-z0-9_-]{1,64}$/;
+const I18N_CODE_TOKEN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const I18N_COOKIE_TOKEN = /^[^\x00-\x20\x7f;=]{1,128}$/;
+const I18N_HEADER_TOKEN = /^[A-Za-z0-9-]{1,128}$/;
+const I18N_FIELD_TOKEN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const OPEN_API_NONCE_TOKEN = /^[^\x00-\x20\x7f"'<>\\`]{1,256}$/;
+
+export function parseI18nConfig(value: unknown): ProfileI18nConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile i18n must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set([
+      "translations",
+      "defaultLocale",
+      "detection",
+      "localeCookie",
+      "userLocaleField",
+      "callback",
+    ]),
+    "i18n",
+  );
+  rejectCallbackValue(value, "i18n");
+  if (!isPlainRecord(value.translations)) {
+    throw new TypeError("i18n.translations must be a plain object");
+  }
+  const localeEntries = Object.entries(value.translations);
+  if (localeEntries.length === 0) {
+    throw new TypeError(
+      "i18n plugin: translations object is empty. At least one locale must be provided.",
+    );
+  }
+  const translations: Record<string, Record<string, string>> = {};
+  for (const [locale, dict] of localeEntries) {
+    if (!I18N_LOCALE_TOKEN.test(locale)) {
+      throw new TypeError(`i18n.translations locale "${locale}" is invalid`);
+    }
+    if (!isPlainRecord(dict)) {
+      throw new TypeError(
+        `i18n.translations.${locale} must be a plain object`,
+      );
+    }
+    const parsedDict: Record<string, string> = {};
+    for (const [code, message] of Object.entries(dict)) {
+      if (!I18N_CODE_TOKEN.test(code)) {
+        throw new TypeError(
+          `i18n.translations.${locale}.${code} error code is invalid`,
+        );
+      }
+      if (
+        typeof message !== "string" ||
+        message.length > 4096 ||
+        /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(message)
+      ) {
+        throw new TypeError(
+          `i18n.translations.${locale}.${code} must be a bounded printable string`,
+        );
+      }
+      parsedDict[code] = message;
+    }
+    translations[locale] = parsedDict;
+  }
+  const result: ProfileI18nConfig = { translations };
+  if (value.defaultLocale !== undefined) {
+    if (
+      typeof value.defaultLocale !== "string" ||
+      !I18N_LOCALE_TOKEN.test(value.defaultLocale)
+    ) {
+      throw new TypeError("i18n.defaultLocale must be a valid locale token");
+    }
+    result.defaultLocale = value.defaultLocale;
+  }
+  if (value.detection !== undefined) {
+    if (!Array.isArray(value.detection)) {
+      throw new TypeError("i18n.detection must be an array");
+    }
+    const detection: ProfileI18nDetection[] = [];
+    for (const strategy of value.detection) {
+      if (
+        typeof strategy !== "string" ||
+        !I18N_DETECTION_STRATEGIES.has(strategy as ProfileI18nDetection)
+      ) {
+        throw new TypeError(
+          `i18n.detection contains unsupported strategy "${String(strategy)}"`,
+        );
+      }
+      detection.push(strategy as ProfileI18nDetection);
+    }
+    result.detection = detection;
+  }
+  if (value.localeCookie !== undefined) {
+    if (
+      typeof value.localeCookie !== "string" ||
+      !I18N_COOKIE_TOKEN.test(value.localeCookie)
+    ) {
+      throw new TypeError("i18n.localeCookie must be a valid cookie name");
+    }
+    result.localeCookie = value.localeCookie;
+  }
+  if (value.userLocaleField !== undefined) {
+    if (
+      typeof value.userLocaleField !== "string" ||
+      !I18N_FIELD_TOKEN.test(value.userLocaleField)
+    ) {
+      throw new TypeError(
+        "i18n.userLocaleField must be a valid identifier",
+      );
+    }
+    result.userLocaleField = value.userLocaleField;
+  }
+  if (value.callback !== undefined) {
+    if (!isPlainRecord(value.callback)) {
+      throw new TypeError("i18n.callback must be a plain object");
+    }
+    rejectCallbackValue(value.callback, "i18n.callback");
+    const kind = value.callback.kind;
+    if (kind === "header") {
+      assertKnownKeys(value.callback, new Set(["kind", "name"]), "i18n.callback");
+      if (
+        typeof value.callback.name !== "string" ||
+        !I18N_HEADER_TOKEN.test(value.callback.name)
+      ) {
+        throw new TypeError(
+          "i18n.callback.name must be a valid HTTP header name",
+        );
+      }
+      result.callback = { kind: "header", name: value.callback.name };
+    } else if (kind === "query") {
+      assertKnownKeys(value.callback, new Set(["kind", "name"]), "i18n.callback");
+      if (
+        typeof value.callback.name !== "string" ||
+        !/^[A-Za-z0-9_.-]{1,128}$/.test(value.callback.name)
+      ) {
+        throw new TypeError(
+          "i18n.callback.name must be a valid query parameter name",
+        );
+      }
+      result.callback = { kind: "query", name: value.callback.name };
+    } else if (kind === "fixed") {
+      assertKnownKeys(
+        value.callback,
+        new Set(["kind", "locale"]),
+        "i18n.callback",
+      );
+      if (
+        typeof value.callback.locale !== "string" ||
+        !I18N_LOCALE_TOKEN.test(value.callback.locale)
+      ) {
+        throw new TypeError(
+          "i18n.callback.locale must be a valid locale token",
+        );
+      }
+      result.callback = { kind: "fixed", locale: value.callback.locale };
+    } else {
+      throw new TypeError(
+        `i18n.callback.kind must be "header", "query", or "fixed"`,
+      );
+    }
+  }
+  return result;
+}
+
+export function parseOpenApiConfig(value: unknown): ProfileOpenApiConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile openApi must be a plain object");
+  }
+  assertKnownKeys(
+    value,
+    new Set(["path", "disableDefaultReference", "theme", "nonce"]),
+    "openApi",
+  );
+  rejectCallbackValue(value, "openApi");
+  const result: ProfileOpenApiConfig = {};
+  if (value.path !== undefined) {
+    if (
+      typeof value.path !== "string" ||
+      !value.path.startsWith("/") ||
+      value.path.length > 256 ||
+      /[\x00-\x20\x7f?#]/.test(value.path) ||
+      value.path === "/open-api/generate-schema"
+    ) {
+      throw new TypeError(
+        "openApi.path must be a valid route path starting with '/'",
+      );
+    }
+    result.path = value.path;
+  }
+  if (value.disableDefaultReference !== undefined) {
+    if (typeof value.disableDefaultReference !== "boolean") {
+      throw new TypeError("openApi.disableDefaultReference must be a boolean");
+    }
+    result.disableDefaultReference = value.disableDefaultReference;
+  }
+  if (value.theme !== undefined) {
+    if (
+      typeof value.theme !== "string" ||
+      !OPEN_API_THEMES.has(value.theme as ProfileOpenApiTheme)
+    ) {
+      throw new TypeError(
+        `openApi.theme must be a supported Scalar theme`,
+      );
+    }
+    result.theme = value.theme as ProfileOpenApiTheme;
+  }
+  if (value.nonce !== undefined) {
+    if (
+      typeof value.nonce !== "string" ||
+      !OPEN_API_NONCE_TOKEN.test(value.nonce)
+    ) {
+      throw new TypeError(
+        "openApi.nonce must be a safe non-empty CSP nonce token",
+      );
+    }
+    result.nonce = value.nonce;
+  }
+  return result;
+}
+
+export function parseTestUtilsConfig(value: unknown): ProfileTestUtilsConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile testUtils must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["captureOTP"]), "testUtils");
+  rejectCallbackValue(value, "testUtils");
+  const result: ProfileTestUtilsConfig = {};
+  if (value.captureOTP !== undefined) {
+    if (typeof value.captureOTP !== "boolean") {
+      throw new TypeError("testUtils.captureOTP must be a boolean");
+    }
+    result.captureOTP = value.captureOTP;
+  }
+  return result;
 }
 
 export function parseOneTimeTokenConfig(
@@ -11873,6 +12865,24 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.oauthProxy !== undefined) {
     reference.oauthProxy = parseOAuthProxyConfig(profile.oauthProxy);
   }
+  if (profile.expo !== undefined) {
+    reference.expo = parseExpoConfig(profile.expo);
+  }
+  if (profile.electron !== undefined) {
+    reference.electron = parseElectronConfig(profile.electron);
+  }
+  if (profile.stripe !== undefined) {
+    reference.stripe = parseStripeConfig(profile.stripe);
+  }
+  if (profile.i18n !== undefined) {
+    reference.i18n = parseI18nConfig(profile.i18n);
+  }
+  if (profile.openApi !== undefined) {
+    reference.openApi = parseOpenApiConfig(profile.openApi);
+  }
+  if (profile.testUtils !== undefined) {
+    reference.testUtils = parseTestUtilsConfig(profile.testUtils);
+  }
   if (profile.bearer !== undefined) {
     reference.bearer = parseBearerConfig(profile.bearer);
   }
@@ -11978,6 +12988,12 @@ export function validateReferenceProfile(
   if (value.genericOAuth !== undefined) parseGenericOAuthConfig(value.genericOAuth);
   if (value.oauthPopup !== undefined) parseOAuthPopupConfig(value.oauthPopup);
   if (value.oauthProxy !== undefined) parseOAuthProxyConfig(value.oauthProxy);
+  if (value.expo !== undefined) parseExpoConfig(value.expo);
+  if (value.electron !== undefined) parseElectronConfig(value.electron);
+  if (value.stripe !== undefined) parseStripeConfig(value.stripe);
+  if (value.i18n !== undefined) parseI18nConfig(value.i18n);
+  if (value.openApi !== undefined) parseOpenApiConfig(value.openApi);
+  if (value.testUtils !== undefined) parseTestUtilsConfig(value.testUtils);
   if (value.bearer !== undefined) parseBearerConfig(value.bearer);
   if (value.oneTimeToken !== undefined) {
     parseOneTimeTokenConfig(value.oneTimeToken);

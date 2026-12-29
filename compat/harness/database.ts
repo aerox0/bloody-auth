@@ -451,8 +451,15 @@ export async function withDatabase<T>(
         options.migrate,
       );
       let cloned = false;
+      const cloneClient = await active.adminPool.connect();
+      let cloneLocked = false;
       try {
-        await active.adminPool.query(
+        await cloneClient.query(
+          "SELECT pg_advisory_lock(hashtext($1)::bigint)",
+          [`clone:${templateName}`],
+        );
+        cloneLocked = true;
+        await cloneClient.query(
           `CREATE DATABASE "${database}" TEMPLATE "${templateName}"`,
         );
         ownedDatabases.add(database);
@@ -461,9 +468,18 @@ export async function withDatabase<T>(
         // Fall back to a fresh database migrated directly when template
         // cloning is unavailable (for example if the template has a
         // lingering connection).
-        await active.adminPool
+        await cloneClient
           .query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
           .catch(() => {});
+      } finally {
+        if (cloneLocked) {
+          await cloneClient
+            .query("SELECT pg_advisory_unlock(hashtext($1)::bigint)", [
+              `clone:${templateName}`,
+            ])
+            .catch(() => {});
+        }
+        cloneClient.release();
       }
       if (!cloned) {
         await active.adminPool.query(`CREATE DATABASE "${database}"`);
@@ -502,11 +518,12 @@ export async function withDatabase<T>(
 
   const cleanupErrors: unknown[] = [];
   const newPeers = [...owner.peers].reverse();
-  for (const peer of newPeers) {
-    try {
-      await peer.close();
-    } catch (error) {
-      cleanupErrors.push(error);
+  const closeResults = await Promise.allSettled(
+    newPeers.map((peer) => peer.close()),
+  );
+  for (const outcome of closeResults) {
+    if (outcome.status === "rejected") {
+      cleanupErrors.push(outcome.reason);
     }
   }
   if (options?.retainDatabase === false) {
@@ -622,4 +639,322 @@ export async function closeDatabaseFixture(): Promise<void> {
       .join("; ");
     throw new Error(`Database fixture teardown failed: ${message}`);
   }
+}
+
+export type ObservedDDLEvent = {
+  commandTag: string;
+  objectType: string;
+  schemaName: string | null;
+  objectIdentity: string | null;
+};
+
+export type SchemaCatalogSnapshot = {
+  tables: Array<{ table: string; kind: string }>;
+  columns: Array<{
+    table: string;
+    column: string;
+    type: string;
+    notNull: boolean;
+  }>;
+  constraints: Array<{
+    table: string;
+    name: string;
+    type: string;
+    definition: string;
+  }>;
+  indexes: Array<{
+    table: string;
+    name: string;
+    unique: boolean;
+    primary: boolean;
+  }>;
+};
+
+export type DDLObserver = {
+  unplannedDDL(): Promise<string[]>;
+  events(): Promise<ObservedDDLEvent[]>;
+  markPlannedBoundary(): Promise<void>;
+  catalogDiff(): Promise<string[]>;
+  uninstall(): Promise<void>;
+};
+
+const SAFE_PG_SCHEMA = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const DDL_AUDIT_SCHEMA = "_bloody_ddl_audit";
+
+async function snapshotSchemaCatalog(
+  pool: Pool,
+  schema: string,
+): Promise<SchemaCatalogSnapshot> {
+  const [tables, columns, constraints, indexes] = await Promise.all([
+    pool.query<{ table: string; kind: string }>(
+      `SELECT c.relname AS "table", c.relkind::text AS "kind"
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+        ORDER BY c.relkind, c.relname`,
+      [schema],
+    ),
+    pool.query<{
+      table: string;
+      column: string;
+      type: string;
+      notNull: boolean;
+    }>(
+      `SELECT c.relname AS "table",
+              a.attname AS "column",
+              pg_catalog.format_type(a.atttypid, a.atttypmod) AS "type",
+              a.attnotnull AS "notNull"
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+        WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
+          AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY c.relname, a.attnum`,
+      [schema],
+    ),
+    pool.query<{
+      table: string;
+      name: string;
+      type: string;
+      definition: string;
+    }>(
+      `SELECT c.relname AS "table",
+              con.conname AS "name",
+              con.contype::text AS "type",
+              pg_catalog.pg_get_constraintdef(con.oid, true) AS "definition"
+         FROM pg_catalog.pg_constraint con
+         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1
+        ORDER BY c.relname, con.conname`,
+      [schema],
+    ),
+    pool.query<{
+      table: string;
+      name: string;
+      unique: boolean;
+      primary: boolean;
+    }>(
+      `SELECT t.relname AS "table",
+              i.relname AS "name",
+              ix.indisunique AS "unique",
+              ix.indisprimary AS "primary"
+         FROM pg_catalog.pg_index ix
+         JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+         JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = $1
+        ORDER BY t.relname, i.relname`,
+      [schema],
+    ),
+  ]);
+  return {
+    tables: tables.rows,
+    columns: columns.rows,
+    constraints: constraints.rows,
+    indexes: indexes.rows,
+  };
+}
+
+function diffCatalogSnapshots(
+  before: SchemaCatalogSnapshot,
+  after: SchemaCatalogSnapshot,
+): string[] {
+  const diffs: string[] = [];
+  const checkSection = (
+    label: string,
+    prev: readonly unknown[],
+    next: readonly unknown[],
+  ): void => {
+    const prevSet = new Set(prev.map((entry) => JSON.stringify(entry)));
+    const nextSet = new Set(next.map((entry) => JSON.stringify(entry)));
+    for (const item of nextSet) {
+      if (!prevSet.has(item)) diffs.push(`catalog_added:${label}:${item}`);
+    }
+    for (const item of prevSet) {
+      if (!nextSet.has(item)) diffs.push(`catalog_removed:${label}:${item}`);
+    }
+  };
+  checkSection("tables", before.tables, after.tables);
+  checkSection("columns", before.columns, after.columns);
+  checkSection("constraints", before.constraints, after.constraints);
+  checkSection("indexes", before.indexes, after.indexes);
+  return diffs;
+}
+
+/// Install an isolated PostgreSQL event-trigger + catalog-snapshot DDL observer
+/// in a private `_bloody_ddl_audit` schema (invisible to `public` schema checks)
+/// to detect any unplanned DDL executed during live traffic or rollback.
+export async function installDDLObserver(
+  pool: Pool,
+  options?: { schema?: string },
+): Promise<DDLObserver> {
+  const schema = options?.schema ?? "public";
+  if (!SAFE_PG_SCHEMA.test(schema)) {
+    throw new TypeError(`Invalid schema name for DDL observer: ${schema}`);
+  }
+  await pool.query(`DROP EVENT TRIGGER IF EXISTS ${DDL_AUDIT_SCHEMA}_end`);
+  await pool.query(`DROP EVENT TRIGGER IF EXISTS ${DDL_AUDIT_SCHEMA}_drop`);
+  await pool.query(`DROP SCHEMA IF EXISTS "${DDL_AUDIT_SCHEMA}" CASCADE`);
+  await pool.query(`CREATE SCHEMA "${DDL_AUDIT_SCHEMA}"`);
+  await pool.query(`
+    CREATE TABLE "${DDL_AUDIT_SCHEMA}"."events" (
+      id bigserial PRIMARY KEY,
+      command_tag text NOT NULL,
+      object_type text NOT NULL,
+      schema_name text,
+      object_identity text,
+      recorded_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
+  await pool.query(`
+    CREATE FUNCTION "${DDL_AUDIT_SCHEMA}".record_ddl()
+    RETURNS event_trigger LANGUAGE plpgsql AS $$
+    DECLARE
+      r RECORD;
+    BEGIN
+      FOR r IN
+        SELECT command_tag, object_type, schema_name, object_identity
+        FROM pg_event_trigger_ddl_commands()
+      LOOP
+        IF COALESCE(r.schema_name, '') <> '${DDL_AUDIT_SCHEMA}'
+           AND COALESCE(r.object_identity, '') NOT LIKE '${DDL_AUDIT_SCHEMA}.%'
+           AND COALESCE(r.object_identity, '') <> '${DDL_AUDIT_SCHEMA}'
+           AND COALESCE(r.object_identity, '') NOT LIKE '${DDL_AUDIT_SCHEMA}_%'
+        THEN
+          INSERT INTO "${DDL_AUDIT_SCHEMA}"."events"
+            (command_tag, object_type, schema_name, object_identity)
+          VALUES
+            (r.command_tag, COALESCE(r.object_type, ''), r.schema_name, r.object_identity);
+        END IF;
+      END LOOP;
+    END;
+    $$;
+  `);
+  await pool.query(`
+    CREATE FUNCTION "${DDL_AUDIT_SCHEMA}".record_drop()
+    RETURNS event_trigger LANGUAGE plpgsql AS $$
+    DECLARE
+      r RECORD;
+    BEGIN
+      FOR r IN
+        SELECT object_type, schema_name, object_identity
+        FROM pg_event_trigger_dropped_objects()
+      LOOP
+        IF COALESCE(r.schema_name, '') <> '${DDL_AUDIT_SCHEMA}'
+           AND COALESCE(r.object_identity, '') NOT LIKE '${DDL_AUDIT_SCHEMA}.%'
+           AND COALESCE(r.object_identity, '') <> '${DDL_AUDIT_SCHEMA}'
+           AND COALESCE(r.object_identity, '') NOT LIKE '${DDL_AUDIT_SCHEMA}_%'
+        THEN
+          INSERT INTO "${DDL_AUDIT_SCHEMA}"."events"
+            (command_tag, object_type, schema_name, object_identity)
+          VALUES
+            ('DROP', COALESCE(r.object_type, ''), r.schema_name, r.object_identity);
+        END IF;
+      END LOOP;
+    END;
+    $$;
+  `);
+  await pool.query(`
+    CREATE EVENT TRIGGER ${DDL_AUDIT_SCHEMA}_end
+    ON ddl_command_end
+    EXECUTE FUNCTION "${DDL_AUDIT_SCHEMA}".record_ddl()
+  `);
+  await pool.query(`
+    CREATE EVENT TRIGGER ${DDL_AUDIT_SCHEMA}_drop
+    ON sql_drop
+    EXECUTE FUNCTION "${DDL_AUDIT_SCHEMA}".record_drop()
+  `);
+
+  let baselineEventId = 0;
+  let baselineCatalog = await snapshotSchemaCatalog(pool, schema);
+  let uninstalled = false;
+
+  const readEvents = async (): Promise<ObservedDDLEvent[]> => {
+    const rows = await pool.query<{
+      command_tag: string;
+      object_type: string;
+      schema_name: string | null;
+      object_identity: string | null;
+    }>(
+      `SELECT command_tag, object_type, schema_name, object_identity
+         FROM "${DDL_AUDIT_SCHEMA}"."events"
+        WHERE id > $1
+        ORDER BY id ASC`,
+      [baselineEventId],
+    );
+    return rows.rows.map((row) => ({
+      commandTag: row.command_tag,
+      objectType: row.object_type,
+      schemaName: row.schema_name,
+      objectIdentity: row.object_identity,
+    }));
+  };
+
+  return {
+    async events() {
+      return await readEvents();
+    },
+    async catalogDiff() {
+      const current = await snapshotSchemaCatalog(pool, schema);
+      return diffCatalogSnapshots(baselineCatalog, current);
+    },
+    async unplannedDDL() {
+      const [events, catalogDiffs] = await Promise.all([
+        readEvents(),
+        snapshotSchemaCatalog(pool, schema).then((current) =>
+          diffCatalogSnapshots(baselineCatalog, current),
+        ),
+      ]);
+      const formatted = events.map((event) =>
+        [
+          event.commandTag,
+          event.objectType,
+          event.objectIdentity ?? event.schemaName ?? "",
+        ]
+          .filter((part) => part.length > 0)
+          .join(" "),
+      );
+      return [...formatted, ...catalogDiffs];
+    },
+    async markPlannedBoundary() {
+      const maxRow = await pool.query<{ max_id: string | null }>(
+        `SELECT MAX(id)::text AS max_id FROM "${DDL_AUDIT_SCHEMA}"."events"`,
+      );
+      baselineEventId = Number(maxRow.rows[0]?.max_id ?? "0");
+      baselineCatalog = await snapshotSchemaCatalog(pool, schema);
+    },
+    async uninstall() {
+      if (uninstalled) return;
+      uninstalled = true;
+      await pool.query(`DROP EVENT TRIGGER IF EXISTS ${DDL_AUDIT_SCHEMA}_end`);
+      await pool.query(`DROP EVENT TRIGGER IF EXISTS ${DDL_AUDIT_SCHEMA}_drop`);
+      await pool.query(`DROP SCHEMA IF EXISTS "${DDL_AUDIT_SCHEMA}" CASCADE`);
+    },
+  };
+}
+
+/// Count active PostgreSQL connections for the current (or named) database,
+/// optionally filtered by `application_name`, excluding the querying backend.
+export async function countDatabaseConnections(
+  pool: Pool,
+  options?: { database?: string; applicationName?: string },
+): Promise<number> {
+  const params: unknown[] = [];
+  const clauses = ["pid <> pg_backend_pid()"];
+  if (options?.database) {
+    params.push(options.database);
+    clauses.push(`datname = $${params.length}`);
+  } else {
+    clauses.push("datname = current_database()");
+  }
+  if (options?.applicationName) {
+    params.push(options.applicationName);
+    clauses.push(`application_name = $${params.length}`);
+  }
+  const result = await pool.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count FROM pg_stat_activity WHERE ${clauses.join(" AND ")}`,
+    params,
+  );
+  return Number(result.rows[0]?.count ?? "0");
 }

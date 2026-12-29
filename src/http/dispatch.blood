@@ -122,6 +122,8 @@ pub struct Call {
     pub route_params: Vec<RouteParam> = Vec.new<RouteParam>(),
     pub headers: Vec<Header> = Vec.new<Header>(),
     pub emulated_session: Option<SessionContext> = Option.None,
+    pub raw_body: Vec<u8> = Vec.new<u8>(),
+    pub op_id: str = "",
 }
 
 /// One operation answer: status, body bytes and ordered headers. Multiple
@@ -591,6 +593,18 @@ pub fn execute_operation(
                 oauth_popup_handle(call)?
             } else if op.id == "oAuthProxy" || op.id == "oauthProxyCompletion" {
                 oauth_proxy_handle(call)?
+            } else if expo_operation(op.id.clone()) {
+                expo_handle_op(op.id.clone(), call)?
+            } else if electron_operation(op.id.clone()) {
+                electron_handle_op(op.id.clone(), call)?
+            } else if stripe_operation(op.id.clone()) {
+                stripe_handle_op(op.id.clone(), call)?
+            } else if open_api_operation(op.id.clone()) {
+                let open_api_call: Call = Call {
+                    op_id: op.id.clone(),
+                    ..call.clone()
+                }
+                open_api_handle_with_registry(auth.registry.clone(), open_api_call)?
             } else if two_factor_operation(op.id.clone()) {
                 two_factor_handle_op(op.id.clone(), call)?
             } else if email_otp_operation(op.id.clone()) {
@@ -626,6 +640,9 @@ pub fn execute_operation(
             } else if admin_operation(op.id.clone()) {
                 admin_handle_op(op.id.clone(), call)
             } else if organization_operation(op.id.clone()) {
+                if op.id == "deleteOrganization" {
+                    stripe_before_delete_organization(call.clone())?
+                }
                 organization_handle_op(op.id.clone(), call)?
             } else if op.id == "listUserAccounts" {
                 list_accounts(call)
@@ -651,6 +668,7 @@ pub fn execute_operation(
     {
         return base_reply
     }
+    hook_call.op_id = op.id.clone()
     session_after_reply(hook_call, base_reply, Option.None)
 }
 
@@ -752,10 +770,11 @@ pub fn dispatch_handle(
         .None => {},
     }
     let allowed_types: Vec<str> = if method is http.Method.Post
-        && route_path == "/get-session"
+        && (route_path == "/get-session" || route_path == "/stripe/webhook")
     {
-        // Upstream `/get-session` declares disableBody: true, so POST bodies
-        // (including malformed/non-JSON ones) are ignored rather than rejected.
+        // Upstream `/get-session` and `/stripe/webhook` declare disableBody: true,
+        // so bodies are not pre-parsed as JSON or restricted by media type before
+        // the handler runs (and `/stripe/webhook` verifies raw bytes first).
         Vec.new<str>()
     } else {
         allowed_media_types_for_path(route_path.clone())
@@ -769,6 +788,12 @@ pub fn dispatch_handle(
     )
 
     let body_bytes: [u8] = req.body_bytes()
+    let raw_body: Vec<u8> = Vec.with_capacity<u8>(body_bytes.len())
+    let mut_bi: u64 = 0u64
+    while mut_bi < body_bytes.len() {
+        raw_body.push(body_bytes[mut_bi])
+        mut_bi += 1u64
+    }
     let input: str = std.bytes.to_str(body_bytes) ?? ""
     let query: str = std.bytes.to_str(req.query()) ?? ""
     let content_type: Option<str> = req.header("Content-Type")
@@ -817,12 +842,14 @@ pub fn dispatch_handle(
         config: auth.config.clone(),
         route_params: route_params,
         headers: request_headers_from_raw(req.rx.view_of()),
+        raw_body: raw_body,
     }
     let resolved: Option<str> = resolve_ip(call)
     match resolved {
         .Some(address) => call.remote_addr = address,
         .None => {},
     }
+    call = expo_on_request(auth.config.clone(), call)
 
     if auth.config.features.mcp
         && auth.config.mcp.enabled
@@ -868,16 +895,41 @@ pub fn dispatch_handle(
         .None => return http.Response.empty(404u16),
     }
 
-    let middleware_outcome: Result<(), AuthError> = try {
+    let body_outcome: Result<(), AuthError> = try {
         validate_body(call)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match body_outcome {
+        .Ok(()) => (),
+        .Err(err) => {
+            let err_rep: Reply = error_reply(err)
+            let localized: Reply = i18n_after_reply(call.clone(), move err_rep)
+            return reply_to_response(move localized)
+        },
+    }
+
+    let origin_outcome: Result<(), AuthError> = try {
         validate_origin(call)?
         Result.Ok(())
     } catch {
         e => Result.Err(e),
     }
-    match middleware_outcome {
+    match origin_outcome {
         .Ok(()) => (),
-        .Err(err) => return reply_to_response(error_reply(err)),
+        .Err(err) => {
+            let err_rep: Reply = error_reply(err)
+            // Upstream global CSRF middleware short-circuits before endpoint
+            // after-hooks when a Cookie header is present; unauthenticated
+            // endpoint origin errors flow through after-hooks (i18n).
+            let localized: Reply = if call.cookie is Option.None {
+                i18n_after_reply(call.clone(), move err_rep)
+            } else {
+                err_rep
+            }
+            return reply_to_response(move localized)
+        },
     }
 
     if has_hook(auth, .BeforeFeature) {
@@ -910,7 +962,11 @@ pub fn dispatch_handle(
     call = match api_key_hook {
         .Ok(value) => value,
         .Err(failure) => {
-            return reply_to_response(api_key_failure_reply(failure))
+            let localized: Reply = i18n_after_reply(
+                call.clone(),
+                api_key_failure_reply(failure),
+            )
+            return reply_to_response(move localized)
         },
     }
     if auth.config.features.oauth_provider
@@ -972,7 +1028,8 @@ pub fn dispatch_handle(
     } else {
         reply_route
     }
-    reply_to_response(move reply_feature)
+    let reply_i18n: Reply = i18n_after_reply(call.clone(), move reply_feature)
+    reply_to_response(move reply_i18n)
 }
 
 pub fn dispatch_invoke(
@@ -1050,11 +1107,23 @@ pub fn dispatch_invoke(
         pending_headers: Vec.new<Header>(),
         config: auth.config.clone(),
         headers: ctx.headers.clone(),
+        raw_body: std.bytes.of_str(input.clone()),
     }
     let bearer_call: Call = bearer_before_call(auth.config.clone(), initial_call)
-    let api_key_call: Call = match api_key_before_call(auth.config.clone(), bearer_call) {
+    let api_key_call: Call = match api_key_before_call(auth.config.clone(), bearer_call.clone()) {
         .Ok(value) => value,
-        .Err(failure) => fail api_key_auth_error_from_failure(failure),
+        .Err(failure) => fail i18n_localize_auth_error(
+            bearer_call,
+            api_key_auth_error_from_failure(failure),
+        ),
     };
-    execute_operation(auth, operation, api_key_call)?
+    let invoke_outcome: Result<Reply, AuthError> = try {
+        Result.Ok(execute_operation(auth, operation, api_key_call.clone())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match invoke_outcome {
+        .Ok(reply) => i18n_after_reply(api_key_call, move reply),
+        .Err(err) => fail i18n_localize_auth_error(api_key_call, err),
+    }
 }

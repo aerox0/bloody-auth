@@ -6,6 +6,14 @@ namespace bloody_auth_probe
 pub fn protocols_probe_handles(operation: str) -> bool {
     operation.starts_with("bearer.facade.")
         || operation.starts_with("bearer.direct.")
+        || operation.starts_with("expo.facade.")
+        || operation.starts_with("expo.direct.")
+        || operation.starts_with("electron.facade.")
+        || operation.starts_with("electron.direct.")
+        || operation.starts_with("stripe.facade.")
+        || operation.starts_with("stripe.direct.")
+        || operation.starts_with("openApi.facade.")
+        || operation.starts_with("openApi.direct.")
         || operation.starts_with("oneTimeToken.facade.")
         || operation.starts_with("oneTimeToken.direct.")
         || operation.starts_with("apiKey.facade.")
@@ -500,6 +508,35 @@ pub fn protocols_probe_execute(
             ctx.clone(),
             body_json.clone(),
         )
+    }
+    if operation.starts_with("expo.".clone()) {
+        return protocols_expo_probe(
+            auth,
+            operation,
+            input.clone(),
+            ctx.clone(),
+        )
+    }
+    if operation.starts_with("electron.".clone()) {
+        return protocols_electron_probe(
+            auth,
+            operation,
+            input.clone(),
+            ctx.clone(),
+            body_json.clone(),
+        )
+    }
+    if operation.starts_with("stripe.".clone()) {
+        return protocols_stripe_probe(
+            auth,
+            operation,
+            input.clone(),
+            ctx.clone(),
+            body_json.clone(),
+        )
+    }
+    if operation.starts_with("openApi.".clone()) {
+        return protocols_open_api_probe(auth, operation, ctx.clone())
     }
     let suffix: str =
         if operation.starts_with("oneTimeToken.facade.".clone()) {
@@ -4017,5 +4054,680 @@ pub fn protocols_scim_probe(
     match outcome {
         .Ok(value) => protocols_scim_ok(value, is_facade),
         .Err(err) => protocols_scim_error(err, is_facade),
+    }
+}
+
+
+priv fn protocols_mobile_str_field(
+    obj: std.json.Value,
+    key: str,
+) -> Option<str> {
+    match protocols_field(obj, key) {
+        .Some(v) => match v {
+            .Str { value } => Option.Some(value),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn protocols_expo_query_value(
+    input: std.json.Value,
+) -> std.json.Value {
+    match protocols_field(input, "query".clone()) {
+        .Some(v) => v,
+        .None => try {
+            std.json.decode_bytes<std.json.Value>(
+                std.bytes.of_str("{}".clone()).view_of(),
+            )?
+        } catch {
+            _ => std.json.Value.Null,
+        },
+    }
+}
+
+pub fn protocols_expo_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+    ctx: bloody_auth.TrustedContext,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    http.Client,
+} {
+    let is_facade: bool = operation.starts_with("expo.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["expo.facade.".len..operation.len].clone()
+    } else {
+        operation["expo.direct.".len..operation.len].clone()
+    };
+    if suffix != "expoAuthorizationProxy" && suffix != "authorizationProxy" {
+        return Result.Err(protocols_input_error("unknown expo direct operation"))
+    }
+    let query_val: std.json.Value = protocols_expo_query_value(input)
+    let payload: str = std.json.encode(query_val.clone())
+    if is_facade {
+        let auth_url: str = match protocols_mobile_str_field(
+            query_val.clone(),
+            "authorizationURL".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return protocols_facade_validation_error(
+                "[query.authorizationURL] Invalid input: expected string, received undefined".clone(),
+            ),
+        };
+        let oauth_state: Option<str> = protocols_mobile_str_field(
+            query_val,
+            "oauthState".clone(),
+        )
+        let outcome: Result<
+            bloody_auth.ExpoAuthorizationProxyOutput,
+            bloody_auth.AuthError,
+        > = try {
+            Result.Ok(bloody_auth.api_expo_authorization_proxy(
+                auth,
+                ctx,
+                bloody_auth.ExpoAuthorizationProxyInput {
+                    authorization_url: auth_url,
+                    oauth_state: oauth_state,
+                },
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok(out) => {
+                let loc_json: str = match out.location {
+                    .Some(l) => bloody_auth.json_quote(l),
+                    .None => "null".clone(),
+                };
+                let headers_json: str = protocols_headers_json(out.headers)
+                let text: str =
+                    "{\"ok\":true,\"status\":${out.status},\"value\":{\"location\":${loc_json}},\"headers\":${headers_json}}"
+                protocols_parse_json(text)
+            },
+            .Err(err) => protocols_error_envelope(err, true),
+        }
+    }
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, "expoAuthorizationProxy", payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => {
+            if reply.status >= 300u16 && reply.status < 400u16 {
+                let loc_json: str = match reply.header("Location".clone()) {
+                    .Some(l) => bloody_auth.json_quote(l),
+                    .None => "null".clone(),
+                };
+                let headers_json: str = protocols_headers_json(reply.headers)
+                let text: str =
+                    "{\"ok\":true,\"status\":${reply.status},\"value\":{\"location\":${loc_json}},\"headers\":${headers_json}}"
+                protocols_parse_json(text)
+            } else {
+                protocols_reply_envelope(reply, false)
+            }
+        },
+        .Err(err) => protocols_error_envelope(err, false),
+    }
+}
+
+pub fn protocols_electron_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+    ctx: bloody_auth.TrustedContext,
+    body_json: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    http.Client,
+} {
+    let is_facade: bool = operation.starts_with("electron.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["electron.facade.".len..operation.len].clone()
+    } else {
+        operation["electron.direct.".len..operation.len].clone()
+    };
+    let op_id: str = if suffix == "electronInitOAuthProxy" || suffix == "initOAuthProxy" {
+        "electronInitOAuthProxy".clone()
+    } else if suffix == "electronTransferUser" || suffix == "transferUser" {
+        "electronTransferUser".clone()
+    } else if suffix == "electronToken" || suffix == "token" {
+        "electronToken".clone()
+    } else {
+        return Result.Err(protocols_input_error(
+            "unknown electron direct operation",
+        ))
+    };
+    let query_val: std.json.Value = protocols_expo_query_value(input.clone())
+    if is_facade {
+        if op_id == "electronInitOAuthProxy" {
+            let provider: str = match protocols_mobile_str_field(
+                query_val.clone(),
+                "provider".clone(),
+            ) {
+                .Some(v) => v,
+                .None => return protocols_facade_validation_error(
+                    "[query.provider] Invalid input: expected string, received undefined".clone(),
+                ),
+            };
+            let state: str = match protocols_mobile_str_field(
+                query_val.clone(),
+                "state".clone(),
+            ) {
+                .Some(v) => v,
+                .None => return protocols_facade_validation_error(
+                    "[query.state] Invalid input: expected string, received undefined".clone(),
+                ),
+            };
+            let code_challenge: str = match protocols_mobile_str_field(
+                query_val,
+                "code_challenge".clone(),
+            ) {
+                .Some(v) => v,
+                .None => return protocols_facade_validation_error(
+                    "[query.code_challenge] Invalid input: expected string, received undefined".clone(),
+                ),
+            };
+            let outcome: Result<
+                bloody_auth.ElectronInitOAuthProxyOutput,
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_electron_init_oauth_proxy(
+                    auth,
+                    ctx,
+                    bloody_auth.ElectronInitOAuthProxyInput {
+                        provider: provider,
+                        state: state,
+                        code_challenge: code_challenge,
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok(out) => {
+                    let headers_json: str = protocols_headers_json(out.headers)
+                    let value_json: str = if out.status >= 300u16 && out.status < 400u16 {
+                        let loc_json: str = match out.location {
+                            .Some(l) => bloody_auth.json_quote(l),
+                            .None => "null".clone(),
+                        };
+                        "{\"location\":${loc_json}}"
+                    } else {
+                        out.body ?? "null".clone()
+                    };
+                    let text: str =
+                        "{\"ok\":true,\"status\":${out.status},\"value\":${value_json},\"headers\":${headers_json}}"
+                    protocols_parse_json(text)
+                },
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        if op_id == "electronTransferUser" {
+            let client_id: str = match protocols_mobile_str_field(
+                query_val.clone(),
+                "client_id".clone(),
+            ) {
+                .Some(v) => v,
+                .None => return protocols_facade_validation_error(
+                    "[query.client_id] Invalid input: expected string, received undefined".clone(),
+                ),
+            };
+            let state: str = match protocols_mobile_str_field(
+                query_val.clone(),
+                "state".clone(),
+            ) {
+                .Some(v) => v,
+                .None => return protocols_facade_validation_error(
+                    "[query.state] Invalid input: expected string, received undefined".clone(),
+                ),
+            };
+            let code_challenge: str = match protocols_mobile_str_field(
+                query_val,
+                "code_challenge".clone(),
+            ) {
+                .Some(v) => v,
+                .None => return protocols_facade_validation_error(
+                    "[query.code_challenge] Invalid input: expected string, received undefined".clone(),
+                ),
+            };
+            let body_val: Option<std.json.Value> = protocols_field(input, "body".clone())
+            let callback_url: Option<str> = match body_val {
+                .Some(b) => protocols_mobile_str_field(b, "callbackURL".clone()),
+                .None => Option.None,
+            };
+            let outcome: Result<
+                (bloody_auth.ElectronTransferUserOutput, Vec<bloody_auth.Header>),
+                bloody_auth.AuthError,
+            > = try {
+                Result.Ok(bloody_auth.api_electron_transfer_user(
+                    auth,
+                    ctx,
+                    bloody_auth.ElectronTransferUserInput {
+                        client_id: client_id,
+                        state: state,
+                        code_challenge: code_challenge,
+                        callback_url: callback_url,
+                    },
+                )?)
+            } catch {
+                err => Result.Err(err),
+            };
+            return match outcome {
+                .Ok((out, headers)) => {
+                    let headers_json: str = protocols_headers_json(headers)
+                    let text: str =
+                        "{\"ok\":true,\"status\":200,\"value\":${std.json.encode(out)},\"headers\":${headers_json}}"
+                    protocols_parse_json(text)
+                },
+                .Err(err) => protocols_error_envelope(err, true),
+            }
+        }
+        let parsed_body: std.json.Value = try {
+            std.json.decode_bytes<std.json.Value>(
+                std.bytes.of_str(body_json).view_of(),
+            )?
+        } catch {
+            _ => return protocols_facade_validation_error(
+                "[body] Invalid input: expected object".clone(),
+            ),
+        };
+        let token: str = match protocols_mobile_str_field(
+            parsed_body.clone(),
+            "token".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return protocols_facade_validation_error(
+                "[body.token] Invalid input: expected string, received undefined".clone(),
+            ),
+        };
+        let state: str = match protocols_mobile_str_field(
+            parsed_body.clone(),
+            "state".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return protocols_facade_validation_error(
+                "[body.state] Invalid input: expected string, received undefined".clone(),
+            ),
+        };
+        let code_verifier: str = match protocols_mobile_str_field(
+            parsed_body,
+            "code_verifier".clone(),
+        ) {
+            .Some(v) => v,
+            .None => return protocols_facade_validation_error(
+                "[body.code_verifier] Invalid input: expected string, received undefined".clone(),
+            ),
+        };
+        let outcome: Result<
+            (bloody_auth.ElectronTokenOutput, Vec<bloody_auth.Header>),
+            bloody_auth.AuthError,
+        > = try {
+            Result.Ok(bloody_auth.api_electron_token(
+                auth,
+                ctx,
+                bloody_auth.ElectronTokenInput {
+                    token: token,
+                    state: state,
+                    code_verifier: code_verifier,
+                },
+            )?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match outcome {
+            .Ok((out, headers)) => {
+                let headers_json: str = protocols_headers_json(headers)
+                let text: str =
+                    "{\"ok\":true,\"status\":200,\"value\":${std.json.encode(out)},\"headers\":${headers_json}}"
+                protocols_parse_json(text)
+            },
+            .Err(err) => protocols_error_envelope(err, true),
+        }
+    }
+    let payload: str = if op_id == "electronInitOAuthProxy" {
+        std.json.encode(query_val)
+    } else if op_id == "electronTransferUser" {
+        let q_json: str = std.json.encode(query_val)
+        let merged_opt: Option<str> = try {
+            Option.Some(bloody_auth.merge_json_objects(body_json.clone(), q_json.clone())?)
+        } catch {
+            _ => Option.None,
+        };
+        match merged_opt {
+            .Some(merged) => merged,
+            .None => q_json,
+        }
+    } else {
+        body_json
+    };
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, payload)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match outcome {
+        .Ok(reply) => {
+            if reply.status >= 300u16 && reply.status < 400u16 {
+                let loc_json: str = match reply.header("Location".clone()) {
+                    .Some(l) => bloody_auth.json_quote(l),
+                    .None => "null".clone(),
+                };
+                let headers_json: str = protocols_headers_json(reply.headers)
+                let text: str =
+                    "{\"ok\":true,\"status\":${reply.status},\"value\":{\"location\":${loc_json}},\"headers\":${headers_json}}"
+                protocols_parse_json(text)
+            } else {
+                protocols_reply_envelope(reply, false)
+            }
+        },
+        .Err(err) => protocols_error_envelope(err, false),
+    }
+}
+
+priv fn protocols_stripe_encode_query(query_val: std.json.Value) -> str {
+    match query_val {
+        .Object { keys, values } => {
+            let out: str = ""
+            let mut_first: bool = true
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let v_opt: Option<str> = match values[i].clone() {
+                    .Str { value } => Option.Some(value.clone()),
+                    .Bool { value } => Option.Some(if value { "true".clone() } else { "false".clone() }),
+                    .Number { .. } => Option.Some(values[i].clone().encode()),
+                    _ => Option.None,
+                }
+                match v_opt {
+                    .Some(v) => {
+                        if !mut_first {
+                            out.push("&")
+                        }
+                        mut_first = false
+                        out.push(bloody_auth.url_search_params_encode(keys[i].clone()))
+                        out.push("=")
+                        out.push(bloody_auth.url_search_params_encode(v))
+                    },
+                    .None => (),
+                }
+                i += 1u64
+            }
+            out
+        },
+        _ => "".clone(),
+    }
+}
+
+pub fn protocols_stripe_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+    ctx: bloody_auth.TrustedContext,
+    body_json: str,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    http.Client,
+} {
+    let is_facade: bool = operation.starts_with("stripe.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["stripe.facade.".len..operation.len].clone()
+    } else {
+        operation["stripe.direct.".len..operation.len].clone()
+    }
+    let op_id: str = if suffix == "stripeWebhook" || suffix == "webhook" {
+        "stripeWebhook".clone()
+    } else if suffix == "upgradeSubscription" || suffix == "upgrade" {
+        "upgradeSubscription".clone()
+    } else if suffix == "cancelSubscription" || suffix == "cancel" {
+        "cancelSubscription".clone()
+    } else if suffix == "restoreSubscription" || suffix == "restore" {
+        "restoreSubscription".clone()
+    } else if suffix == "listActiveSubscriptions" || suffix == "list" {
+        "listActiveSubscriptions".clone()
+    } else if suffix == "subscriptionSuccess" || suffix == "success" {
+        "subscriptionSuccess".clone()
+    } else if suffix == "createBillingPortal" || suffix == "billingPortal" {
+        "createBillingPortal".clone()
+    } else {
+        return Result.Err(protocols_input_error("unknown stripe direct operation"))
+    }
+    let query_val: std.json.Value = match input.get_view("query") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let query_str: str = protocols_stripe_encode_query(query_val)
+
+    if op_id == "stripeWebhook" {
+        let raw_text: str = match input.get_view("rawBody") {
+            .Some(v) => match v.to_owned() {
+                .Str { value } => value,
+                _ => body_json.clone(),
+            },
+            .None => body_json.clone(),
+        }
+        let sig_opt: Option<str> = match input.get_view("signature") {
+            .Some(v) => match v.to_owned() {
+                .Str { value } => Option.Some(value),
+                _ => Option.None,
+            },
+            .None => Option.None,
+        }
+        let raw_bytes: Vec<u8> = std.bytes.of_str(raw_text)
+        let outcome: Result<bloody_auth.StripeWebhookOutput, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_stripe_webhook(
+                auth,
+                ctx,
+                raw_bytes.view_of(),
+                sig_opt,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(out) => {
+                let text: str = "{\"ok\":true,\"status\":200,\"value\":${std.json.encode(out)},\"headers\":[]}"
+                protocols_parse_json(text)
+            },
+            .Err(err) => protocols_error_envelope(err, is_facade),
+        }
+    }
+    if op_id == "listActiveSubscriptions" {
+        let outcome: Result<(std.json.Value, Vec<bloody_auth.Header>), bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_stripe_list_active_subscriptions(auth, ctx, query_str)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok((val, headers)) => {
+                let headers_json: str = protocols_headers_json(headers)
+                let text: str = "{\"ok\":true,\"status\":200,\"value\":${val.encode()},\"headers\":${headers_json}}"
+                protocols_parse_json(text)
+            },
+            .Err(err) => protocols_error_envelope(err, is_facade),
+        }
+    }
+    if op_id == "subscriptionSuccess" {
+        let outcome: Result<(Option<str>, u16, Vec<bloody_auth.Header>), bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_stripe_subscription_success(auth, ctx, query_str)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok((loc, status, headers)) => {
+                let loc_json: str = match loc {
+                    .Some(l) => bloody_auth.json_quote(l),
+                    .None => "null".clone(),
+                }
+                let headers_json: str = protocols_headers_json(headers)
+                let text: str = "{\"ok\":true,\"status\":${status},\"value\":{\"location\":${loc_json}},\"headers\":${headers_json}}"
+                protocols_parse_json(text)
+            },
+            .Err(err) => protocols_error_envelope(err, is_facade),
+        }
+    }
+    if is_facade {
+        let outcome: Result<(std.json.Value, Vec<bloody_auth.Header>), bloody_auth.AuthError> = try {
+            if op_id == "upgradeSubscription" {
+                Result.Ok(bloody_auth.api_stripe_upgrade_subscription(auth, ctx, body_json)?)
+            } else if op_id == "cancelSubscription" {
+                Result.Ok(bloody_auth.api_stripe_cancel_subscription(auth, ctx, body_json)?)
+            } else if op_id == "restoreSubscription" {
+                Result.Ok(bloody_auth.api_stripe_restore_subscription(auth, ctx, body_json)?)
+            } else {
+                Result.Ok(bloody_auth.api_stripe_create_billing_portal(auth, ctx, body_json)?)
+            }
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok((val, headers)) => {
+                let headers_json: str = protocols_headers_json(headers)
+                let text: str = "{\"ok\":true,\"status\":200,\"value\":${val.encode()},\"headers\":${headers_json}}"
+                protocols_parse_json(text)
+            },
+            .Err(err) => protocols_error_envelope(err, true),
+        }
+    }
+    let outcome: Result<bloody_auth.Reply, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.invoke(auth, ctx, op_id, body_json)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(reply) => protocols_reply_envelope(reply, false),
+        .Err(err) => protocols_error_envelope(err, false),
+    }
+}
+
+priv fn protocols_open_api_probe(
+    auth: bloody_auth.Auth,
+    operation: str,
+    ctx: bloody_auth.TrustedContext,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    http.Client,
+    sql.Db,
+    bloody_auth.CustomOperations,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+} {
+    let is_facade: bool = operation.starts_with("openApi.facade.".clone())
+    let suffix: str = if is_facade {
+        operation["openApi.facade.".len..operation.len].clone()
+    } else {
+        operation["openApi.direct.".len..operation.len].clone()
+    }
+    let op_id: str = if suffix == "generateOpenAPISchema" || suffix == "generateSchema" {
+        "generateOpenAPISchema".clone()
+    } else if suffix == "openAPIReference" || suffix == "reference" {
+        "openAPIReference".clone()
+    } else {
+        return Result.Err(protocols_input_error("unknown openApi direct operation"))
+    }
+    if op_id == "generateOpenAPISchema" {
+        let outcome: Result<std.json.Value, bloody_auth.AuthError> = try {
+            if is_facade {
+                Result.Ok(bloody_auth.api_open_api_generate_schema(auth, ctx)?)
+            } else {
+                let reply: bloody_auth.Reply = bloody_auth.invoke(auth, ctx, op_id, "".clone())?
+                let body_str: str = std.bytes.to_str(reply.body.view_of()) ?? "{}"
+                let parsed: std.json.Value = try {
+                    std.json.Value.parse(body_str)?
+                } catch {
+                    _ => std.json.Value.Null,
+                }
+                Result.Ok(parsed)
+            }
+        } catch {
+            err => Result.Err(err),
+        }
+        return match outcome {
+            .Ok(schema_val) => {
+                let text: str = "{\"ok\":true,\"status\":200,\"contentType\":\"application/json\",\"schema\":${schema_val.encode()}}"
+                protocols_parse_json(text)
+            },
+            .Err(err) => protocols_error_envelope(err, is_facade),
+        }
+    }
+    let outcome: Result<bloody_auth.OpenApiReferenceOutput, bloody_auth.AuthError> = try {
+        if is_facade {
+            Result.Ok(bloody_auth.api_open_api_reference(auth, ctx)?)
+        } else {
+            let reply: bloody_auth.Reply = bloody_auth.invoke(auth, ctx, op_id, "".clone())?
+            if reply.status >= 400u16 {
+                fail bloody_auth.AuthError.new(
+                    .Unsupported,
+                    reply.status,
+                    "NOT_FOUND".clone(),
+                    "Not Found".clone(),
+                )
+            }
+            let ct: str = reply.header("Content-Type".clone()) ?? "text/html".clone()
+            let html: str = std.bytes.to_str(reply.body.view_of()) ?? ""
+            Result.Ok(bloody_auth.OpenApiReferenceOutput {
+                status: reply.status,
+                content_type: ct,
+                html: html,
+            })
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    match outcome {
+        .Ok(out) => {
+            let text: str = "{\"ok\":true,\"status\":${out.status},\"contentType\":${bloody_auth.json_quote(out.content_type)},\"html\":${bloody_auth.json_quote(out.html)}}"
+            protocols_parse_json(text)
+        },
+        .Err(err) => protocols_error_envelope(err, is_facade),
     }
 }

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { basename, dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import type { BrowserContext, Page } from "playwright";
@@ -29,6 +29,7 @@ import {
   type SideId,
   type TestProxy,
 } from "./proxy.js";
+import type { HostMode, PairingLabel } from "./report.js";
 import { resolveCompatSdkEntry } from "./reference.js";
 import {
   attachPairRecorder,
@@ -278,6 +279,64 @@ function pairingConcurrency(): number {
   return parsed;
 }
 
+const SAFE_LEDGER_PROFILE_ID = /^[A-Za-z0-9._-]{1,64}$/;
+
+function pairingMetadata(pairing: Pairing): {
+  host: HostMode;
+  label: PairingLabel;
+} {
+  if (pairing.a === "upstream" && pairing.b === "upstream") {
+    return { host: "upstream", label: "upstream/upstream" };
+  }
+  const host: HostMode = pairing.bloodMode ?? "embedded";
+  if (pairing.a === "blood" && pairing.b === "blood") {
+    return { host, label: `blood/blood:${host}` };
+  }
+  if (pairing.a === "upstream" && pairing.b === "blood") {
+    return { host, label: `upstream/blood:${host}` };
+  }
+  return { host, label: `blood/upstream:${host}` };
+}
+
+function normalizeLedgerCaseFile(casePath: string | undefined): string {
+  if (!casePath) return "compat/cases/unknown.test.ts";
+  const rel = relative(COMPAT_ROOT, resolve(casePath)).replaceAll("\\", "/");
+  if (rel.startsWith("cases/") && !rel.includes("..")) {
+    return `compat/${rel}`;
+  }
+  return "compat/cases/unknown.test.ts";
+}
+
+function recordPairingObservation(
+  casePath: string | undefined,
+  profileId: string,
+  pairing: Pairing,
+  passed: boolean,
+): void {
+  const ledgerDir = process.env.BLOODY_PAIR_LEDGER_DIR;
+  if (!ledgerDir) return;
+  const meta = pairingMetadata(pairing);
+  const safeProfile = SAFE_LEDGER_PROFILE_ID.test(profileId)
+    ? profileId
+    : "redacted-profile";
+  const entry = JSON.stringify({
+    caseFile: normalizeLedgerCaseFile(casePath),
+    profileId: safeProfile,
+    host: meta.host,
+    pairing: meta.label,
+    passed,
+  });
+  try {
+    appendFileSync(
+      resolve(ledgerDir, `worker-${process.pid}.ndjson`),
+      `${entry}\n`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+  } catch {
+    // Best-effort ledger emission must never interfere with test assertions.
+  }
+}
+
 async function runScenario(
   profile: Profile,
   run: (s: Pair) => Promise<void>,
@@ -305,6 +364,7 @@ async function runScenario(
         run,
         traits.usesBrowser,
         usesRecorder,
+        options.casePath,
       );
     }
     return;
@@ -324,6 +384,7 @@ async function runScenario(
           run,
           traits.usesBrowser,
           usesRecorder,
+          options.casePath,
         );
       } catch (error) {
         if (!failed) {
@@ -344,6 +405,7 @@ async function runPairing(
   run: (s: Pair) => Promise<void>,
   usesBrowser: boolean,
   usesRecorder: boolean,
+  casePath?: string,
 ): Promise<void> {
   const proxy: TestProxy = await startProxy({
     origin: `http://${profile.proxyHost ?? "127.0.0.1"}:0`,
@@ -364,18 +426,23 @@ async function runPairing(
         let bodyFailed = false;
         let bodyError: unknown;
         try {
-          let peerA = await startSide(
-            pairing.a,
-            pairing.bloodMode,
-            runProfile,
-            url,
-          );
-          let peerB = await startSide(
-            pairing.b,
-            pairing.bloodMode,
-            runProfile,
-            url,
-          );
+          const [resA, resB] = await Promise.allSettled([
+            startSide(pairing.a, pairing.bloodMode, runProfile, url),
+            startSide(pairing.b, pairing.bloodMode, runProfile, url),
+          ]);
+          if (resA.status === "rejected" || resB.status === "rejected") {
+            if (resA.status === "fulfilled") {
+              await resA.value.close().catch(() => {});
+            }
+            if (resB.status === "fulfilled") {
+              await resB.value.close().catch(() => {});
+            }
+            throw resA.status === "rejected"
+              ? resA.reason
+              : (resB as PromiseRejectedResult).reason;
+          }
+          let peerA = resA.value;
+          let peerB = resB.value;
           proxy.setUpstreams({ a: peerA.url, b: peerB.url });
 
           db = new Pool({ connectionString: url, max: 3 });
@@ -479,24 +546,26 @@ async function runPairing(
                 };
               }
               const rotated: Profile = { ...runProfile, keys: nextKeys };
-              const nextA = await startSide(
-                pairing.a,
-                pairing.bloodMode,
-                rotated,
-                url,
-              );
-              let nextB: Peer;
-              try {
-                nextB = await startSide(
-                  pairing.b,
-                  pairing.bloodMode,
-                  rotated,
-                  url,
-                );
-              } catch (error) {
-                await nextA.close().catch(() => {});
-                throw error;
+              const [nextResA, nextResB] = await Promise.allSettled([
+                startSide(pairing.a, pairing.bloodMode, rotated, url),
+                startSide(pairing.b, pairing.bloodMode, rotated, url),
+              ]);
+              if (
+                nextResA.status === "rejected" ||
+                nextResB.status === "rejected"
+              ) {
+                if (nextResA.status === "fulfilled") {
+                  await nextResA.value.close().catch(() => {});
+                }
+                if (nextResB.status === "fulfilled") {
+                  await nextResB.value.close().catch(() => {});
+                }
+                throw nextResA.status === "rejected"
+                  ? nextResA.reason
+                  : (nextResB as PromiseRejectedResult).reason;
               }
+              const nextA = nextResA.value;
+              const nextB = nextResB.value;
               const previousA = peerA;
               const previousB = peerB;
               peerA = nextA;
@@ -562,6 +631,7 @@ async function runPairing(
       {
         migrate: (url: string) => migrateReference(runProfile, url),
         ...(templateKey ? { templateKey } : {}),
+        retainDatabase: false,
       },
     );
   } catch (error) {
@@ -575,6 +645,7 @@ async function runPairing(
   } catch (error) {
     proxyError = error;
   }
+  recordPairingObservation(casePath, profile.id, pairing, !failed && !proxyError);
   if (proxyError) {
     const message =
       proxyError instanceof Error ? proxyError.message : String(proxyError);

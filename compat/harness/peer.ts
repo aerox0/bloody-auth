@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { setServers as setDnsServers } from "node:dns";
 import { createHash, createPrivateKey, createSign, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,6 +19,12 @@ import {
   type ProfileEmailOtpConfig,
   type ProfileMagicLinkConfig,
   type ProfileBearerConfig,
+  type ProfileExpoConfig,
+  type ProfileElectronConfig,
+  type ProfileStripeConfig,
+  type ProfileI18nConfig,
+  type ProfileOpenApiConfig,
+  type ProfileTestUtilsConfig,
   type ProfileOneTimeTokenConfig,
   type ProfileApiKeyConfig,
   type ProfileJwtConfig,
@@ -83,10 +90,20 @@ export type Peer = {
 
 export const livePeers = new Set<Peer>();
 
+let cachedPinnedCloneRoot: Promise<string> | null = null;
+
 async function pinnedCloneRoot(): Promise<string> {
-  const pinned = await pin("../../better-auth");
-  validatePin(pinned);
-  return resolve(COMPAT_ROOT, "../../better-auth");
+  if (!cachedPinnedCloneRoot) {
+    cachedPinnedCloneRoot = (async () => {
+      const pinned = await pin("../../better-auth");
+      validatePin(pinned);
+      return resolve(COMPAT_ROOT, "../../better-auth");
+    })().catch((error: unknown) => {
+      cachedPinnedCloneRoot = null;
+      throw error;
+    });
+  }
+  return await cachedPinnedCloneRoot;
 }
 
 function databaseOption(
@@ -314,6 +331,910 @@ function referenceBearerPluginOptions(
   const options: Record<string, unknown> = {};
   if (config.requireSignature !== undefined) {
     options.requireSignature = config.requireSignature;
+  }
+  return options;
+}
+
+type ReferenceExpoFactory = (options?: Record<string, unknown>) => unknown;
+
+async function loadReferenceExpoFactory(): Promise<ReferenceExpoFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/expo/dist/index.js");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    expo?: ReferenceExpoFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.expo ??
+    (isRecord(loaded.default) && typeof loaded.default.expo === "function"
+      ? (loaded.default.expo as ReferenceExpoFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference expo plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceExpoPluginOptions(
+  config: ProfileExpoConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.disableOriginOverride !== undefined) {
+    options.disableOriginOverride = config.disableOriginOverride;
+  }
+  return options;
+}
+
+type ReferenceI18nFactory = (options: Record<string, unknown>) => unknown;
+
+async function loadReferenceI18nFactory(): Promise<ReferenceI18nFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/i18n/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    i18n?: ReferenceI18nFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.i18n ??
+    (isRecord(loaded.default) && typeof loaded.default.i18n === "function"
+      ? (loaded.default.i18n as ReferenceI18nFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference i18n plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceI18nPluginOptions(
+  config: ProfileI18nConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {
+    translations: config.translations,
+  };
+  if (config.defaultLocale !== undefined) {
+    options.defaultLocale = config.defaultLocale;
+  }
+  if (config.detection !== undefined) {
+    options.detection = [...config.detection];
+  }
+  if (config.localeCookie !== undefined) {
+    options.localeCookie = config.localeCookie;
+  }
+  if (config.userLocaleField !== undefined) {
+    options.userLocaleField = config.userLocaleField;
+  }
+  if (config.callback !== undefined) {
+    const cb = config.callback;
+    if (cb.kind === "header") {
+      options.getLocale = (ctx: { headers?: Headers | null }) =>
+        ctx.headers?.get(cb.name) ?? null;
+    } else if (cb.kind === "query") {
+      options.getLocale = (ctx: { request?: Request | null; query?: Record<string, unknown> }) => {
+        if (ctx.request?.url) {
+          try {
+            return new URL(ctx.request.url).searchParams.get(cb.name);
+          } catch {
+            return null;
+          }
+        }
+        const qv = ctx.query?.[cb.name];
+        return typeof qv === "string" ? qv : null;
+      };
+    } else if (cb.kind === "fixed") {
+      options.getLocale = () => cb.locale;
+    }
+  }
+  return options;
+}
+
+type ReferenceTestUtilsFactory = (options?: Record<string, unknown>) => unknown;
+
+type ReferenceTestHelpers = {
+  createUser: (overrides?: Record<string, unknown>) => Record<string, unknown>;
+  saveUser: (user: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  deleteUser: (userId: string) => Promise<void>;
+  createOrganization?: (overrides?: Record<string, unknown>) => Record<string, unknown>;
+  saveOrganization?: (org: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  deleteOrganization?: (orgId: string) => Promise<void>;
+  addMember?: (opts: {
+    userId: string;
+    organizationId: string;
+    role?: string;
+  }) => Promise<Record<string, unknown>>;
+  login: (opts: {
+    userId: string;
+    session?: Record<string, unknown>;
+  }) => Promise<{
+    session: Record<string, unknown>;
+    user: Record<string, unknown>;
+    headers: Headers;
+    cookies: Array<Record<string, unknown>>;
+    token: string;
+  }>;
+  getAuthHeaders: (opts: {
+    userId: string;
+    session?: Record<string, unknown>;
+  }) => Promise<Headers>;
+  getCookies: (opts: {
+    userId: string;
+    session?: Record<string, unknown>;
+    domain?: string;
+  }) => Promise<Array<Record<string, unknown>>>;
+  getOTP?: (identifier: string) => string | undefined;
+  clearOTPs?: () => void;
+};
+
+async function loadReferenceTestUtilsFactory(): Promise<ReferenceTestUtilsFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(
+    cloneRoot,
+    "packages/better-auth/dist/plugins/test-utils/index.mjs",
+  );
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    testUtils?: ReferenceTestUtilsFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.testUtils ??
+    (isRecord(loaded.default) && typeof loaded.default.testUtils === "function"
+      ? (loaded.default.testUtils as ReferenceTestUtilsFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference testUtils plugin is unavailable");
+  }
+  return factory;
+}
+
+const referenceOtpStore = new Map<string, string>();
+
+const REFERENCE_OTP_PREFIXES = [
+  "email-verification-otp-",
+  "sign-in-otp-",
+  "forget-password-otp-",
+  "phone-verification-otp-",
+] as const;
+
+function recordReferenceHookOtp(verification: unknown): void {
+  if (!isRecord(verification)) return;
+  const rawIdentifier = verification.identifier;
+  const rawValue = verification.value;
+  if (typeof rawIdentifier !== "string" || typeof rawValue !== "string") return;
+  const otpPart = rawValue.split(":")[0];
+  if (!otpPart) return;
+  let identifier = rawIdentifier;
+  for (const prefix of REFERENCE_OTP_PREFIXES) {
+    if (identifier.startsWith(prefix)) {
+      identifier = identifier.slice(prefix.length);
+      break;
+    }
+  }
+  referenceOtpStore.set(identifier, otpPart);
+}
+
+function wrapReferenceTestUtilsPlugin(
+  plugin: unknown,
+  captureOTP: boolean,
+): unknown {
+  if (!captureOTP || !isRecord(plugin) || typeof plugin.init !== "function") {
+    return plugin;
+  }
+  const origInit = plugin.init as (ctx: unknown) => unknown;
+  return {
+    ...plugin,
+    init(ctx: unknown) {
+      const initialized = origInit(ctx);
+      if (!isRecord(initialized)) return initialized;
+      const options = isRecord(initialized.options) ? initialized.options : null;
+      const dbHooks =
+        options && isRecord(options.databaseHooks) ? options.databaseHooks : null;
+      const verHooks =
+        dbHooks && isRecord(dbHooks.verification) ? dbHooks.verification : null;
+      const createHooks =
+        verHooks && isRecord(verHooks.create) ? verHooks.create : null;
+      const origAfter =
+        createHooks && typeof createHooks.after === "function"
+          ? (createHooks.after as (row: unknown) => Promise<void> | void)
+          : null;
+      if (!origAfter) return initialized;
+      return {
+        ...initialized,
+        options: {
+          ...options,
+          databaseHooks: {
+            ...dbHooks,
+            verification: {
+              ...verHooks,
+              create: {
+                ...createHooks,
+                async after(row: unknown) {
+                  await origAfter(row);
+                  recordReferenceHookOtp(row);
+                },
+              },
+            },
+          },
+        },
+      };
+    },
+  };
+}
+
+async function runReferenceTestUtilsDirect(
+  ctx: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const helpers = ctx.test as ReferenceTestHelpers | undefined;
+  if (!helpers) {
+    throw new Error("Reference testUtils helpers are not enabled on this peer");
+  }
+  if (operation === "testUtils.createUser") {
+    return helpers.createUser(input);
+  }
+  if (operation === "testUtils.saveUser") {
+    const userObj = isRecord(input.user) ? input.user : input;
+    return await helpers.saveUser(userObj);
+  }
+  if (operation === "testUtils.deleteUser") {
+    const userId =
+      typeof input.userId === "string"
+        ? input.userId
+        : typeof input.id === "string"
+          ? input.id
+          : "";
+    await helpers.deleteUser(userId);
+    return { ok: true };
+  }
+  if (operation === "testUtils.createOrganization") {
+    if (!helpers.createOrganization) {
+      throw new Error("organization plugin is not enabled");
+    }
+    return helpers.createOrganization(input);
+  }
+  if (operation === "testUtils.saveOrganization") {
+    if (!helpers.saveOrganization) {
+      throw new Error("organization plugin is not enabled");
+    }
+    const orgObj = isRecord(input.organization)
+      ? input.organization
+      : isRecord(input.org)
+        ? input.org
+        : input;
+    return await helpers.saveOrganization(orgObj);
+  }
+  if (operation === "testUtils.deleteOrganization") {
+    if (!helpers.deleteOrganization) {
+      throw new Error("organization plugin is not enabled");
+    }
+    const orgId =
+      typeof input.organizationId === "string"
+        ? input.organizationId
+        : typeof input.orgId === "string"
+          ? input.orgId
+          : typeof input.id === "string"
+            ? input.id
+            : "";
+    await helpers.deleteOrganization(orgId);
+    return { ok: true };
+  }
+  if (operation === "testUtils.addMember") {
+    if (!helpers.addMember) {
+      throw new Error("organization plugin is not enabled");
+    }
+    return await helpers.addMember({
+      userId: typeof input.userId === "string" ? input.userId : "",
+      organizationId:
+        typeof input.organizationId === "string" ? input.organizationId : "",
+      ...(typeof input.role === "string" ? { role: input.role } : {}),
+    });
+  }
+  if (operation === "testUtils.login" || operation === "testUtils.fixture_login") {
+    const result = await helpers.login({
+      userId: typeof input.userId === "string" ? input.userId : "",
+      ...(isRecord(input.session) ? { session: input.session } : {}),
+    });
+    const cookieHeader = result.headers.get("cookie") ?? "";
+    const headers: Array<{ name: string; value: string }> = [];
+    if (cookieHeader.length > 0) {
+      headers.push({ name: "Cookie", value: cookieHeader });
+    }
+    return {
+      token: result.token,
+      cookieHeader,
+      setCookieHeaders: [],
+      headers,
+      cookies: result.cookies,
+      session: result.session,
+      user: result.user,
+    };
+  }
+  if (operation === "testUtils.getAuthHeaders") {
+    const headers = await helpers.getAuthHeaders({
+      userId: typeof input.userId === "string" ? input.userId : "",
+      ...(isRecord(input.session) ? { session: input.session } : {}),
+    });
+    return { cookie: headers.get("cookie") ?? "" };
+  }
+  if (operation === "testUtils.getCookies") {
+    return await helpers.getCookies({
+      userId: typeof input.userId === "string" ? input.userId : "",
+      ...(isRecord(input.session) ? { session: input.session } : {}),
+      ...(typeof input.domain === "string" ? { domain: input.domain } : {}),
+    });
+  }
+  if (operation === "testUtils.captureOTP") {
+    const identifier =
+      typeof input.identifier === "string" ? input.identifier : "";
+    const otp = typeof input.otp === "string" ? input.otp : "";
+    if (identifier.length > 0 && otp.length > 0) {
+      referenceOtpStore.set(identifier, otp);
+    }
+    return { ok: true };
+  }
+  if (operation === "testUtils.getOTP") {
+    const identifier =
+      typeof input.identifier === "string" ? input.identifier : "";
+    const captured =
+      referenceOtpStore.get(identifier) ?? helpers.getOTP?.(identifier) ?? null;
+    return { otp: captured };
+  }
+  if (operation === "testUtils.clearOTPs") {
+    helpers.clearOTPs?.();
+    referenceOtpStore.clear();
+    return { ok: true };
+  }
+  if (operation === "testUtils.listOTPs") {
+    const otps = Array.from(referenceOtpStore.entries()).map(
+      ([identifier, otp]) => ({ identifier, otp }),
+    );
+    return { otps };
+  }
+  throw new Error(`Unknown testUtils direct operation: ${operation}`);
+}
+
+type ReferenceOpenApiFactory = (options?: Record<string, unknown>) => unknown;
+
+async function loadReferenceOpenApiFactory(): Promise<ReferenceOpenApiFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(
+    cloneRoot,
+    "packages/better-auth/dist/plugins/open-api/index.mjs",
+  );
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    openAPI?: ReferenceOpenApiFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.openAPI ??
+    (isRecord(loaded.default) && typeof loaded.default.openAPI === "function"
+      ? (loaded.default.openAPI as ReferenceOpenApiFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference openAPI plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceOpenApiPluginOptions(
+  config: ProfileOpenApiConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.path !== undefined) {
+    options.path = config.path;
+  }
+  if (config.disableDefaultReference !== undefined) {
+    options.disableDefaultReference = config.disableDefaultReference;
+  }
+  if (config.theme !== undefined) {
+    options.theme = config.theme;
+  }
+  if (config.nonce !== undefined) {
+    options.nonce = config.nonce;
+  }
+  return options;
+}
+
+async function runReferenceOpenApiDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("openApi.facade.");
+  const prefix = isFacade ? "openApi.facade." : "openApi.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    generateOpenAPISchema: "generateOpenAPISchema",
+    generateSchema: "generateOpenAPISchema",
+    openAPIReference: "openAPIReference",
+    reference: "openAPIReference",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown openApi direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    return {
+      ok: false,
+      status: 404,
+      code: "not_found",
+      message: "not found",
+    };
+  }
+  const headers = referenceSessionHeaders(input);
+  try {
+    const response = (await (
+      method as (args: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, { headers, asResponse: true })) as Response;
+    const status = response.status;
+    const contentType = response.headers.get("content-type") ?? "";
+    const text = await response.text();
+    if (status >= 400) {
+      let parsed: Record<string, unknown> = {};
+      if (text.length > 0) {
+        try {
+          const decoded = JSON.parse(text) as unknown;
+          if (isRecord(decoded)) parsed = decoded;
+        } catch {
+          // Non-JSON error body
+        }
+      }
+      return {
+        ok: false,
+        status,
+        code: typeof parsed.code === "string" ? parsed.code : "",
+        message: typeof parsed.message === "string" ? parsed.message : "",
+      };
+    }
+    if (methodName === "generateOpenAPISchema") {
+      const schema = JSON.parse(text) as unknown;
+      return { ok: true, status, contentType, schema };
+    }
+    return { ok: true, status, contentType, html: text };
+  } catch (error) {
+    const status =
+      isRecord(error) && typeof error.statusCode === "number"
+        ? error.statusCode
+        : 500;
+    const body =
+      isRecord(error) && isRecord(error.body) ? error.body : {};
+    return {
+      ok: false,
+      status,
+      code: typeof body.code === "string" ? body.code : "",
+      message:
+        typeof body.message === "string"
+          ? body.message
+          : error instanceof Error
+            ? error.message
+            : "",
+    };
+  }
+}
+
+type ReferenceElectronFactory = (options?: Record<string, unknown>) => unknown;
+
+async function loadReferenceElectronFactory(): Promise<ReferenceElectronFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(cloneRoot, "packages/electron/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    electron?: ReferenceElectronFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.electron ??
+    (isRecord(loaded.default) && typeof loaded.default.electron === "function"
+      ? (loaded.default.electron as ReferenceElectronFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference electron plugin is unavailable");
+  }
+  return factory;
+}
+
+function referenceElectronPluginOptions(
+  config: ProfileElectronConfig,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  if (config.codeExpiresIn !== undefined) {
+    options.codeExpiresIn = config.codeExpiresIn;
+  }
+  if (config.redirectCookieExpiresIn !== undefined) {
+    options.redirectCookieExpiresIn = config.redirectCookieExpiresIn;
+  }
+  if (config.cookiePrefix !== undefined) {
+    options.cookiePrefix = config.cookiePrefix;
+  }
+  if (config.clientID !== undefined) {
+    options.clientID = config.clientID;
+  }
+  return options;
+}
+
+type ReferenceStripeFactory = (options?: Record<string, unknown>) => unknown;
+
+async function loadReferenceStripeFactory(): Promise<{
+  stripePlugin: ReferenceStripeFactory;
+  StripeCtor: {
+    new (apiKey: string, config?: Record<string, unknown>): Record<string, unknown>;
+    createNodeHttpClient?: (agent?: unknown) => {
+      makeRequest: (
+        host: string,
+        port: string | number,
+        path: string,
+        method: string,
+        headers: Record<string, unknown>,
+        requestData: string,
+        protocol: string,
+        timeout: number,
+      ) => Promise<unknown>;
+    };
+  };
+}> {
+  const cloneRoot = await pinnedCloneRoot();
+  const pluginEntry = resolve(cloneRoot, "packages/stripe/dist/index.mjs");
+  const loaded = (await import(pathToFileURL(pluginEntry).href)) as {
+    stripe?: ReferenceStripeFactory;
+    default?: unknown;
+  };
+  const stripePlugin =
+    loaded.stripe ??
+    (isRecord(loaded.default) && typeof loaded.default.stripe === "function"
+      ? (loaded.default.stripe as ReferenceStripeFactory)
+      : undefined);
+  if (typeof stripePlugin !== "function") {
+    throw new Error("Reference stripe plugin is unavailable");
+  }
+  const stripeRequire = createRequire(
+    resolve(cloneRoot, "packages/stripe/package.json"),
+  );
+  const stripePkg = stripeRequire(
+    resolve(cloneRoot, "packages/stripe/node_modules/stripe/cjs/stripe.cjs.node.js"),
+  ) as {
+    default?: unknown;
+    createNodeHttpClient?: unknown;
+  };
+  const StripeCtor = (stripePkg.default ?? stripePkg) as {
+    new (apiKey: string, config?: Record<string, unknown>): Record<string, unknown>;
+    createNodeHttpClient?: (agent?: unknown) => {
+      makeRequest: (
+        host: string,
+        port: string | number,
+        path: string,
+        method: string,
+        headers: Record<string, unknown>,
+        requestData: string,
+        protocol: string,
+        timeout: number,
+      ) => Promise<unknown>;
+    };
+  };
+  return { stripePlugin, StripeCtor };
+}
+
+function referenceStripePluginOptions(
+  config: ProfileStripeConfig,
+  StripeCtor: {
+    new (apiKey: string, config?: Record<string, unknown>): Record<string, unknown>;
+    createNodeHttpClient?: (agent?: unknown) => {
+      makeRequest: (
+        host: string,
+        port: string | number,
+        path: string,
+        method: string,
+        headers: Record<string, unknown>,
+        requestData: string,
+        protocol: string,
+        timeout: number,
+      ) => Promise<unknown>;
+    };
+  },
+  emitEffect?: (effect: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  const apiKey = process.env[config.apiKeyEnv] ?? "";
+  const webhookSecret = process.env[config.webhookSecretEnv] ?? "";
+  const baseUrlRaw = config.apiBaseUrlEnv
+    ? process.env[config.apiBaseUrlEnv] ?? "https://api.stripe.com"
+    : "https://api.stripe.com";
+  const parsedBase = new URL(baseUrlRaw);
+  const protocol = parsedBase.protocol === "http:" ? "http" : "https";
+  const port = parsedBase.port
+    ? Number(parsedBase.port)
+    : protocol === "https"
+      ? 443
+      : 80;
+  const pathPrefix =
+    parsedBase.pathname && parsedBase.pathname !== "/"
+      ? parsedBase.pathname.replace(/\/+$/, "")
+      : "";
+  let httpsAgent: HttpsAgent | undefined;
+  if (config.trustRootsEnv) {
+    const caPath = process.env[config.trustRootsEnv];
+    if (caPath) {
+      const caPem = readFileSync(caPath, "utf8");
+      httpsAgent = new HttpsAgent({ ca: caPem, keepAlive: false });
+    }
+  }
+  const clientConfig: Record<string, unknown> = {
+    host: parsedBase.hostname,
+    port,
+    protocol,
+    maxNetworkRetries: 0,
+  };
+  if (StripeCtor.createNodeHttpClient && (httpsAgent || pathPrefix)) {
+    const inner = StripeCtor.createNodeHttpClient(httpsAgent);
+    if (pathPrefix) {
+      const originalMakeRequest = inner.makeRequest.bind(inner);
+      inner.makeRequest = (
+        host,
+        reqPort,
+        reqPath,
+        method,
+        headers,
+        requestData,
+        reqProtocol,
+        timeout,
+      ) => {
+        const normalizedPath = reqPath.startsWith("/") ? reqPath : `/${reqPath}`;
+        return originalMakeRequest(
+          host,
+          reqPort,
+          `${pathPrefix}${normalizedPath}`,
+          method,
+          headers,
+          requestData,
+          reqProtocol,
+          timeout,
+        );
+      };
+    }
+    clientConfig.httpClient = inner;
+  } else if (httpsAgent) {
+    clientConfig.httpAgent = httpsAgent;
+  }
+  const stripeClient = new StripeCtor(apiKey || "sk_test_placeholder", clientConfig);
+  if (
+    config.webhookToleranceSeconds !== undefined &&
+    isRecord(stripeClient.webhooks)
+  ) {
+    stripeClient.webhooks.DEFAULT_TOLERANCE = config.webhookToleranceSeconds;
+  }
+
+  const emitNamedEffects = (
+    names: string[] | undefined,
+    data: Record<string, unknown>,
+  ): void => {
+    if (!emitEffect || !names || names.length === 0) return;
+    for (const name of names) {
+      emitEffect({
+        kind: "effect",
+        effect: {
+          kind: "hook",
+          name,
+          data,
+        },
+      });
+    }
+  };
+
+  const options: Record<string, unknown> = {
+    stripeClient,
+    stripeWebhookSecret: webhookSecret,
+  };
+  if (config.createCustomerOnSignUp !== undefined) {
+    options.createCustomerOnSignUp = config.createCustomerOnSignUp;
+  }
+  if (config.onCustomerCreateEffects && config.onCustomerCreateEffects.length > 0) {
+    options.onCustomerCreate = async (data: {
+      stripeCustomer?: { id?: string };
+      user?: { id?: string; email?: string; stripeCustomerId?: string };
+    }) => {
+      emitNamedEffects(config.onCustomerCreateEffects, {
+        customerId: data.stripeCustomer?.id ?? null,
+        userId: data.user?.id ?? null,
+      });
+    };
+  }
+  if (config.onEventEffects && config.onEventEffects.length > 0) {
+    options.onEvent = async (event: { id?: string; type?: string }) => {
+      emitNamedEffects(config.onEventEffects, {
+        eventId: event.id ?? null,
+        eventType: event.type ?? null,
+      });
+    };
+  }
+  if (config.organization?.enabled) {
+    const orgOpts: Record<string, unknown> = { enabled: true };
+    if (
+      config.organization.onCustomerCreateEffects &&
+      config.organization.onCustomerCreateEffects.length > 0
+    ) {
+      orgOpts.onCustomerCreate = async (data: {
+        stripeCustomer?: { id?: string };
+        organization?: { id?: string; stripeCustomerId?: string };
+      }) => {
+        emitNamedEffects(config.organization?.onCustomerCreateEffects, {
+          customerId: data.stripeCustomer?.id ?? null,
+          organizationId: data.organization?.id ?? null,
+        });
+      };
+    }
+    options.organization = orgOpts;
+  }
+  if (config.subscription !== undefined) {
+    if (!config.subscription.enabled) {
+      options.subscription = { enabled: false };
+    } else {
+      const subCfg = config.subscription;
+      const plans = (subCfg.plans ?? []).map((plan) => {
+        const mapped: Record<string, unknown> = { name: plan.name };
+        if (plan.priceId !== undefined) mapped.priceId = plan.priceId;
+        if (plan.lookupKey !== undefined) mapped.lookupKey = plan.lookupKey;
+        if (plan.annualDiscountPriceId !== undefined) {
+          mapped.annualDiscountPriceId = plan.annualDiscountPriceId;
+        }
+        if (plan.annualDiscountLookupKey !== undefined) {
+          mapped.annualDiscountLookupKey = plan.annualDiscountLookupKey;
+        }
+        if (plan.limits !== undefined) mapped.limits = plan.limits;
+        if (plan.group !== undefined) mapped.group = plan.group;
+        if (plan.seatPriceId !== undefined) mapped.seatPriceId = plan.seatPriceId;
+        if (plan.prorationBehavior !== undefined) {
+          mapped.prorationBehavior = plan.prorationBehavior;
+        }
+        if (plan.lineItems !== undefined) mapped.lineItems = plan.lineItems;
+        if (plan.freeTrial !== undefined) {
+          const ft: Record<string, unknown> = { days: plan.freeTrial.days };
+          if (plan.freeTrial.onTrialStartEffects?.length) {
+            ft.onTrialStart = async (subscription: { id?: string; plan?: string }) => {
+              emitNamedEffects(plan.freeTrial?.onTrialStartEffects, {
+                subscriptionId: subscription.id ?? null,
+                plan: subscription.plan ?? null,
+              });
+            };
+          }
+          if (plan.freeTrial.onTrialEndEffects?.length) {
+            ft.onTrialEnd = async (data: {
+              subscription?: { id?: string; plan?: string };
+            }) => {
+              emitNamedEffects(plan.freeTrial?.onTrialEndEffects, {
+                subscriptionId: data.subscription?.id ?? null,
+                plan: data.subscription?.plan ?? null,
+              });
+            };
+          }
+          if (plan.freeTrial.onTrialExpiredEffects?.length) {
+            ft.onTrialExpired = async (subscription: {
+              id?: string;
+              plan?: string;
+            }) => {
+              emitNamedEffects(plan.freeTrial?.onTrialExpiredEffects, {
+                subscriptionId: subscription.id ?? null,
+                plan: subscription.plan ?? null,
+              });
+            };
+          }
+          mapped.freeTrial = ft;
+        }
+        return mapped;
+      });
+      const subOpts: Record<string, unknown> = {
+        enabled: true,
+        plans,
+      };
+      if (subCfg.requireEmailVerification !== undefined) {
+        subOpts.requireEmailVerification = subCfg.requireEmailVerification;
+      }
+      const mode = subCfg.authorizeReferenceMode ?? "none";
+      if (mode !== "none") {
+        subOpts.authorizeReference = async (
+          data: {
+            user: { id: string };
+            referenceId: string;
+            action: string;
+          },
+          ctx: {
+            context: {
+              adapter: {
+                findOne: (q: {
+                  model: string;
+                  where: Array<{ field: string; value: string }>;
+                }) => Promise<{ role?: string } | null>;
+              };
+            };
+          },
+        ): Promise<boolean> => {
+          if (mode === "allow_all") return true;
+          if (mode === "deny_all") return false;
+          const member = await ctx.context.adapter.findOne({
+            model: "member",
+            where: [
+              { field: "userId", value: data.user.id },
+              { field: "organizationId", value: data.referenceId },
+            ],
+          });
+          if (!member) return false;
+          if (mode === "org_member") return true;
+          const roles = String(member.role ?? "")
+            .split(",")
+            .map((r) => r.trim())
+            .filter(Boolean);
+          if (mode === "org_owner") return roles.includes("owner");
+          return roles.includes("owner") || roles.includes("admin");
+        };
+      }
+      if (subCfg.onSubscriptionCompleteEffects?.length) {
+        subOpts.onSubscriptionComplete = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionCompleteEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      if (subCfg.onSubscriptionCreatedEffects?.length) {
+        subOpts.onSubscriptionCreated = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionCreatedEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      if (subCfg.onSubscriptionUpdateEffects?.length) {
+        subOpts.onSubscriptionUpdate = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionUpdateEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      if (subCfg.onSubscriptionCancelEffects?.length) {
+        subOpts.onSubscriptionCancel = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionCancelEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      if (subCfg.onSubscriptionDeletedEffects?.length) {
+        subOpts.onSubscriptionDeleted = async (data: {
+          subscription?: { id?: string; plan?: string; status?: string };
+          stripeSubscription?: { id?: string };
+        }) => {
+          emitNamedEffects(subCfg.onSubscriptionDeletedEffects, {
+            subscriptionId: data.subscription?.id ?? null,
+            stripeSubscriptionId: data.stripeSubscription?.id ?? null,
+            plan: data.subscription?.plan ?? null,
+            status: data.subscription?.status ?? null,
+          });
+        };
+      }
+      options.subscription = subOpts;
+    }
+  }
+  if (config.schema !== undefined) {
+    options.schema = config.schema;
   }
   return options;
 }
@@ -3496,6 +4417,36 @@ export async function migrateReference(
           factory(referenceOneTimeTokenPluginOptions(config.oneTimeToken)),
         ];
       }
+      if (config.expo !== undefined) {
+        const factory = await loadReferenceExpoFactory();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceExpoPluginOptions(config.expo)),
+        ];
+      }
+      if (config.electron !== undefined) {
+        const factory = await loadReferenceElectronFactory();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          factory(referenceElectronPluginOptions(config.electron)),
+        ];
+      }
+      if (config.stripe !== undefined) {
+        const { stripePlugin, StripeCtor } = await loadReferenceStripeFactory();
+        const existingPlugins = Array.isArray(options.plugins)
+          ? [...options.plugins]
+          : [];
+        options.plugins = [
+          ...existingPlugins,
+          stripePlugin(referenceStripePluginOptions(config.stripe, StripeCtor)),
+        ];
+      }
       if (config.apiKey !== undefined) {
         const factory = await loadReferenceApiKeyFactory(cloneRequire);
         const existingPlugins = Array.isArray(options.plugins)
@@ -3744,6 +4695,14 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
             schema: reference.lastLoginMethod.schema,
           }
         : undefined;
+    const stripe = reference.stripe
+      ? {
+          enabled: true,
+          organizationEnabled: reference.stripe.organization?.enabled === true,
+          subscriptionEnabled: reference.stripe.subscription?.enabled === true,
+          schema: reference.stripe.schema,
+        }
+      : undefined;
     return canonicalJson({
       schema: reference.schema,
       user: schemaModel(options.user),
@@ -3769,6 +4728,7 @@ export function referenceMigrationCacheKey(profile: Profile): string | null {
       emailOtp,
       phoneNumber,
       lastLoginMethod,
+      stripe,
     });
   } catch {
     return null;
@@ -4372,9 +5332,9 @@ const referenceIdleWorkers = new Map<string, ReferenceWorkerHandle[]>();
 const liveReferenceWorkers = new Set<ReferenceWorkerHandle>();
 const REFERENCE_POOL_MAX_IDLE = (() => {
   const raw = process.env.BLOODY_REFERENCE_POOL_SIZE;
-  if (raw === undefined || raw === "") return 2;
+  if (raw === undefined || raw === "") return 4;
   const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 2;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 4;
 })();
 let closingReferencePool = false;
 
@@ -7725,6 +8685,335 @@ async function runReferenceBearerDirect(
   }
 }
 
+async function runReferenceExpoDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("expo.facade.");
+  const prefix = isFacade ? "expo.facade." : "expo.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  if (suffix !== "expoAuthorizationProxy" && suffix !== "authorizationProxy") {
+    throw new Error(`Unknown expo direct operation: ${operation}`);
+  }
+  const method = authApi.expoAuthorizationProxy;
+  if (typeof method !== "function") {
+    throw new Error("Reference expoAuthorizationProxy API is unavailable");
+  }
+  const headers = referenceSessionHeaders(input);
+  const query = isRecord(input.query) ? input.query : {};
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, { query, headers, asResponse: true })) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    const location = response.headers.get("location") ?? null;
+    const value =
+      status >= 300 && status < 400 ? { location } : parsed;
+    if (isFacade) {
+      return {
+        ok: true,
+        status,
+        value,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    return {
+      ok: true,
+      status,
+      value,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
+async function runReferenceElectronDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("electron.facade.");
+  const prefix = isFacade ? "electron.facade." : "electron.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    electronInitOAuthProxy: "electronInitOAuthProxy",
+    initOAuthProxy: "electronInitOAuthProxy",
+    electronTransferUser: "electronTransferUser",
+    transferUser: "electronTransferUser",
+    electronToken: "electronToken",
+    token: "electronToken",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown electron direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const query = isRecord(input.query) ? input.query : undefined;
+  const body = isRecord(input.body) ? input.body : undefined;
+  const args: Record<string, unknown> = { headers, asResponse: true };
+  if (methodName === "electronInitOAuthProxy") {
+    args.query = query ?? {};
+  } else if (methodName === "electronTransferUser") {
+    args.query = query ?? {};
+    args.body = body ?? {};
+  } else {
+    args.body = body ?? {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    const value =
+      status >= 300 && status < 400
+        ? { location: response.headers.get("location") ?? null }
+        : parsed;
+    if (isFacade) {
+      return {
+        ok: true,
+        status,
+        value,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    return {
+      ok: true,
+      status,
+      value,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
+async function runReferenceStripeDirect(
+  authApi: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+  origin: string,
+  basePath: string,
+): Promise<unknown> {
+  const isFacade = operation.startsWith("stripe.facade.");
+  const prefix = isFacade ? "stripe.facade." : "stripe.direct.";
+  const suffix = operation.startsWith(prefix)
+    ? operation.slice(prefix.length)
+    : "";
+  const methodBySuffix: Record<string, string> = {
+    stripeWebhook: "stripeWebhook",
+    webhook: "stripeWebhook",
+    upgradeSubscription: "upgradeSubscription",
+    upgrade: "upgradeSubscription",
+    cancelSubscription: "cancelSubscription",
+    cancel: "cancelSubscription",
+    restoreSubscription: "restoreSubscription",
+    restore: "restoreSubscription",
+    listActiveSubscriptions: "listActiveSubscriptions",
+    list: "listActiveSubscriptions",
+    subscriptionSuccess: "subscriptionSuccess",
+    success: "subscriptionSuccess",
+    createBillingPortal: "createBillingPortal",
+    billingPortal: "createBillingPortal",
+  };
+  const methodName = methodBySuffix[suffix];
+  if (!methodName) {
+    throw new Error(`Unknown stripe direct operation: ${operation}`);
+  }
+  const method = authApi[methodName];
+  if (typeof method !== "function") {
+    throw new Error(`Reference ${methodName} API is unavailable`);
+  }
+  const headers = referenceSessionHeaders(input);
+  const query = isRecord(input.query) ? input.query : undefined;
+  const body = isRecord(input.body) ? input.body : undefined;
+  const args: Record<string, unknown> = { headers, asResponse: true };
+  if (methodName === "stripeWebhook") {
+    const rawBody =
+      typeof input.rawBody === "string"
+        ? input.rawBody
+        : typeof input.body === "string"
+          ? input.body
+          : JSON.stringify(body ?? {});
+    if (typeof input.signature === "string") {
+      headers.set("stripe-signature", input.signature);
+    }
+    args.request = new Request(`${origin}${basePath}/stripe/webhook`, {
+      method: "POST",
+      headers,
+      body: rawBody,
+    });
+  } else if (
+    methodName === "listActiveSubscriptions" ||
+    methodName === "subscriptionSuccess"
+  ) {
+    args.query = query ?? {};
+  } else {
+    args.body = body ?? {};
+  }
+  try {
+    const response = (await (
+      method as (input: Record<string, unknown>) => Promise<Response>
+    ).call(authApi, args)) as Response;
+    const status = response.status;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    if (status >= 400) {
+      const errorBody = isRecord(parsed) ? parsed : {};
+      const code = typeof errorBody.code === "string" ? errorBody.code : "";
+      const message =
+        typeof errorBody.message === "string" ? errorBody.message : "";
+      if (isFacade) return { ok: false, status, code, message };
+      return {
+        ok: false,
+        status,
+        code,
+        message,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    const value =
+      status >= 300 && status < 400
+        ? { location: response.headers.get("location") ?? null }
+        : parsed;
+    if (isFacade) {
+      return {
+        ok: true,
+        status,
+        value,
+        headers: referenceSessionHeaderPairs(response),
+      };
+    }
+    return {
+      ok: true,
+      status,
+      value,
+      headers: referenceSessionHeaderPairs(response),
+    };
+  } catch (error) {
+    if (!isRecord(error)) throw error;
+    const statusCode =
+      typeof error.statusCode === "number" ? error.statusCode : 500;
+    const errorBody = isRecord(error.body) ? error.body : {};
+    const code = typeof errorBody.code === "string" ? errorBody.code : "";
+    const message =
+      typeof errorBody.message === "string"
+        ? errorBody.message
+        : typeof error.message === "string"
+          ? error.message
+          : "";
+    const errorHeaders = referenceHeaderPairs(error.headers);
+    if (isFacade) return { ok: false, status: statusCode, code, message };
+    return {
+      ok: false,
+      status: statusCode,
+      code,
+      message,
+      headers: errorHeaders,
+    };
+  }
+}
+
 async function runReferenceOneTimeTokenDirect(
   authApi: Record<string, unknown>,
   operation: string,
@@ -10982,6 +12271,86 @@ async function runReferenceWorker(): Promise<void> {
               ),
             ];
           }
+          const expoConfig = workerConfig.profile.expo;
+          if (expoConfig) {
+            const expoFactory = await loadReferenceExpoFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              expoFactory(referenceExpoPluginOptions(expoConfig)),
+            ];
+          }
+          const electronConfig = workerConfig.profile.electron;
+          if (electronConfig) {
+            const electronFactory = await loadReferenceElectronFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              electronFactory(referenceElectronPluginOptions(electronConfig)),
+            ];
+          }
+          const stripeConfig = workerConfig.profile.stripe;
+          if (stripeConfig) {
+            const { stripePlugin, StripeCtor } =
+              await loadReferenceStripeFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              stripePlugin(
+                referenceStripePluginOptions(
+                  stripeConfig,
+                  StripeCtor,
+                  (effect) => {
+                    send({ type: "effect", effect: effect.effect ?? effect });
+                  },
+                ),
+              ),
+            ];
+          }
+          const i18nConfig = workerConfig.profile.i18n;
+          if (i18nConfig) {
+            const i18nFactory = await loadReferenceI18nFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              i18nFactory(referenceI18nPluginOptions(i18nConfig)),
+            ];
+          }
+          const openApiConfig = workerConfig.profile.openApi;
+          if (openApiConfig) {
+            const openApiFactory = await loadReferenceOpenApiFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              openApiFactory(referenceOpenApiPluginOptions(openApiConfig)),
+            ];
+          }
+          const testUtilsConfig: ProfileTestUtilsConfig | undefined =
+            workerConfig.profile.testUtils;
+          if (testUtilsConfig) {
+            const testUtilsFactory = await loadReferenceTestUtilsFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            const captureOTP = testUtilsConfig.captureOTP ?? false;
+            options.plugins = [
+              ...existingPlugins,
+              wrapReferenceTestUtilsPlugin(
+                testUtilsFactory({ captureOTP }),
+                captureOTP,
+              ),
+            ];
+          }
           const apiKeyConfig = workerConfig.profile.apiKey;
           if (apiKeyConfig) {
             const apiKeyFactory = await loadReferenceApiKeyFactory(cloneRequire);
@@ -11772,6 +13141,72 @@ async function runReferenceWorker(): Promise<void> {
             }
             value = await runReferenceBearerDirect(
               authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("expo.facade.") ||
+              message.operation.startsWith("expo.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceExpoDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("electron.facade.") ||
+              message.operation.startsWith("electron.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceElectronDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("stripe.facade.") ||
+              message.operation.startsWith("stripe.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceStripeDirect(
+              authApi,
+              message.operation,
+              message.input,
+              activeProfile?.origin ?? "http://127.0.0.1",
+              activeProfile?.basePath ?? "/api/auth",
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            (message.operation.startsWith("openApi.facade.") ||
+              message.operation.startsWith("openApi.direct."))
+          ) {
+            if (!authApi) {
+              throw new Error("Reference peer is not initialized");
+            }
+            value = await runReferenceOpenApiDirect(
+              authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            message.operation.startsWith("testUtils.")
+          ) {
+            if (!authContextRef) {
+              throw new Error("Reference auth context is unavailable");
+            }
+            value = await runReferenceTestUtilsDirect(
+              authContextRef as unknown as Record<string, unknown>,
               message.operation,
               message.input,
             );
