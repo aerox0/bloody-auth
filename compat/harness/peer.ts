@@ -24,6 +24,7 @@ import {
   type ProfileStripeConfig,
   type ProfileI18nConfig,
   type ProfileOpenApiConfig,
+  type ProfileTestUtilsConfig,
   type ProfileOneTimeTokenConfig,
   type ProfileApiKeyConfig,
   type ProfileJwtConfig,
@@ -424,6 +425,199 @@ function referenceI18nPluginOptions(
     }
   }
   return options;
+}
+
+type ReferenceTestUtilsFactory = (options?: Record<string, unknown>) => unknown;
+
+type ReferenceTestHelpers = {
+  createUser: (overrides?: Record<string, unknown>) => Record<string, unknown>;
+  saveUser: (user: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  deleteUser: (userId: string) => Promise<void>;
+  createOrganization?: (overrides?: Record<string, unknown>) => Record<string, unknown>;
+  saveOrganization?: (org: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  deleteOrganization?: (orgId: string) => Promise<void>;
+  addMember?: (opts: {
+    userId: string;
+    organizationId: string;
+    role?: string;
+  }) => Promise<Record<string, unknown>>;
+  login: (opts: {
+    userId: string;
+    session?: Record<string, unknown>;
+  }) => Promise<{
+    session: Record<string, unknown>;
+    user: Record<string, unknown>;
+    headers: Headers;
+    cookies: Array<Record<string, unknown>>;
+    token: string;
+  }>;
+  getAuthHeaders: (opts: {
+    userId: string;
+    session?: Record<string, unknown>;
+  }) => Promise<Headers>;
+  getCookies: (opts: {
+    userId: string;
+    session?: Record<string, unknown>;
+    domain?: string;
+  }) => Promise<Array<Record<string, unknown>>>;
+  getOTP?: (identifier: string) => string | undefined;
+  clearOTPs?: () => void;
+};
+
+async function loadReferenceTestUtilsFactory(): Promise<ReferenceTestUtilsFactory> {
+  const cloneRoot = await pinnedCloneRoot();
+  const entry = resolve(
+    cloneRoot,
+    "packages/better-auth/dist/plugins/test-utils/index.mjs",
+  );
+  const loaded = (await import(pathToFileURL(entry).href)) as {
+    testUtils?: ReferenceTestUtilsFactory;
+    default?: unknown;
+  };
+  const factory =
+    loaded.testUtils ??
+    (isRecord(loaded.default) && typeof loaded.default.testUtils === "function"
+      ? (loaded.default.testUtils as ReferenceTestUtilsFactory)
+      : undefined);
+  if (typeof factory !== "function") {
+    throw new Error("Reference testUtils plugin is unavailable");
+  }
+  return factory;
+}
+
+const referenceManualOtpStore = new Map<string, string>();
+
+async function runReferenceTestUtilsDirect(
+  ctx: Record<string, unknown>,
+  operation: string,
+  input: Record<string, unknown>,
+): Promise<unknown> {
+  const helpers = ctx.test as ReferenceTestHelpers | undefined;
+  if (!helpers) {
+    throw new Error("Reference testUtils helpers are not enabled on this peer");
+  }
+  if (operation === "testUtils.createUser") {
+    return helpers.createUser(input);
+  }
+  if (operation === "testUtils.saveUser") {
+    const userObj = isRecord(input.user) ? input.user : input;
+    return await helpers.saveUser(userObj);
+  }
+  if (operation === "testUtils.deleteUser") {
+    const userId =
+      typeof input.userId === "string"
+        ? input.userId
+        : typeof input.id === "string"
+          ? input.id
+          : "";
+    await helpers.deleteUser(userId);
+    return { ok: true };
+  }
+  if (operation === "testUtils.createOrganization") {
+    if (!helpers.createOrganization) {
+      throw new Error("organization plugin is not enabled");
+    }
+    return helpers.createOrganization(input);
+  }
+  if (operation === "testUtils.saveOrganization") {
+    if (!helpers.saveOrganization) {
+      throw new Error("organization plugin is not enabled");
+    }
+    const orgObj = isRecord(input.organization)
+      ? input.organization
+      : isRecord(input.org)
+        ? input.org
+        : input;
+    return await helpers.saveOrganization(orgObj);
+  }
+  if (operation === "testUtils.deleteOrganization") {
+    if (!helpers.deleteOrganization) {
+      throw new Error("organization plugin is not enabled");
+    }
+    const orgId =
+      typeof input.organizationId === "string"
+        ? input.organizationId
+        : typeof input.orgId === "string"
+          ? input.orgId
+          : typeof input.id === "string"
+            ? input.id
+            : "";
+    await helpers.deleteOrganization(orgId);
+    return { ok: true };
+  }
+  if (operation === "testUtils.addMember") {
+    if (!helpers.addMember) {
+      throw new Error("organization plugin is not enabled");
+    }
+    return await helpers.addMember({
+      userId: typeof input.userId === "string" ? input.userId : "",
+      organizationId:
+        typeof input.organizationId === "string" ? input.organizationId : "",
+      ...(typeof input.role === "string" ? { role: input.role } : {}),
+    });
+  }
+  if (operation === "testUtils.login" || operation === "testUtils.fixture_login") {
+    const result = await helpers.login({
+      userId: typeof input.userId === "string" ? input.userId : "",
+      ...(isRecord(input.session) ? { session: input.session } : {}),
+    });
+    const cookieHeader = result.headers.get("cookie") ?? "";
+    const headers: Array<{ name: string; value: string }> = [];
+    if (cookieHeader.length > 0) {
+      headers.push({ name: "Cookie", value: cookieHeader });
+    }
+    return {
+      token: result.token,
+      cookieHeader,
+      setCookieHeaders: [],
+      headers,
+      cookies: result.cookies,
+      session: result.session,
+      user: result.user,
+    };
+  }
+  if (operation === "testUtils.getAuthHeaders") {
+    const headers = await helpers.getAuthHeaders({
+      userId: typeof input.userId === "string" ? input.userId : "",
+      ...(isRecord(input.session) ? { session: input.session } : {}),
+    });
+    return { cookie: headers.get("cookie") ?? "" };
+  }
+  if (operation === "testUtils.getCookies") {
+    return await helpers.getCookies({
+      userId: typeof input.userId === "string" ? input.userId : "",
+      ...(isRecord(input.session) ? { session: input.session } : {}),
+      ...(typeof input.domain === "string" ? { domain: input.domain } : {}),
+    });
+  }
+  if (operation === "testUtils.captureOTP") {
+    const identifier =
+      typeof input.identifier === "string" ? input.identifier : "";
+    const otp = typeof input.otp === "string" ? input.otp : "";
+    if (identifier.length > 0 && otp.length > 0) {
+      referenceManualOtpStore.set(identifier, otp);
+    }
+    return { ok: true };
+  }
+  if (operation === "testUtils.getOTP") {
+    const identifier =
+      typeof input.identifier === "string" ? input.identifier : "";
+    const captured =
+      helpers.getOTP?.(identifier) ?? referenceManualOtpStore.get(identifier) ?? null;
+    return { otp: captured };
+  }
+  if (operation === "testUtils.clearOTPs") {
+    helpers.clearOTPs?.();
+    referenceManualOtpStore.clear();
+    return { ok: true };
+  }
+  if (operation === "testUtils.listOTPs") {
+    const otps = Array.from(referenceManualOtpStore.entries()).map(
+      ([identifier, otp]) => ({ identifier, otp }),
+    );
+    return { otps };
+  }
+  throw new Error(`Unknown testUtils direct operation: ${operation}`);
 }
 
 type ReferenceOpenApiFactory = (options?: Record<string, unknown>) => unknown;
@@ -12069,6 +12263,20 @@ async function runReferenceWorker(): Promise<void> {
               openApiFactory(referenceOpenApiPluginOptions(openApiConfig)),
             ];
           }
+          const testUtilsConfig: ProfileTestUtilsConfig | undefined =
+            workerConfig.profile.testUtils;
+          if (testUtilsConfig) {
+            const testUtilsFactory = await loadReferenceTestUtilsFactory();
+            const existingPlugins = Array.isArray(options.plugins)
+              ? [...options.plugins]
+              : [];
+            options.plugins = [
+              ...existingPlugins,
+              testUtilsFactory({
+                captureOTP: testUtilsConfig.captureOTP ?? false,
+              }),
+            ];
+          }
           const apiKeyConfig = workerConfig.profile.apiKey;
           if (apiKeyConfig) {
             const apiKeyFactory = await loadReferenceApiKeyFactory(cloneRequire);
@@ -12913,6 +13121,18 @@ async function runReferenceWorker(): Promise<void> {
             }
             value = await runReferenceOpenApiDirect(
               authApi,
+              message.operation,
+              message.input,
+            );
+          } else if (
+            typeof message.operation === "string" &&
+            message.operation.startsWith("testUtils.")
+          ) {
+            if (!authContextRef) {
+              throw new Error("Reference auth context is unavailable");
+            }
+            value = await runReferenceTestUtilsDirect(
+              authContextRef as unknown as Record<string, unknown>,
               message.operation,
               message.input,
             );

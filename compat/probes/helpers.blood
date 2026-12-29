@@ -1,0 +1,1125 @@
+namespace bloody_auth_probe
+
+// Test-only fixture helpers mirroring Better Auth `plugins/test-utils`.
+//
+// Strictly isolated to the `bloody_auth_probe` package (`compat/probes/`).
+// NEVER imported by `src/` or `server/`, NEVER registered in `bloody_auth.Registry`,
+// and NEVER mounted on public HTTP routes. Exposed ONLY through private stdin
+// `ProbeDirect` IPC on the test probe binary.
+
+@derive(std.Json, Eq)
+pub struct OtpEntry {
+    pub identifier: str,
+    pub otp: str,
+}
+
+@derive(std.Json)
+pub struct TestCookieView {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str,
+    pub httpOnly: bool,
+    pub secure: bool,
+    pub sameSite: str,
+    pub expires: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct FixtureHeaderView {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct FixtureLoginDetail {
+    pub session: bloody_auth.Session,
+    pub user: bloody_auth.User,
+    pub token: str,
+    pub cookie_header: str,
+    pub set_cookie_headers: Vec<str>,
+    pub cookies: Vec<TestCookieView>,
+}
+
+/// Process-scoped in-memory OTP sink for test probe runs only.
+pub service OtpSinkFixture {
+    fn capture(identifier: str, otp: str) -> ();
+    fn get(identifier: str) -> Option<str>;
+    fn clear() -> ();
+    fn list() -> Vec<OtpEntry>;
+}
+
+pub layer OtpSinkFixture.Default: OtpSinkFixture {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<OtpEntry>>> =
+        std.sync.Shared.new_mutex<Vec<OtpEntry>>(Vec.new<OtpEntry>())
+
+    fn capture(identifier: str, otp: str) -> () {
+        if identifier.is_empty() || otp.is_empty() {
+            return
+        }
+        std.sync.Shared.with_mutex<Vec<OtpEntry>, ()>(
+            entries,
+            |mut list: Vec<OtpEntry>| {
+                let mut_next: Vec<OtpEntry> = Vec.new<OtpEntry>()
+                let mut_replaced: bool = false
+                for item in list.clone() {
+                    if item.identifier == identifier {
+                        mut_next.push(OtpEntry {
+                            identifier: identifier.clone(),
+                            otp: otp.clone(),
+                        })
+                        mut_replaced = true
+                    } else {
+                        mut_next.push(item.clone())
+                    }
+                }
+                if !mut_replaced {
+                    mut_next.push(OtpEntry {
+                        identifier: identifier.clone(),
+                        otp: otp.clone(),
+                    })
+                }
+                list = mut_next
+            },
+        )
+    }
+
+    fn get(identifier: str) -> Option<str> {
+        std.sync.Shared.with_mutex<Vec<OtpEntry>, Option<str>>(
+            entries,
+            |mut list: Vec<OtpEntry>| -> Option<str> {
+                for item in list.clone() {
+                    if item.identifier == identifier {
+                        return Option.Some(item.otp.clone())
+                    }
+                }
+                Option.None
+            },
+        )
+    }
+
+    fn clear() -> () {
+        std.sync.Shared.with_mutex<Vec<OtpEntry>, ()>(
+            entries,
+            |mut list: Vec<OtpEntry>| {
+                list = Vec.new<OtpEntry>()
+            },
+        )
+    }
+
+    fn list() -> Vec<OtpEntry> {
+        std.sync.Shared.with_mutex<Vec<OtpEntry>, Vec<OtpEntry>>(
+            entries,
+            |mut list: Vec<OtpEntry>| -> Vec<OtpEntry> { list.clone() },
+        )
+    }
+}
+
+/// Extract the OTP value and normalized identifier from a verification row,
+/// matching Better Auth `plugins/test-utils/index.ts`.
+pub fn otp_sink_capture_verification(
+    identifier: str,
+    value: str,
+) -> () needs { OtpSinkFixture } {
+    if identifier.is_empty() || value.is_empty() {
+        return
+    }
+    let parts: Vec<str> = value.split(":")
+    let otp_part: str = if parts.len() > 0u64 {
+        parts[0u64].clone()
+    } else {
+        "".clone()
+    }
+    if otp_part.is_empty() {
+        return
+    }
+    let mut_base: str = identifier.clone()
+    let prefixes: Vec<str> = Vec.new<str>()
+    prefixes.push("email-verification-otp-".clone())
+    prefixes.push("sign-in-otp-".clone())
+    prefixes.push("forget-password-otp-".clone())
+    prefixes.push("phone-verification-otp-".clone())
+    for prefix in prefixes {
+        if mut_base.starts_with(prefix.clone()) {
+            mut_base = mut_base[prefix.len..mut_base.len].clone()
+            break
+        }
+    }
+    OtpSinkFixture.capture(mut_base, otp_part)
+}
+
+priv fn helpers_error(message: str) -> bloody_auth_server.IpcError {
+    bloody_auth_server.IpcError {
+        name: "Error".clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn helpers_auth_error(err: bloody_auth.AuthError) -> bloody_auth_server.IpcError {
+    bloody_auth_server.IpcError {
+        name: err.code.clone(),
+        message: err.message.clone(),
+    }
+}
+
+priv fn helpers_random_alnum(len: u64, lowercase_only: bool) -> str needs { std.sys.Random } {
+    let alphabet: str = if lowercase_only {
+        "abcdefghijklmnopqrstuvwxyz0123456789".clone()
+    } else {
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".clone()
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(len)?
+    } catch {
+        _ => Vec.new<u8>(),
+    }
+    let mut_out: str = ""
+    let mut_i: u64 = 0u64
+    while mut_i < len {
+        let b: u8 = if mut_i < bytes.len() { bytes[mut_i] } else { 0u8 }
+        let idx: u64 = (b.to_u64()) % alphabet.len
+        mut_out.push(alphabet[idx..idx + 1u64].clone())
+        mut_i += 1u64
+    }
+    mut_out
+}
+
+priv fn helpers_hex_byte(value: u8) -> str {
+    let hex: str = "0123456789abcdef".clone()
+    let hi: u64 = (value / 16u8).to_u64()
+    let lo: u64 = (value % 16u8).to_u64()
+    let mut_s: str = ""
+    mut_s.push(hex[hi..hi + 1u64].clone())
+    mut_s.push(hex[lo..lo + 1u64].clone())
+    mut_s
+}
+
+priv fn helpers_random_uuid() -> str needs { std.sys.Random } {
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        _ => Vec.new<u8>(),
+    }
+    let mut_b: Vec<u8> = Vec.new<u8>()
+    let mut_i: u64 = 0u64
+    while mut_i < 16u64 {
+        let v: u8 = if mut_i < bytes.len() { bytes[mut_i] } else { 0u8 }
+        mut_b.push(v)
+        mut_i += 1u64
+    }
+    // Version 4 UUID bits
+    mut_b[6u64] = (mut_b[6u64] & 15u8) | 64u8
+    mut_b[8u64] = (mut_b[8u64] & 63u8) | 128u8
+    let mut_out: str = ""
+    let mut_k: u64 = 0u64
+    while mut_k < 16u64 {
+        if mut_k == 4u64 || mut_k == 6u64 || mut_k == 8u64 || mut_k == 10u64 {
+            mut_out.push("-")
+        }
+        mut_out.push(helpers_hex_byte(mut_b[mut_k]))
+        mut_k += 1u64
+    }
+    mut_out
+}
+
+priv fn helpers_generate_id(config: bloody_auth.Config) -> str needs { std.sys.Random } {
+    match config.id_generation {
+        .Text => helpers_random_alnum(24u64, false),
+        .Uuid => helpers_random_uuid(),
+        .Serial => "".clone(),
+        .Configured => helpers_random_alnum(24u64, false),
+    }
+}
+
+priv fn helpers_domain_from_origin(origin: str) -> str {
+    let mut_rest: str = origin.clone()
+    if mut_rest.starts_with("https://") {
+        mut_rest = mut_rest[8u64..mut_rest.len].clone()
+    } else if mut_rest.starts_with("http://") {
+        mut_rest = mut_rest[7u64..mut_rest.len].clone()
+    }
+    let mut_end: u64 = mut_rest.len
+    let mut_i: u64 = 0u64
+    while mut_i < mut_rest.len {
+        let b: u8 = mut_rest.byte(mut_i)
+        if b == 47u8 || b == 58u8 || b == 63u8 || b == 35u8 {
+            mut_end = mut_i
+            break
+        }
+        mut_i += 1u64
+    }
+    let host: str = mut_rest[0u64..mut_end].clone()
+    if host.is_empty() {
+        "localhost".clone()
+    } else {
+        host
+    }
+}
+
+priv fn helpers_samesite_label(same_site: bloody_auth.SameSite) -> str {
+    match same_site {
+        .Strict => "Strict".clone(),
+        .None => "None".clone(),
+        .Lax => "Lax".clone(),
+    }
+}
+
+priv fn helpers_trusted_call(config: bloody_auth.Config) -> bloody_auth.Call {
+    let policy: bloody_auth.RequestPolicy = bloody_auth.RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        .None,
+        .None,
+        .None,
+    )
+    bloody_auth.Call {
+        input: "{}".clone(),
+        principal: .None,
+        policy: bloody_auth.Policy.Trusted,
+        context: bloody_auth.TrustedContext.library(),
+        origin: .None,
+        method: http.Method.Post,
+        path: "/internal/test-utils".clone(),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "".clone(),
+        remote_addr: "".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: .None,
+        user_agent: Option.None,
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<bloody_auth.Header>(),
+        config: config.clone(),
+    }
+}
+
+priv fn helpers_is_standard_session_key(key: str) -> bool {
+    key == "id"
+        || key == "userId"
+        || key == "token"
+        || key == "expiresAt"
+        || key == "createdAt"
+        || key == "updatedAt"
+        || key == "ipAddress"
+        || key == "userAgent"
+}
+
+priv fn helpers_filter_additional_session_json(value: std.json.Value) -> Option<str> {
+    match value {
+        .Object { keys, values } => {
+            let mut_out: str = "{"
+            let mut_first: bool = true
+            let mut_count: u64 = 0u64
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                let key: str = keys[mut_i].clone()
+                if !helpers_is_standard_session_key(key.clone()) {
+                    mut_first = bloody_auth.json_object_entry(
+                        mut mut_out,
+                        mut_first,
+                        key,
+                        values[mut_i].clone().encode(),
+                    )
+                    mut_count += 1u64
+                }
+                mut_i += 1u64
+            }
+            mut_out.push("}")
+            let _ = mut_first
+            if mut_count > 0u64 {
+                Option.Some(mut_out)
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Persists a real session row for `user_id` and produces signed cookie headers
+/// and browser cookie descriptors matching Better Auth `test-utils`.
+pub fn fixture_login_detail(
+    config: bloody_auth.Config,
+    user_id: str,
+    session_extra_json: Option<str>,
+    domain_override: Option<str>,
+) -> FixtureLoginDetail needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { bloody_auth.AuthError } {
+    let user: bloody_auth.User = match bloody_auth.find_user_by_id_with_config(
+        config.clone(),
+        user_id.clone(),
+    )? {
+        .Some(found) => found,
+        .None => fail bloody_auth.AuthError.new(
+            .InvalidInput,
+            404u16,
+            "USER_NOT_FOUND",
+            "User not found",
+        ),
+    }
+    let call: bloody_auth.Call = helpers_trusted_call(config.clone())
+    let mut_session: bloody_auth.Session =
+        bloody_auth.issue_session(user.id.clone(), call)?
+    match session_extra_json {
+        .Some(patch_json) => {
+            match bloody_auth.update_session_by_token_with_config(
+                config.clone(),
+                mut_session.token.clone(),
+                patch_json,
+            )? {
+                .Some(updated) => mut_session = updated,
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let wire_name: str = "${config.cookies.secure_prefix}${config.cookies.name}"
+    let signed_value: str =
+        bloody_auth.sign_cookie(mut_session.token.clone(), config.cookies.secret.clone())
+    let cookie_header: str = "${wire_name}=${signed_value}"
+    let set_headers: Vec<bloody_auth.Header> = bloody_auth.session_headers_checked(
+        mut_session.token.clone(),
+        config.cookies.clone(),
+        true,
+    )?
+    let mut_set_cookies: Vec<str> = Vec.new<str>()
+    for h in set_headers {
+        mut_set_cookies.push(h.value.clone())
+    }
+    let domain: str = match domain_override {
+        .Some(custom) => if custom.is_empty() {
+            helpers_domain_from_origin(config.origin.clone())
+        } else {
+            custom.clone()
+        },
+        .None => match config.cookies.session_attributes.domain.clone() {
+            .Some(d) => d,
+            .None => helpers_domain_from_origin(config.origin.clone()),
+        },
+    }
+    let path: str = match config.cookies.session_attributes.path.clone() {
+        .Some(p) => p,
+        .None => "/".clone(),
+    }
+    let now_secs: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let expires: Option<i64> = match config.cookies.session_attributes.max_age {
+        .Some(age) => Option.Some(now_secs + age.to_i64()),
+        .None => Option.None,
+    }
+    let mut_cookies: Vec<TestCookieView> = Vec.new<TestCookieView>()
+    mut_cookies.push(TestCookieView {
+        name: wire_name,
+        value: signed_value,
+        domain: domain,
+        path: path,
+        httpOnly: config.cookies.session_attributes.http_only,
+        secure: config.cookies.session_attributes.secure,
+        sameSite: helpers_samesite_label(config.cookies.session_attributes.same_site),
+        expires: expires,
+    })
+    FixtureLoginDetail {
+        session: mut_session.clone(),
+        user: user,
+        token: mut_session.token.clone(),
+        cookie_header: cookie_header,
+        set_cookie_headers: mut_set_cookies,
+        cookies: mut_cookies,
+    }
+}
+
+/// Test-only helper creating a persisted session and returning `Cookie` and
+/// `Set-Cookie` headers usable directly against Blood and Better Auth hosts.
+/// NEVER linked into `src/` or `server/`.
+pub fn fixture_login(
+    config: bloody_auth.Config,
+    user_id: str,
+) -> Vec<bloody_auth.Header> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { bloody_auth.AuthError } {
+    let detail: FixtureLoginDetail =
+        fixture_login_detail(config, user_id, Option.None, Option.None)?
+    let mut_headers: Vec<bloody_auth.Header> = Vec.new<bloody_auth.Header>()
+    mut_headers.push(bloody_auth.Header {
+        name: "Cookie".clone(),
+        value: detail.cookie_header,
+    })
+    for sc in detail.set_cookie_headers {
+        mut_headers.push(bloody_auth.Header {
+            name: "Set-Cookie".clone(),
+            value: sc.clone(),
+        })
+    }
+    mut_headers
+}
+
+priv fn helpers_parse_json_value(text: str) -> Result<std.json.Value, bloody_auth_server.IpcError> {
+    try {
+        Result.Ok(std.json.Value.parse(text)?)
+    } catch {
+        _ => Result.Err(helpers_error("failed to encode test-utils JSON result")),
+    }
+}
+
+priv fn helpers_slugify(name: str) -> str {
+    let lower: str = bloody_auth.credential_unicode_lower(name)
+    let mut_out: str = ""
+    let mut_prev_dash: bool = false
+    let mut_i: u64 = 0u64
+    while mut_i < lower.len {
+        let b: u8 = lower.byte(mut_i)
+        let is_alnum: bool =
+            (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if is_alnum {
+            mut_out.push(lower[mut_i..mut_i + 1u64].clone())
+            mut_prev_dash = false
+        } else if b == 32u8 || b == 45u8 || b == 95u8 {
+            if !mut_prev_dash && !mut_out.is_empty() {
+                mut_out.push("-")
+                mut_prev_dash = true
+            }
+        }
+        mut_i += 1u64
+    }
+    if mut_out.is_empty() {
+        "org".clone()
+    } else {
+        mut_out
+    }
+}
+
+priv fn helpers_merge_defaults(
+    defaults_json: str,
+    overrides: std.json.Value,
+) -> Result<str, bloody_auth_server.IpcError> {
+    match overrides {
+        .Object { .. } => {
+            let extra: str = overrides.encode()
+            let merged_res: Result<str, bloody_auth.AuthError> = try {
+                Result.Ok(bloody_auth.merge_json_objects(defaults_json, extra)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match merged_res {
+                .Ok(merged) => Result.Ok(merged),
+                .Err(err) => Result.Err(helpers_auth_error(err)),
+            }
+        },
+        .Null => Result.Ok(defaults_json.clone()),
+        _ => Result.Err(helpers_error("overrides must be a JSON object")),
+    }
+}
+
+priv fn helpers_session_json(
+    config: bloody_auth.Config,
+    session: bloody_auth.Session,
+) -> str needs { sql.Db } {
+    let base: str = try {
+        bloody_auth.session_json_text(config.clone(), session.clone())?
+    } catch {
+        _ => "".clone(),
+    }
+    if !base.is_empty() {
+        return base
+    }
+    let mut_out: str = "{"
+    let mut_first: bool = true
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "id".clone(), bloody_auth.json_quote(session.id))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "userId".clone(), bloody_auth.json_quote(session.user_id))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "token".clone(), bloody_auth.json_quote(session.token))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "expiresAt".clone(), bloody_auth.json_quote(session.expires_at))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "createdAt".clone(), bloody_auth.json_quote(session.created_at))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "updatedAt".clone(), bloody_auth.json_quote(session.updated_at))
+    mut_out.push("}")
+    let _ = mut_first
+    mut_out
+}
+
+priv fn helpers_user_json(user: bloody_auth.User) -> str {
+    let mut_out: str = "{"
+    let mut_first: bool = true
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "id".clone(), bloody_auth.json_quote(user.id))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "name".clone(), bloody_auth.json_quote(user.name))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "email".clone(), bloody_auth.json_quote(user.email))
+    mut_first = bloody_auth.json_object_entry(
+        mut mut_out,
+        mut_first,
+        "emailVerified".clone(),
+        if user.email_verified { "true".clone() } else { "false".clone() },
+    )
+    let image_val: str = match user.image {
+        .Some(v) => bloody_auth.json_quote(v),
+        .None => "null".clone(),
+    }
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "image".clone(), image_val)
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "createdAt".clone(), bloody_auth.json_quote(user.created_at))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "updatedAt".clone(), bloody_auth.json_quote(user.updated_at))
+    mut_out.push("}")
+    let _ = mut_first
+    mut_out
+}
+
+priv fn helpers_login_envelope(
+    config: bloody_auth.Config,
+    detail: FixtureLoginDetail,
+    headers: Vec<bloody_auth.Header>,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs { sql.Db } {
+    let header_views: Vec<FixtureHeaderView> = Vec.new<FixtureHeaderView>()
+    for h in headers {
+        header_views.push(FixtureHeaderView {
+            name: h.name.clone(),
+            value: h.value.clone(),
+        })
+    }
+    let session_json: str = helpers_session_json(config, detail.session)
+    let user_json: str = helpers_user_json(detail.user)
+    let mut_out: str = "{"
+    let mut_first: bool = true
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "token".clone(), bloody_auth.json_quote(detail.token))
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "cookieHeader".clone(), bloody_auth.json_quote(detail.cookie_header.clone()))
+    mut_first = bloody_auth.json_object_entry(
+        mut mut_out,
+        mut_first,
+        "setCookieHeaders".clone(),
+        std.json.encode(detail.set_cookie_headers),
+    )
+    mut_first = bloody_auth.json_object_entry(
+        mut mut_out,
+        mut_first,
+        "headers".clone(),
+        std.json.encode(header_views),
+    )
+    mut_first = bloody_auth.json_object_entry(
+        mut mut_out,
+        mut_first,
+        "cookies".clone(),
+        std.json.encode(detail.cookies),
+    )
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "session".clone(), session_json)
+    mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "user".clone(), user_json)
+    mut_out.push("}")
+    let _ = mut_first
+    helpers_parse_json_value(mut_out)
+}
+
+priv fn helpers_strip_id_for_db_generated(
+    config: bloody_auth.Config,
+    value: std.json.Value,
+) -> str {
+    let strip_id: bool = match config.id_generation {
+        .Serial | .Uuid => true,
+        .Text | .Configured => false,
+    }
+    if !strip_id {
+        return value.encode()
+    }
+    match value {
+        .Object { keys, values } => {
+            let mut_out: str = "{"
+            let mut_first: bool = true
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                if keys[mut_i] != "id" {
+                    mut_first = bloody_auth.json_object_entry(
+                        mut mut_out,
+                        mut_first,
+                        keys[mut_i].clone(),
+                        values[mut_i].clone().encode(),
+                    )
+                }
+                mut_i += 1u64
+            }
+            mut_out.push("}")
+            let _ = mut_first
+            mut_out
+        },
+        _ => value.encode(),
+    }
+}
+
+pub fn test_utils_probe_handles(operation: str) -> bool {
+    operation.starts_with("testUtils.")
+}
+
+pub fn test_utils_probe_execute(
+    auth: bloody_auth.Auth,
+    operation: str,
+    input: std.json.Value,
+) -> Result<std.json.Value, bloody_auth_server.IpcError> needs {
+    sql.Db,
+    std.sys.Clock,
+    std.sys.Random,
+    OtpSinkFixture,
+} {
+    let config: bloody_auth.Config = auth.config.clone()
+
+    if operation == "testUtils.createUser" {
+        let now: str = bloody_auth.format_iso_millis(std.sys.Clock.wall())
+        let id: str = helpers_generate_id(config.clone())
+        let suffix: str = helpers_random_alnum(8u64, true)
+        let mut_defaults: str = "{"
+        let mut_first: bool = true
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "id".clone(), bloody_auth.json_quote(id))
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "email".clone(), bloody_auth.json_quote("test-${suffix}@example.com"))
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "name".clone(), bloody_auth.json_quote("Test User".clone()))
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "emailVerified".clone(), "true".clone())
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "image".clone(), "null".clone())
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "createdAt".clone(), bloody_auth.json_quote(now.clone()))
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "updatedAt".clone(), bloody_auth.json_quote(now))
+        mut_defaults.push("}")
+        let _ = mut_first
+        let merged: str = helpers_merge_defaults(mut_defaults, input)?
+        return helpers_parse_json_value(merged)
+    }
+
+    if operation == "testUtils.saveUser" {
+        let user_obj: std.json.Value = match identity_field_value(input.clone(), "user") {
+            .Some(v) => v,
+            .None => input.clone(),
+        }
+        let now: str = bloody_auth.format_iso_millis(std.sys.Clock.wall())
+        let id: str = match identity_optional_str(user_obj.clone(), "id")? {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let email_raw: str = identity_required_str(user_obj.clone(), "email")?
+        let email: str = bloody_auth.credential_unicode_lower(email_raw)
+        let name: str = match identity_optional_str(user_obj.clone(), "name")? {
+            .Some(v) => v,
+            .None => "Test User".clone(),
+        }
+        let email_verified: bool = identity_bool_or(user_obj.clone(), "emailVerified", true)?
+        let image: Option<str> = identity_optional_str(user_obj.clone(), "image")?
+        let created_at: str = match identity_optional_str(user_obj.clone(), "createdAt")? {
+            .Some(v) => if v.is_empty() { now.clone() } else { v },
+            .None => now.clone(),
+        }
+        let updated_at: str = match identity_optional_str(user_obj.clone(), "updatedAt")? {
+            .Some(v) => if v.is_empty() { now.clone() } else { v },
+            .None => now,
+        }
+        let mut_extra: str = "{"
+        let mut_first: bool = true
+        match user_obj.clone() {
+            .Object { keys, values } => {
+                let mut_i: u64 = 0u64
+                while mut_i < keys.len() && mut_i < values.len() {
+                    let k: str = keys[mut_i].clone()
+                    if k != "id"
+                        && k != "name"
+                        && k != "email"
+                        && k != "emailVerified"
+                        && k != "image"
+                        && k != "createdAt"
+                        && k != "updatedAt"
+                    {
+                        mut_first = bloody_auth.json_object_entry(
+                            mut mut_extra,
+                            mut_first,
+                            k,
+                            values[mut_i].clone().encode(),
+                        )
+                    }
+                    mut_i += 1u64
+                }
+            },
+            _ => (),
+        }
+        mut_extra.push("}")
+        let _ = mut_first
+        let user: bloody_auth.User = bloody_auth.User {
+            id: id,
+            name: name,
+            email: email,
+            email_verified: email_verified,
+            image: image,
+            created_at: created_at,
+            updated_at: updated_at,
+        }
+        let persisted: Result<bloody_auth.User, bloody_auth.AuthError> = try {
+            let created: bloody_auth.User = sql.tx(|mut tx: sql.Tx| -> bloody_auth.User {
+                provide { sql.InTx(tx.id()) } {
+                    bloody_auth.insert_user_record_with_config(
+                        config.clone(),
+                        user.clone(),
+                        mut_extra.clone(),
+                        true,
+                        false,
+                    )?
+                }
+            })?
+            Result.Ok(created)
+        } catch {
+            _ => Result.Err(bloody_auth.AuthError.new(
+                .Unavailable,
+                503u16,
+                "storage_unavailable",
+                "failed to save user",
+            )),
+        }
+        let saved: bloody_auth.User = match persisted {
+            .Ok(u) => u,
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+        return helpers_parse_json_value(helpers_user_json(saved))
+    }
+
+    if operation == "testUtils.deleteUser" {
+        let user_id: str = match identity_optional_str(input.clone(), "userId")? {
+            .Some(v) => v,
+            .None => identity_required_str(input.clone(), "id")?,
+        }
+        let outcome: Result<(), bloody_auth.AuthError> = try {
+            let _ = bloody_auth.delete_user_with_config(config, user_id)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match outcome {
+            .Ok(()) => return helpers_parse_json_value("{\"ok\":true}".clone()),
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+    }
+
+    if operation == "testUtils.createOrganization" {
+        if !config.features.organization {
+            return Result.Err(helpers_error("organization plugin is not enabled"))
+        }
+        let now: str = bloody_auth.format_iso_millis(std.sys.Clock.wall())
+        let id: str = helpers_generate_id(config.clone())
+        let name: str = match identity_optional_str(input.clone(), "name")? {
+            .Some(v) => if v.is_empty() { "Test Organization".clone() } else { v },
+            .None => "Test Organization".clone(),
+        }
+        let slug: str = match identity_optional_str(input.clone(), "slug")? {
+            .Some(v) => if v.is_empty() {
+                "${helpers_slugify(name.clone())}-${helpers_random_alnum(4u64, true)}"
+            } else {
+                v
+            },
+            .None => "${helpers_slugify(name.clone())}-${helpers_random_alnum(4u64, true)}",
+        }
+        let mut_defaults: str = "{"
+        let mut_first: bool = true
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "id".clone(), bloody_auth.json_quote(id))
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "name".clone(), bloody_auth.json_quote(name))
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "slug".clone(), bloody_auth.json_quote(slug))
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "logo".clone(), "null".clone())
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "metadata".clone(), "null".clone())
+        mut_first = bloody_auth.json_object_entry(mut mut_defaults, mut_first, "createdAt".clone(), bloody_auth.json_quote(now))
+        mut_defaults.push("}")
+        let _ = mut_first
+        let merged: str = helpers_merge_defaults(mut_defaults, input)?
+        return helpers_parse_json_value(merged)
+    }
+
+    if operation == "testUtils.saveOrganization" {
+        if !config.features.organization {
+            return Result.Err(helpers_error("organization plugin is not enabled"))
+        }
+        let org_obj: std.json.Value = match identity_field_value(input.clone(), "organization") {
+            .Some(v) => v,
+            .None => match identity_field_value(input.clone(), "org") {
+                .Some(v) => v,
+                .None => input.clone(),
+            },
+        }
+        let canonical_json: str = helpers_strip_id_for_db_generated(config.clone(), org_obj.clone())
+        let inserted: Result<str, bloody_auth.AuthError> = try {
+            let org_id: str = sql.tx(|mut tx: sql.Tx| -> str {
+                provide { sql.InTx(tx.id()) } {
+                    bloody_auth.org_insert_row(
+                        config.clone(),
+                        "organization".clone(),
+                        canonical_json.clone(),
+                    )?
+                }
+            })?
+            Result.Ok(org_id)
+        } catch {
+            _ => Result.Err(bloody_auth.AuthError.new(
+                .Unavailable,
+                503u16,
+                "storage_unavailable",
+                "failed to save organization",
+            )),
+        }
+        let org_id: str = match inserted {
+            .Ok(id) => id,
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+        let fetched: Result<Option<bloody_auth.OrganizationRow>, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.org_find_organization_by_id(config, org_id.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match fetched {
+            .Ok(.Some(row)) => {
+                let mut_out: str = "{"
+                let mut_first: bool = true
+                mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "id".clone(), bloody_auth.json_quote(row.id))
+                mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "name".clone(), bloody_auth.json_quote(row.name))
+                mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "slug".clone(), bloody_auth.json_quote(row.slug))
+                let logo_val: str = match row.logo {
+                    .Some(v) => bloody_auth.json_quote(v),
+                    .None => "null".clone(),
+                }
+                mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "logo".clone(), logo_val)
+                let meta_val: str = match row.metadata {
+                    .Some(v) => bloody_auth.json_quote(v),
+                    .None => "null".clone(),
+                }
+                mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "metadata".clone(), meta_val)
+                mut_first = bloody_auth.json_object_entry(mut mut_out, mut_first, "createdAt".clone(), bloody_auth.json_quote(row.created_at))
+                mut_out.push("}")
+                let _ = mut_first
+                return helpers_parse_json_value(mut_out)
+            },
+            .Ok(.None) => return Result.Err(helpers_error("saved organization lookup failed")),
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+    }
+
+    if operation == "testUtils.deleteOrganization" {
+        if !config.features.organization {
+            return Result.Err(helpers_error("organization plugin is not enabled"))
+        }
+        let org_id: str = match identity_optional_str(input.clone(), "organizationId")? {
+            .Some(v) => v,
+            .None => match identity_optional_str(input.clone(), "orgId")? {
+                .Some(v) => v,
+                .None => identity_required_str(input.clone(), "id")?,
+            },
+        }
+        let outcome: Result<(), bloody_auth.AuthError> = try {
+            let _ = sql.tx(|mut tx: sql.Tx| -> i64 {
+                provide { sql.InTx(tx.id()) } {
+                    let _ = bloody_auth.org_delete_where(
+                        config.clone(),
+                        "member".clone(),
+                        "organizationId".clone(),
+                        org_id.clone(),
+                    )?
+                    let _ = bloody_auth.org_delete_where(
+                        config.clone(),
+                        "invitation".clone(),
+                        "organizationId".clone(),
+                        org_id.clone(),
+                    )?
+                    bloody_auth.org_delete_by_id(
+                        config.clone(),
+                        "organization".clone(),
+                        org_id.clone(),
+                    )?
+                }
+            })?
+            Result.Ok(())
+        } catch {
+            _ => Result.Err(bloody_auth.AuthError.new(
+                .Unavailable,
+                503u16,
+                "storage_unavailable",
+                "failed to delete organization",
+            )),
+        }
+        match outcome {
+            .Ok(()) => return helpers_parse_json_value("{\"ok\":true}".clone()),
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+    }
+
+    if operation == "testUtils.addMember" {
+        if !config.features.organization {
+            return Result.Err(helpers_error("organization plugin is not enabled"))
+        }
+        let user_id: str = identity_required_str(input.clone(), "userId")?
+        let org_id: str = identity_required_str(input.clone(), "organizationId")?
+        let role: str = match identity_optional_str(input.clone(), "role")? {
+            .Some(v) => if v.is_empty() { "member".clone() } else { v },
+            .None => "member".clone(),
+        }
+        let now: str = bloody_auth.format_iso_millis(std.sys.Clock.wall())
+        let mut_row: str = "{"
+        let mut_first: bool = true
+        mut_first = bloody_auth.json_object_entry(mut mut_row, mut_first, "userId".clone(), bloody_auth.json_quote(user_id.clone()))
+        mut_first = bloody_auth.json_object_entry(mut mut_row, mut_first, "organizationId".clone(), bloody_auth.json_quote(org_id.clone()))
+        mut_first = bloody_auth.json_object_entry(mut mut_row, mut_first, "role".clone(), bloody_auth.json_quote(role.clone()))
+        mut_first = bloody_auth.json_object_entry(mut mut_row, mut_first, "createdAt".clone(), bloody_auth.json_quote(now.clone()))
+        mut_row.push("}")
+        let _ = mut_first
+        let inserted: Result<str, bloody_auth.AuthError> = try {
+            let member_id: str = sql.tx(|mut tx: sql.Tx| -> str {
+                provide { sql.InTx(tx.id()) } {
+                    bloody_auth.org_insert_row(
+                        config.clone(),
+                        "member".clone(),
+                        mut_row.clone(),
+                    )?
+                }
+            })?
+            Result.Ok(member_id)
+        } catch {
+            _ => Result.Err(bloody_auth.AuthError.new(
+                .Unavailable,
+                503u16,
+                "storage_unavailable",
+                "failed to add member",
+            )),
+        }
+        let member_id: str = match inserted {
+            .Ok(id) => id,
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+        let mut_out: str = "{"
+        let mut_of: bool = true
+        mut_of = bloody_auth.json_object_entry(mut mut_out, mut_of, "id".clone(), bloody_auth.json_quote(member_id))
+        mut_of = bloody_auth.json_object_entry(mut mut_out, mut_of, "userId".clone(), bloody_auth.json_quote(user_id))
+        mut_of = bloody_auth.json_object_entry(mut mut_out, mut_of, "organizationId".clone(), bloody_auth.json_quote(org_id))
+        mut_of = bloody_auth.json_object_entry(mut mut_out, mut_of, "role".clone(), bloody_auth.json_quote(role))
+        mut_of = bloody_auth.json_object_entry(mut mut_out, mut_of, "createdAt".clone(), bloody_auth.json_quote(now))
+        mut_out.push("}")
+        let _ = mut_of
+        return helpers_parse_json_value(mut_out)
+    }
+
+    if operation == "testUtils.fixture_login" || operation == "testUtils.login" {
+        let user_id: str = identity_required_str(input.clone(), "userId")?
+        let session_extra: Option<str> = match identity_field_value(input.clone(), "session") {
+            .Some(v) => helpers_filter_additional_session_json(v),
+            .None => Option.None,
+        }
+        let domain_override: Option<str> = identity_optional_str(input.clone(), "domain")?
+        let detail_res: Result<FixtureLoginDetail, bloody_auth.AuthError> = try {
+            Result.Ok(fixture_login_detail(
+                config.clone(),
+                user_id,
+                session_extra,
+                domain_override,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let detail: FixtureLoginDetail = match detail_res {
+            .Ok(d) => d,
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+        let mut_headers: Vec<bloody_auth.Header> = Vec.new<bloody_auth.Header>()
+        mut_headers.push(bloody_auth.Header {
+            name: "Cookie".clone(),
+            value: detail.cookie_header.clone(),
+        })
+        for sc in detail.set_cookie_headers.clone() {
+            mut_headers.push(bloody_auth.Header {
+                name: "Set-Cookie".clone(),
+                value: sc.clone(),
+            })
+        }
+        return helpers_login_envelope(config, detail, mut_headers)
+    }
+
+    if operation == "testUtils.getAuthHeaders" {
+        let user_id: str = identity_required_str(input.clone(), "userId")?
+        let session_extra: Option<str> = match identity_field_value(input.clone(), "session") {
+            .Some(v) => helpers_filter_additional_session_json(v),
+            .None => Option.None,
+        }
+        let detail_res: Result<FixtureLoginDetail, bloody_auth.AuthError> = try {
+            Result.Ok(fixture_login_detail(
+                config,
+                user_id,
+                session_extra,
+                Option.None,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let detail: FixtureLoginDetail = match detail_res {
+            .Ok(d) => d,
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+        let mut_out: str = "{\"cookie\":${bloody_auth.json_quote(detail.cookie_header)}}"
+        return helpers_parse_json_value(mut_out)
+    }
+
+    if operation == "testUtils.getCookies" {
+        let user_id: str = identity_required_str(input.clone(), "userId")?
+        let session_extra: Option<str> = match identity_field_value(input.clone(), "session") {
+            .Some(v) => helpers_filter_additional_session_json(v),
+            .None => Option.None,
+        }
+        let domain_override: Option<str> = identity_optional_str(input.clone(), "domain")?
+        let detail_res: Result<FixtureLoginDetail, bloody_auth.AuthError> = try {
+            Result.Ok(fixture_login_detail(
+                config,
+                user_id,
+                session_extra,
+                domain_override,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let detail: FixtureLoginDetail = match detail_res {
+            .Ok(d) => d,
+            .Err(err) => return Result.Err(helpers_auth_error(err)),
+        }
+        return helpers_parse_json_value(std.json.encode(detail.cookies))
+    }
+
+    if operation == "testUtils.captureOTP" {
+        let identifier: str = identity_required_str(input.clone(), "identifier")?
+        let otp: str = identity_required_str(input.clone(), "otp")?
+        OtpSinkFixture.capture(identifier, otp)
+        return helpers_parse_json_value("{\"ok\":true}".clone())
+    }
+
+    if operation == "testUtils.getOTP" {
+        let identifier: str = identity_required_str(input.clone(), "identifier")?
+        let val: str = match OtpSinkFixture.get(identifier) {
+            .Some(code) => bloody_auth.json_quote(code),
+            .None => "null".clone(),
+        }
+        return helpers_parse_json_value("{\"otp\":${val}}")
+    }
+
+    if operation == "testUtils.clearOTPs" {
+        OtpSinkFixture.clear()
+        return helpers_parse_json_value("{\"ok\":true}".clone())
+    }
+
+    if operation == "testUtils.listOTPs" {
+        let items: Vec<OtpEntry> = OtpSinkFixture.list()
+        return helpers_parse_json_value("{\"otps\":${std.json.encode(items)}}")
+    }
+
+    Result.Err(helpers_error("unknown test-utils operation"))
+}
+
+test "otp_sink_strips_known_prefixes_and_retry_suffix" {
+    provide { OtpSinkFixture.Default } {
+        otp_sink_capture_verification(
+            "sign-in-otp-alice@example.test".clone(),
+            "482910:0".clone(),
+        )
+        assert OtpSinkFixture.get("alice@example.test".clone()) == Option.Some("482910".clone())
+        otp_sink_capture_verification(
+            "email-verification-otp-bob@example.test".clone(),
+            "112233".clone(),
+        )
+        assert OtpSinkFixture.get("bob@example.test".clone()) == Option.Some("112233".clone())
+        assert OtpSinkFixture.list().len() == 2u64
+        OtpSinkFixture.clear()
+        assert OtpSinkFixture.get("alice@example.test".clone()) == Option.None
+        assert OtpSinkFixture.list().len() == 0u64
+    }
+}

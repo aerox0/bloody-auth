@@ -1345,6 +1345,10 @@ export type ProfileOpenApiConfig = {
   nonce?: string;
 };
 
+export type ProfileTestUtilsConfig = {
+  captureOTP?: boolean;
+};
+
 export type Profile = {
   id: string;
   proxyHost?: "127.0.0.1" | "localhost";
@@ -1364,6 +1368,7 @@ export type Profile = {
   stripe?: ProfileStripeConfig;
   i18n?: ProfileI18nConfig;
   openApi?: ProfileOpenApiConfig;
+  testUtils?: ProfileTestUtilsConfig;
   bearer?: ProfileBearerConfig;
   oneTimeToken?: ProfileOneTimeTokenConfig;
   apiKey?: ProfileApiKeyConfig;
@@ -1431,6 +1436,7 @@ const PROFILE_KEYS = new Set([
   "stripe",
   "i18n",
   "openApi",
+  "testUtils",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -1479,6 +1485,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "stripe",
   "i18n",
   "openApi",
+  "testUtils",
   "bearer",
   "oneTimeToken",
   "apiKey",
@@ -3806,6 +3813,22 @@ export function parseOpenApiConfig(value: unknown): ProfileOpenApiConfig {
       );
     }
     result.nonce = value.nonce;
+  }
+  return result;
+}
+
+export function parseTestUtilsConfig(value: unknown): ProfileTestUtilsConfig {
+  if (!isPlainRecord(value)) {
+    throw new TypeError("Profile testUtils must be a plain object");
+  }
+  assertKnownKeys(value, new Set(["captureOTP"]), "testUtils");
+  rejectCallbackValue(value, "testUtils");
+  const result: ProfileTestUtilsConfig = {};
+  if (value.captureOTP !== undefined) {
+    if (typeof value.captureOTP !== "boolean") {
+      throw new TypeError("testUtils.captureOTP must be a boolean");
+    }
+    result.captureOTP = value.captureOTP;
   }
   return result;
 }
@@ -12857,6 +12880,9 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
   if (profile.openApi !== undefined) {
     reference.openApi = parseOpenApiConfig(profile.openApi);
   }
+  if (profile.testUtils !== undefined) {
+    reference.testUtils = parseTestUtilsConfig(profile.testUtils);
+  }
   if (profile.bearer !== undefined) {
     reference.bearer = parseBearerConfig(profile.bearer);
   }
@@ -12967,6 +12993,7 @@ export function validateReferenceProfile(
   if (value.stripe !== undefined) parseStripeConfig(value.stripe);
   if (value.i18n !== undefined) parseI18nConfig(value.i18n);
   if (value.openApi !== undefined) parseOpenApiConfig(value.openApi);
+  if (value.testUtils !== undefined) parseTestUtilsConfig(value.testUtils);
   if (value.bearer !== undefined) parseBearerConfig(value.bearer);
   if (value.oneTimeToken !== undefined) {
     parseOneTimeTokenConfig(value.oneTimeToken);

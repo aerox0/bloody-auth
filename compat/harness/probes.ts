@@ -24,7 +24,13 @@ export type ProbeName = "transport" | "formats" | "schema";
 export type BloodHostName = "bloody-auth" | "probe";
 export type SchemaToolName = "schema-tool";
 export type TypesToolName = "types-tool";
-type BuildTargetName = ProbeName | BloodHostName | SchemaToolName | TypesToolName;
+export type AdminToolName = "admin-tool";
+type BuildTargetName =
+  | ProbeName
+  | BloodHostName
+  | SchemaToolName
+  | TypesToolName
+  | AdminToolName;
 
 type ProbeDefinition = {
   entry: string;
@@ -57,6 +63,13 @@ const TYPES_TOOLS: Record<TypesToolName, ProbeDefinition> = {
   "types-tool": {
     entry: "bloody_auth_types.main",
     output: ".blood/types",
+  },
+};
+
+const ADMIN_TOOLS: Record<AdminToolName, ProbeDefinition> = {
+  "admin-tool": {
+    entry: "bloody_auth_admin.main",
+    output: ".blood/admin",
   },
 };
 
@@ -108,12 +121,17 @@ function isTypesToolName(value: string): value is TypesToolName {
   return value === "types-tool";
 }
 
+function isAdminToolName(value: string): value is AdminToolName {
+  return value === "admin-tool";
+}
+
 function isBuildTargetName(value: string): value is BuildTargetName {
   return (
     isProbeName(value) ||
     isBloodHostName(value) ||
     isSchemaToolName(value) ||
-    isTypesToolName(value)
+    isTypesToolName(value) ||
+    isAdminToolName(value)
   );
 }
 
@@ -464,6 +482,12 @@ export async function ensureTypesTool(
   options?: EnsureProbeOptions,
 ): Promise<string> {
   return await ensureTarget("types-tool", TYPES_TOOLS["types-tool"], options);
+}
+
+export async function ensureAdminTool(
+  options?: EnsureProbeOptions,
+): Promise<string> {
+  return await ensureTarget("admin-tool", ADMIN_TOOLS["admin-tool"], options);
 }
 
 export async function ensureAllProbes(): Promise<Record<ProbeName, string>> {

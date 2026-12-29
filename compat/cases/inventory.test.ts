@@ -657,6 +657,7 @@ describe("versioned contract inventory", () => {
         publicMetadata?: string;
         declarations?: string;
         bindings?: string;
+        tools?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -1020,6 +1021,18 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/Bindings\/SSR disclosures:/i);
     expect(matrix.claimBoundary.bindings).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.bindings).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.tools).toMatch(/Plan 06 Task 6\.6/i);
+    expect(matrix.claimBoundary.tools).toMatch(/bloody_auth_admin\.main/i);
+    expect(matrix.claimBoundary.tools).toMatch(/compat\/probes\/helpers\.blood/i);
+    expect(matrix.claimBoundary.tools).toMatch(/fixture_login/i);
+    expect(matrix.claimBoundary.tools).toMatch(/compat\/cases\/tools\.test\.ts/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/Tools\/test-utils disclosures:/i);
+    expect(matrix.claimBoundary.tools).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.tools).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.withheldByDesign).toMatch(/test-utils JavaScript/i);
+    const testUtilsRows = matrix.rows.filter((row) => row.feature === "test-utils");
+    expect(testUtilsRows).toHaveLength(1);
+    expect(testUtilsRows.every((row) => row.status === "uncovered")).toBe(true);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/openAPI/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/29 @better-auth\/i18n/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/i18n\/OpenAPI disclosures:/i);
