@@ -655,6 +655,8 @@ describe("versioned contract inventory", () => {
         mobile?: string;
         stripe?: string;
         publicMetadata?: string;
+        declarations?: string;
+        bindings?: string;
         sessions?: string;
         checks?: string;
         withheldByDesign?: string;
@@ -1007,6 +1009,14 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.publicMetadata).toMatch(/29 @better-auth\/i18n/i);
     expect(matrix.claimBoundary.publicMetadata).toMatch(/no production|not.*production/i);
     expect(matrix.claimBoundary.publicMetadata).not.toMatch(/later Plan|later protocol|deferred to later/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/Plan 06 Task 6\.5/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/vanilla.*react.*vue.*svelte.*solid.*lynx/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/node.*next-js.*svelte-kit.*solid-start.*tanstack-start.*tanstack-start-solid/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/Set-Cookie/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/without comma-combining/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/compat\/cases\/bindings\.test\.ts/i);
+    expect(matrix.claimBoundary.bindings).toMatch(/no production|not.*production/i);
+    expect(matrix.claimBoundary.bindings).not.toMatch(/later Plan|later protocol|deferred to later/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/openAPI/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/29 @better-auth\/i18n/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/i18n\/OpenAPI disclosures:/i);
