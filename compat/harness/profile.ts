@@ -5239,6 +5239,15 @@ export function parseSsoConfig(value: unknown): ProfileSsoConfig {
         }
         oidc.scopes = [...rawEntry.oidcConfig.scopes];
       }
+      if (
+        oidc.issuer === undefined ||
+        oidc.clientId === undefined ||
+        oidc.clientSecret === undefined
+      ) {
+        throw new TypeError(
+          `${label}.oidcConfig requires issuer, clientId and clientSecret`,
+        );
+      }
       entries.push({
         domain: rawEntry.domain,
         providerId: rawEntry.providerId,

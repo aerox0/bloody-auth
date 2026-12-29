@@ -475,36 +475,6 @@ priv fn sso_rows_list(config: Config) -> Result<Vec<std.json.Value>, AuthError> 
     }
 }
 
-priv fn sso_rows_by_user(config: Config, user_id: str) -> Vec<std.json.Value> needs { sql.Db } {
-    let columns: str = sso_provider_columns(config.clone())
-    let table: str = sso_provider_table(config.clone())
-    let col: str = sso_provider_col(config.clone(), "userId".clone())
-    let bind: sql.Val = sso_bind_text(
-        config.clone(),
-        "ssoProvider".clone(),
-        "userId".clone(),
-        user_id.clone(),
-    );
-    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(col)} = ?) t"
-    let result: Result<Vec<RowJson>, sql.Error> = try {
-        Result.Ok(sql.query_as<RowJson>(statement, [bind])?)
-    } catch {
-        _ => Result.Err(sql.Error.Internal),
-    };
-    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
-    match result {
-        .Ok(rows) => {
-            for row in rows {
-                match sso_json_parse(row.row_json.clone()) {
-                    .Some(value) => out.push(value),
-                    .None => (),
-                }
-            }
-        },
-        .Err(_) => (),
-    }
-    out
-}
 
 priv fn sso_provider_count_for_user(config: Config, user_id: str) -> Result<u64, AuthError> needs { sql.Db } {
     let table: str = sso_provider_table(config.clone())
@@ -683,7 +653,7 @@ priv fn sso_provider_delete_accounts(config: Config, provider_id: str) -> Result
     }
 }
 
-priv fn sso_provider_lock_row(config: Config, record_id: str, provider_id: str) -> Option<std.json.Value> needs { sql.Db } {
+priv fn sso_provider_lock_row(config: Config, record_id: str, provider_id: str) -> Result<Option<std.json.Value>, AuthError> needs { sql.Db } {
     let columns: str = sso_provider_columns(config.clone())
     let table: str = sso_provider_table(config.clone())
     let id_col: str = sso_provider_col(config.clone(), "id".clone())
@@ -694,11 +664,15 @@ priv fn sso_provider_lock_row(config: Config, record_id: str, provider_id: str) 
     let result: Result<Option<RowJson>, sql.Error> = try {
         Result.Ok(sql.query_opt<RowJson>(statement, [id_bind, pid_bind])?)
     } catch {
-        _ => Result.Err(sql.Error.Internal),
+        err => Result.Err(err),
     };
     match result {
-        .Ok(.Some(row)) => sso_json_parse(row.row_json.clone()),
-        _ => Option.None,
+        .Ok(.Some(row)) => match sso_json_parse(row.row_json.clone()) {
+            .Some(value) => Result.Ok(Option.Some(value)),
+            .None => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
+        },
+        .Ok(.None) => Result.Ok(Option.None),
+        .Err(_) => Result.Err(sso_err(500u16, "INTERNAL_SERVER_ERROR".clone(), "Internal Server Error".clone())),
     }
 }
 
@@ -3214,7 +3188,7 @@ pub fn sso_handle_update(call: Call) -> Reply needs {
                     call.config.clone(),
                     initial_id.clone(),
                     provider_id.clone(),
-                );
+                )?;
                 let provider: std.json.Value = match locked_opt {
                     .Some(value) => value,
                     .None => fail sso_err(404u16, "NOT_FOUND".clone(), "Provider not found".clone()),
@@ -3380,7 +3354,7 @@ pub fn sso_handle_delete(call: Call) -> Reply needs {
                     call.config.clone(),
                     initial_id.clone(),
                     provider_id.clone(),
-                );
+                )?;
                 if locked is Option.None {
                     fail sso_err(404u16, "NOT_FOUND".clone(), "Provider not found".clone())
                 }
@@ -4350,8 +4324,8 @@ priv fn sso_callback_link_error_reply(
     if code == "SSO_PROVIDER_CHANGED" {
         return sso_redirect_uri_error(config, state, code, Option.Some(err.message.clone()))
     }
-    if code == "internal_server_error" || code == "unable_to_create_session" || code == "unable_to_create_user" {
-        return sso_redirect_uri_error(config, state, code, Option.None)
+    if code == "internal_server_error" || code == "INTERNAL_SERVER_ERROR" || code == "unable_to_create_session" || code == "unable_to_create_user" {
+        return sso_redirect_uri_error(config, state, "internal_server_error".clone(), Option.None)
     }
     let description: Option<str> = if err.status < 500u16 && !err.message.is_empty() {
         Option.Some(err.message.clone())
@@ -4360,7 +4334,7 @@ priv fn sso_callback_link_error_reply(
     };
     let error_url: Option<str> = match state.error_url.clone() {
         .Some(value) => Option.Some(value),
-        .None => Option.Some(oauth_default_error_url(config.clone())),
+        .None => Option.Some(state.callback_url.clone()),
     };
     oauth_error_redirect_reply(
         config,
@@ -4434,7 +4408,7 @@ priv fn sso_handle_oidc_callback(
             .None => {
                 let base: Option<str> = match state.error_url.clone() {
                     .Some(value) => Option.Some(value),
-                    .None => Option.Some(oauth_default_error_url(config.clone())),
+                    .None => Option.Some(state.callback_url.clone()),
                 };
                 return oauth_error_redirect_reply(
                     config,
@@ -4789,7 +4763,7 @@ priv fn sso_handle_oidc_callback(
                         config.clone(),
                         record_id.clone(),
                         provider_id.clone(),
-                    );
+                    )?;
                     let locked_row: std.json.Value = match locked {
                         .Some(value) => value,
                         .None => fail sso_err(
@@ -5004,50 +4978,6 @@ pub fn sso_handle_op(op_id: str, call: Call) -> Reply needs {
     }
 }
 
-pub fn sso_handle(call: Call) -> Reply needs {
-    sql.Db,
-    IdentityHooks,
-    std.sys.Clock,
-    std.sys.Random,
-    CacheSigner,
-    EmailServices,
-    VerificationHooks,
-    VerificationCleanup,
-    http.Client,
-    OAuthProviderService,
-    OAuthContext,
-    OrganizationServices,
-    SsoDnsService,
-} fails { AuthError } {
-    let mut_op_id: str = ""
-    for param in call.route_params.clone() {
-        if param.name == "providerId" {
-            mut_op_id = "callbackSSO".clone()
-        }
-    }
-    if mut_op_id.is_empty() {
-        if call.path.ends_with("/sso/callback".clone()) {
-            mut_op_id = "callbackSSOShared".clone()
-        } else if call.path.ends_with("/sso/register".clone()) {
-            mut_op_id = "registerSSOProvider".clone()
-        } else if call.path.ends_with("/sso/providers".clone()) {
-            mut_op_id = "listSSOProviders".clone()
-        } else if call.path.ends_with("/sso/get-provider".clone()) {
-            mut_op_id = "getSSOProvider".clone()
-        } else if call.path.ends_with("/sso/update-provider".clone()) {
-            mut_op_id = "updateSSOProvider".clone()
-        } else if call.path.ends_with("/sso/delete-provider".clone()) {
-            mut_op_id = "deleteSSOProvider".clone()
-        } else if call.path.ends_with("/sso/request-domain-verification".clone()) {
-            mut_op_id = "requestDomainVerification".clone()
-        } else if call.path.ends_with("/sso/verify-domain".clone()) {
-            mut_op_id = "verifyDomain".clone()
-        } else if call.path.ends_with("/sign-in/sso".clone()) {
-            mut_op_id = "signInSSO".clone()
-        }
-    }
-    sso_handle_op(mut_op_id, call)
-}
 
 pub fn sso_feature(config: Config) -> Feature fails { AuthError } {
     if !config.features.sso || !config.sso.enabled {

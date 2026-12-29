@@ -832,6 +832,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/additionalFields/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/IPv4 resolver/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/does not send an ID-token nonce/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/provider lock serialization test uses a separate host\/process/i);
+    expect(matrix.claimBoundary.disclosedGaps).toMatch(/lock SQL errors now fail closed as 500/i);
     expect(matrix.claimBoundary.disclosedGaps).not.toMatch(/CIMD remains uncovered\/not claimed/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/MCP\/CIMD disclosures/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/synchronous\/blocking/i);

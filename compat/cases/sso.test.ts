@@ -1083,6 +1083,23 @@ async function socialSignIn(
   };
 }
 
+async function clearSsoStateProviderReference(
+  s: Parameters<Parameters<typeof scenario>[1]>[0],
+  state: string,
+): Promise<void> {
+  const rows = await s.db.query(
+    'SELECT "id", "value" FROM "verification" WHERE "identifier" = $1',
+    [`auth-state:${state}`],
+  );
+  expect(rows.rows).toHaveLength(1);
+  const payload = JSON.parse(String(rows.rows[0].value)) as Record<string, unknown>;
+  delete payload.serverContext;
+  await s.db.query('UPDATE "verification" SET "value" = $1 WHERE "id" = $2', [
+    JSON.stringify(payload),
+    rows.rows[0].id,
+  ]);
+}
+
 async function createOrganization(
   s: Parameters<Parameters<typeof scenario>[1]>[0],
   side: Side,
@@ -1143,12 +1160,30 @@ scenario("sso oidc identity linking and validation", async (s) => {
     callbackSide: s.b,
     body: { email: localEmail, callbackURL: "/dashboard" },
   });
-  expect(
-    new URL(denied.callback.headers.get("location") ?? "", origin).searchParams.get(
-      "error",
-    ),
-  ).toBe("account not linked");
+  const deniedLocation = new URL(
+    denied.callback.headers.get("location") ?? "",
+    origin,
+  );
+  expect(deniedLocation.pathname).toBe("/api/auth/error");
+  expect(deniedLocation.searchParams.get("error")).toBe("account not linked");
   expect(denied.sessionCookie).toBe("");
+  const deniedExplicit = await completeSsoFlow(s, {
+    signInSide: s.b,
+    callbackSide: s.a,
+    body: {
+      email: localEmail,
+      callbackURL: "/dashboard",
+      errorCallbackURL: "/link-error",
+    },
+  });
+  const deniedExplicitLocation = new URL(
+    deniedExplicit.callback.headers.get("location") ?? "",
+    origin,
+  );
+  expect(deniedExplicitLocation.pathname).toBe("/link-error");
+  expect(deniedExplicitLocation.searchParams.get("error")).toBe(
+    "account not linked",
+  );
 
   // Local verified user links the provider account.
   await s.db.query('UPDATE "user" SET "emailVerified" = true WHERE id = $1', [
@@ -1387,6 +1422,63 @@ it("sso disable implicit signup, trust verified email and shared callback", { ti
     expect(flow.callbackUrl.searchParams.get("providerId")).toBeNull();
     const session = await sessionFromCookie(s.b, flow.sessionCookie);
     expect(session.user.email).toBe(`shared@${domain}`);
+
+    // Shared callback missing provider reference uses default error URL or
+    // explicit errorCallbackURL (errorURL || callbackURL with state default).
+    const missingNoError = await beginSsoSignIn(s, s.a, {
+      email: `shared@${domain}`,
+      callbackURL: "/dashboard",
+    });
+    await clearSsoStateProviderReference(s, missingNoError.state);
+    const missingNoErrorResponse = await s.b.request(
+      `/sso/callback?state=${encodeURIComponent(missingNoError.state)}`,
+      {
+        method: "GET",
+        credentials: "omit",
+        redirect: "manual",
+        headers: { cookie: missingNoError.stateCookie, origin },
+      },
+    );
+    expect(missingNoErrorResponse.status).toBe(302);
+    const missingNoErrorLocation = new URL(
+      missingNoErrorResponse.headers.get("location") ?? "",
+      origin,
+    );
+    expect(missingNoErrorLocation.pathname).toBe("/api/auth/error");
+    expect(missingNoErrorLocation.searchParams.get("error")).toBe(
+      "invalid_state",
+    );
+    expect(missingNoErrorLocation.searchParams.get("error_description")).toBe(
+      "missing_sso_provider_reference",
+    );
+
+    const missingExplicit = await beginSsoSignIn(s, s.a, {
+      email: `shared@${domain}`,
+      callbackURL: "/dashboard",
+      errorCallbackURL: "/shared-error",
+    });
+    await clearSsoStateProviderReference(s, missingExplicit.state);
+    const missingExplicitResponse = await s.b.request(
+      `/sso/callback?state=${encodeURIComponent(missingExplicit.state)}`,
+      {
+        method: "GET",
+        credentials: "omit",
+        redirect: "manual",
+        headers: { cookie: missingExplicit.stateCookie, origin },
+      },
+    );
+    expect(missingExplicitResponse.status).toBe(302);
+    const missingExplicitLocation = new URL(
+      missingExplicitResponse.headers.get("location") ?? "",
+      origin,
+    );
+    expect(missingExplicitLocation.pathname).toBe("/shared-error");
+    expect(missingExplicitLocation.searchParams.get("error")).toBe(
+      "invalid_state",
+    );
+    expect(missingExplicitLocation.searchParams.get("error_description")).toBe(
+      "missing_sso_provider_reference",
+    );
   });
 
   await runPair(ssoCustomTokenPrefixProfile, async (s) => {
@@ -2046,6 +2138,27 @@ it(
         },
       }),
     ).toThrow(TypeError);
+    for (const missing of ["issuer", "clientId", "clientSecret"] as const) {
+      const oidc: Record<string, unknown> = {
+        issuer: "https://idp.example.test",
+        clientId: "client",
+        clientSecret: "secret",
+      };
+      delete oidc[missing];
+      expect(
+        () =>
+          parseSsoConfig({
+            defaultSSO: [
+              {
+                domain: "default.example.test",
+                providerId: "default",
+                oidcConfig: oidc,
+              },
+            ],
+          }),
+        missing,
+      ).toThrow(TypeError);
+    }
     expect(() =>
       parseSsoConfig({
         defaultSSO: [
@@ -2407,6 +2520,14 @@ it(
             `unknown_sso_option = "${marker}"`,
           ),
         },
+        {
+          label: "sso default_sso missing client secret",
+          toml: `${ssoToml}\n[[auth.sso.default_sso]]\nprovider_id = "bad-default"\ndomain = "bad.example.test"\nissuer = "https://idp.example.test"\nclient_id = "bad-client"\n`,
+        },
+        {
+          label: "sso default_sso duplicate provider",
+          toml: `${ssoToml}\n[[auth.sso.default_sso]]\nprovider_id = "dup-default"\ndomain = "dup.example.test"\nissuer = "https://idp.example.test"\nclient_id = "dup-client"\nclient_secret = "dup-secret"\n[[auth.sso.default_sso]]\nprovider_id = "dup-default"\ndomain = "dup2.example.test"\nissuer = "https://idp.example.test"\nclient_id = "dup-client"\nclient_secret = "dup-secret"\n`,
+        },
       ];
       for (const entry of invalidConfigs) {
         const result = await runCheck(entry.toml, ssoProfile.keys.secret);
@@ -2742,6 +2863,57 @@ it(
         relativeFlow.sessionCookie,
       );
       expect(relativeSession.user.email).toBe(relativeEmail);
+
+      // Empty scopes are preserved (no fallback to default scopes).
+      const emptyScopes = await postJson(
+        s.a,
+        origin,
+        "/sign-in/sso",
+        { email: relativeEmail, callbackURL: "/dashboard", scopes: [] },
+      );
+      expect(emptyScopes.status, await emptyScopes.clone().text()).toBe(200);
+      const emptyScopesUrl = new URL(
+        ((await emptyScopes.json()) as { url: string }).url,
+      );
+      expect(emptyScopesUrl.searchParams.has("scope")).toBe(false);
+
+      // Explicit missing providerId does not fall back to domain lookup.
+      const missingProvider = await postJson(
+        s.a,
+        origin,
+        "/sign-in/sso",
+        {
+          providerId: `missing-${suffix}`,
+          email: relativeEmail,
+          callbackURL: "/dashboard",
+        },
+      );
+      expect(missingProvider.status).toBe(404);
+      expect(((await missingProvider.json()) as { message: string }).message).toBe(
+        "No provider found for the issuer",
+      );
+
+      // Multi-@ email domain uses split("@")[1] like pinned upstream.
+      const multiAtMatch = await postJson(
+        s.a,
+        origin,
+        "/sign-in/sso",
+        {
+          email: `user@${relativeDomain}@ignored`,
+          callbackURL: "/dashboard",
+        },
+      );
+      expect(multiAtMatch.status, await multiAtMatch.clone().text()).toBe(200);
+      const multiAtMismatch = await postJson(
+        s.a,
+        origin,
+        "/sign-in/sso",
+        {
+          email: `user@ignored@${relativeDomain}`,
+          callbackURL: "/dashboard",
+        },
+      );
+      expect(multiAtMismatch.status).toBe(404);
 
       idpPeer.reset();
       idpPeer.configure({
