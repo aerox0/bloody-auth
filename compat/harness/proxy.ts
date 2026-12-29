@@ -17,6 +17,23 @@ export type ProxyRequest = {
   path: string;
 };
 
+export type ProxyRoutePolicy =
+  | { kind: "fixed"; side: SideId }
+  | { kind: "alternating"; start?: SideId }
+  | { kind: "weighted"; a: number; b: number };
+
+export type ProxyFailure = {
+  side: SideId;
+  method: string;
+  path: string;
+  status: number;
+  reason: string;
+};
+
+export type RedactedFailureResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { name: string; message: string; stack?: string } };
+
 export type SideClient = {
   get(path: string): Promise<Response>;
   post(path: string, body: object): Promise<Response>;
@@ -27,8 +44,12 @@ export type TestProxy = {
   url: string;
   side(id: SideId): SideClient;
   route(id: SideId): void;
+  currentRoute(): SideId;
+  routePolicy(policy: ProxyRoutePolicy): void;
   setUpstreams(upstreams: Record<SideId, string>): void;
+  counts(): Record<SideId, number>;
   requests: readonly ProxyRequest[];
+  failures: readonly ProxyFailure[];
   close(): Promise<void>;
 };
 
@@ -434,6 +455,49 @@ function redactQueryValues(path: string): string {
   return `${pathname}?${parts.join("&")}`;
 }
 
+export function redactProxyText(
+  text: string,
+  secrets: readonly string[],
+): string {
+  const ordered = [...new Set(secrets)]
+    .filter((secret) => secret.length > 0)
+    .sort((left, right) => right.length - left.length);
+  let out = text;
+  for (const secret of ordered) {
+    out = out.split(secret).join("[redacted]");
+  }
+  return out;
+}
+
+export async function captureRedactedFailure<T>(
+  run: () => Promise<T>,
+  secrets: readonly string[],
+): Promise<RedactedFailureResult<T>> {
+  try {
+    return { ok: true, value: await run() };
+  } catch (error) {
+    if (error instanceof Error) {
+      return {
+        ok: false,
+        error: {
+          name: redactProxyText(error.name, secrets),
+          message: redactProxyText(error.message, secrets),
+          ...(typeof error.stack === "string"
+            ? { stack: redactProxyText(error.stack, secrets) }
+            : {}),
+        },
+      };
+    }
+    return {
+      ok: false,
+      error: {
+        name: "Error",
+        message: redactProxyText(String(error), secrets),
+      },
+    };
+  }
+}
+
 function parseUpstreams(
   upstreams: Record<SideId, string>,
 ): Record<SideId, URL> {
@@ -460,10 +524,35 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
   let proxyHost = originUrl.host;
 
   const requests: ProxyRequest[] = [];
+  const failures: ProxyFailure[] = [];
+  const sideCounts: Record<SideId, number> = { a: 0, b: 0 };
   const agent = new Agent({
     keepAlive: typeof process.versions.bun !== "string",
   });
   let browserSide: SideId = "a";
+  let activePolicy: ProxyRoutePolicy = { kind: "fixed", side: "a" };
+  let policyCursor = 0;
+
+  const chooseUnselectedSide = (): SideId => {
+    if (activePolicy.kind === "fixed") {
+      browserSide = activePolicy.side;
+      return activePolicy.side;
+    }
+    if (activePolicy.kind === "alternating") {
+      const start = activePolicy.start ?? "a";
+      const other: SideId = start === "a" ? "b" : "a";
+      const picked = policyCursor % 2 === 0 ? start : other;
+      policyCursor += 1;
+      browserSide = picked;
+      return picked;
+    }
+    const total = activePolicy.a + activePolicy.b;
+    const slot = policyCursor % total;
+    policyCursor += 1;
+    const picked: SideId = slot < activePolicy.a ? "a" : "b";
+    browserSide = picked;
+    return picked;
+  };
 
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     const rawUrl = request.url ?? "";
@@ -478,16 +567,30 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
       writeError(response, 400, "Invalid test routing selector");
       return;
     }
-    const side = selected.side ?? browserSide;
+    const side = selected.side ?? chooseUnselectedSide();
     const upstreamPath = selected.path;
+    const redactedPath = redactQueryValues(upstreamPath);
+    const methodName = request.method ?? "GET";
+    sideCounts[side] += 1;
     requests.push({
       side,
-      method: request.method ?? "GET",
-      path: redactQueryValues(upstreamPath),
+      method: methodName,
+      path: redactedPath,
     });
+
+    const recordFailure = (status: number, reason: string): void => {
+      failures.push({
+        side,
+        method: methodName,
+        path: redactedPath,
+        status,
+        reason,
+      });
+    };
 
     const upstream = upstreams[side];
     if (!upstream) {
+      recordFailure(502, "missing_upstream");
       writeError(response, 502, "Bad Gateway");
       return;
     }
@@ -633,6 +736,7 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
       });
       socket.on("end", () => tryFinish(true));
       socket.on("error", () => {
+        recordFailure(502, "upstream_socket_error");
         if (!response.headersSent) {
           writeError(response, 502, "Bad Gateway");
         } else if (!response.writableEnded) {
@@ -668,6 +772,7 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
           agent,
         });
       } catch {
+        recordFailure(502, "upstream_request_init_error");
         writeError(response, 502, "Bad Gateway");
         return;
       }
@@ -698,6 +803,7 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
         }
       });
       upstreamRequest.on("error", () => {
+        recordFailure(502, "upstream_connection_error");
         if (!response.headersSent) {
           writeError(response, 502, "Bad Gateway");
         } else if (!response.writableEnded) {
@@ -790,11 +896,55 @@ export async function startProxy(options: StartProxyOptions): Promise<TestProxy>
         throw new TypeError("route must be a or b");
       }
       browserSide = id;
+      activePolicy = { kind: "fixed", side: id };
+      policyCursor = 0;
+    },
+    currentRoute() {
+      return browserSide;
+    },
+    routePolicy(policy) {
+      if (policy.kind === "fixed") {
+        if (!isSideId(policy.side)) {
+          throw new TypeError("fixed routePolicy side must be a or b");
+        }
+        browserSide = policy.side;
+        activePolicy = { kind: "fixed", side: policy.side };
+        policyCursor = 0;
+        return;
+      }
+      if (policy.kind === "alternating") {
+        const start = policy.start ?? "a";
+        if (!isSideId(start)) {
+          throw new TypeError("alternating routePolicy start must be a or b");
+        }
+        browserSide = start;
+        activePolicy = { kind: "alternating", start };
+        policyCursor = 0;
+        return;
+      }
+      if (
+        !Number.isInteger(policy.a) ||
+        !Number.isInteger(policy.b) ||
+        policy.a < 0 ||
+        policy.b < 0 ||
+        policy.a + policy.b <= 0
+      ) {
+        throw new TypeError(
+          "weighted routePolicy requires non-negative integer weights summing > 0",
+        );
+      }
+      browserSide = policy.a > 0 ? "a" : "b";
+      activePolicy = { kind: "weighted", a: policy.a, b: policy.b };
+      policyCursor = 0;
     },
     setUpstreams(next) {
       upstreams = parseUpstreams(next);
     },
+    counts() {
+      return { a: sideCounts.a, b: sideCounts.b };
+    },
     requests,
+    failures,
     close() {
       if (closePromise) return closePromise;
       closePromise = (async () => {
