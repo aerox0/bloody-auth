@@ -2048,6 +2048,49 @@ it(
         )) as { ok: boolean; value?: string };
         expect(metadataFacade.ok, JSON.stringify(metadataFacade)).toBe(true);
         expect(String(metadataFacade.value)).toContain("<EntityDescriptor");
+        const acsGetFacade = (await bloodSide.direct(
+          "sso.facade.acsEndpoint",
+          {
+            cookie: user.cookie,
+            query: { providerId, RelayState: "/dashboard" },
+          },
+        )) as { ok: boolean; value?: { status?: number; location?: string; redirect?: boolean } };
+        expect(acsGetFacade.ok, JSON.stringify(acsGetFacade)).toBe(true);
+        expect(acsGetFacade.value).toMatchObject({
+          status: 302,
+          location: "/dashboard",
+          redirect: true,
+        });
+        const acsGetUnauthenticated = (await bloodSide.direct(
+          "sso.facade.acsEndpoint",
+          { query: { providerId } },
+        )) as { ok: boolean; value?: { status?: number; location?: string } };
+        expect(acsGetUnauthenticated.ok).toBe(true);
+        expect(acsGetUnauthenticated.value?.status).toBe(302);
+        expect(String(acsGetUnauthenticated.value?.location)).toContain(
+          "error=invalid_request",
+        );
+        const getLogoutResponseXml = fixture.buildLogoutResponse({
+          destination: `${origin}${s.profile.basePath}/sso/saml2/sp/slo/${providerId}`,
+          idpEntityId: fixture.idpEntityId,
+          relayState: "/facade-get-logout",
+        });
+        const sloGetFacade = (await bloodSide.direct(
+          "sso.facade.sloEndpoint",
+          {
+            query: {
+              providerId,
+              SAMLResponse: redirectSamlMessage(getLogoutResponseXml),
+              RelayState: "/facade-get-logout",
+            },
+          },
+        )) as { ok: boolean; value?: { status?: number; location?: string; redirect?: boolean } };
+        expect(sloGetFacade.ok, JSON.stringify(sloGetFacade)).toBe(true);
+        expect(sloGetFacade.value).toMatchObject({
+          status: 302,
+          location: "/facade-get-logout",
+          redirect: true,
+        });
 
         // Partial update merge, certificate rotation and identity-boundary guard.
         await seedLinkedAccount(s, providerId, user);
@@ -2177,6 +2220,24 @@ it(
           status: 404,
           code: "SAML_PROVIDER_NOT_FOUND",
         });
+        const missingAcsQueryProviderId = (await bloodSide.direct(
+          "sso.facade.acsEndpoint",
+          { query: {} },
+        )) as { ok: boolean; status?: number; code?: string };
+        expect(missingAcsQueryProviderId).toMatchObject({
+          ok: false,
+          status: 400,
+          code: "VALIDATION_ERROR",
+        });
+        const missingSloGetProvider = (await bloodSide.direct(
+          "sso.facade.sloEndpoint",
+          { query: { providerId: "missing-saml-provider", SAMLResponse: "x" } },
+        )) as { ok: boolean; status?: number; code?: string };
+        expect(missingSloGetProvider).toMatchObject({
+          ok: false,
+          status: 404,
+          code: "SAML_PROVIDER_NOT_FOUND",
+        });
         const unauthenticatedInitiate = (await bloodSide.direct(
           "sso.facade.initiateSLO",
           { body: { providerId } },
@@ -2229,7 +2290,7 @@ it(
             method: "GET",
             path: "/sso/saml2/sp/acs/:providerId",
             policy: "public",
-            input: "SsoAcsQuery",
+            input: "SsoAcsQueryInput",
             output: "SsoEmptyOutput",
           },
           acsEndpointPost: {
@@ -2243,7 +2304,7 @@ it(
             method: "GET",
             path: "/sso/saml2/sp/slo/:providerId",
             policy: "public",
-            input: "SsoSloInput",
+            input: "SsoSloQueryInput",
             output: "SsoEmptyOutput",
           },
           sloEndpointPost: {
@@ -2301,6 +2362,42 @@ it(
           { cookie: user.cookie, body: { providerId } },
         )) as { ok: boolean };
         expect(deleted.ok).toBe(true);
+      } else {
+        // Reference auth.api GET façade shapes.
+        const register = await registerSamlProvider(
+          s.a,
+          origin,
+          user.cookie,
+          providerId,
+        );
+        expect(register.status, await register.clone().text()).toBe(200);
+        const acsRef = await s.a.direct("sso.facade.acsEndpoint", {
+          cookie: user.cookie,
+          providerId,
+          query: { RelayState: "/dashboard" },
+        });
+        expect(acsRef).toMatchObject({
+          ok: true,
+          redirect: true,
+          location: "/dashboard",
+        });
+        const getLogoutResponseXml = fixture.buildLogoutResponse({
+          destination: `${origin}${s.profile.basePath}/sso/saml2/sp/slo/${providerId}`,
+          idpEntityId: fixture.idpEntityId,
+          relayState: "/ref-get-logout",
+        });
+        const sloRef = await s.a.direct("sso.facade.sloEndpoint", {
+          providerId,
+          query: {
+            SAMLResponse: redirectSamlMessage(getLogoutResponseXml),
+            RelayState: "/ref-get-logout",
+          },
+        });
+        expect(sloRef).toMatchObject({
+          ok: true,
+          redirect: true,
+          location: "/ref-get-logout",
+        });
       }
       const isolated = await s.a.request("/sso.facade.spMetadata", {
         method: "GET",
