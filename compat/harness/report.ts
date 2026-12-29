@@ -7,11 +7,27 @@ export type CaseKey = Pick<
   "feature" | "operation" | "visibility" | "method" | "path" | "mode"
 >;
 
+export type HostMode = "upstream" | "embedded" | "standalone";
+
+export type PairingLabel =
+  | "upstream/upstream"
+  | "blood/blood:embedded"
+  | "blood/blood:standalone"
+  | "upstream/blood:embedded"
+  | "upstream/blood:standalone"
+  | "blood/upstream:embedded"
+  | "blood/upstream:standalone";
+
+export type CaseOutcome = "match" | "difference" | "error" | "skipped";
+
 export type CaseRun = {
   key: CaseKey;
   control?: Trace;
   other?: Trace;
   error?: string;
+  skipped?: boolean;
+  host?: HostMode;
+  pairing?: PairingLabel;
 };
 
 export type BloodRuntime = {
@@ -25,6 +41,9 @@ export type Run = {
   repositoryCommit: string;
   blood: BloodRuntime;
   serverVersion: string;
+  suiteVersion?: string;
+  host?: HostMode;
+  pairing?: PairingLabel;
   cases: readonly CaseRun[];
 };
 
@@ -36,14 +55,19 @@ export type PublicCaseError =
 
 export type PublicCase = {
   key: CaseKey;
-  outcome: "match" | "difference" | "error";
+  outcome: CaseOutcome;
   differences: Difference[];
   error: PublicCaseError | null;
+  host?: HostMode;
+  pairing?: PairingLabel;
 };
 
 export type PublicReport = {
   schemaVersion: 1;
   profileId: string;
+  suiteVersion?: string;
+  host?: HostMode;
+  pairing?: PairingLabel;
   commits: {
     betterAuth: string;
     repository: string;
@@ -65,11 +89,55 @@ export type PublicReport = {
     match: number;
     difference: number;
     error: number;
+    skipped?: number;
   };
 };
 
+const ALLOWED_HOSTS = new Set<HostMode>(["upstream", "embedded", "standalone"]);
+
+const ALLOWED_PAIRINGS = new Set<PairingLabel>([
+  "upstream/upstream",
+  "blood/blood:embedded",
+  "blood/blood:standalone",
+  "upstream/blood:embedded",
+  "upstream/blood:standalone",
+  "blood/upstream:embedded",
+  "blood/upstream:standalone",
+]);
+
+const SAFE_SUITE_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateHost(host: unknown, context: string): HostMode {
+  if (typeof host !== "string" || !ALLOWED_HOSTS.has(host as HostMode)) {
+    throw new TypeError(`${context} host must be upstream, embedded, or standalone`);
+  }
+  return host as HostMode;
+}
+
+function validatePairing(pairing: unknown, context: string): PairingLabel {
+  if (
+    typeof pairing !== "string" ||
+    !ALLOWED_PAIRINGS.has(pairing as PairingLabel)
+  ) {
+    throw new TypeError(`${context} pairing is not an allowed pairing label`);
+  }
+  return pairing as PairingLabel;
+}
+
+function validateSuiteVersion(suiteVersion: unknown): string {
+  if (
+    typeof suiteVersion !== "string" ||
+    !SAFE_SUITE_VERSION.test(suiteVersion)
+  ) {
+    throw new TypeError(
+      "suiteVersion must be a bounded identifier matching /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/",
+    );
+  }
+  return suiteVersion;
 }
 
 function publicKey(key: CaseKey): CaseKey {
@@ -328,11 +396,43 @@ export function report(run: Run): PublicReport {
   }
   validatePin(run.pin);
 
+  const suiteVersion =
+    run.suiteVersion !== undefined
+      ? validateSuiteVersion(run.suiteVersion)
+      : undefined;
+  const runHost =
+    run.host !== undefined ? validateHost(run.host, "run") : undefined;
+  const runPairing =
+    run.pairing !== undefined
+      ? validatePairing(run.pairing, "run")
+      : undefined;
+
   const cases: PublicCase[] = run.cases.map((entry) => {
     if (!isRecord(entry)) {
       throw new TypeError("case entry must be an object");
     }
     const caseEntry = entry as unknown as CaseRun;
+    const caseHost =
+      caseEntry.host !== undefined
+        ? validateHost(caseEntry.host, "case")
+        : undefined;
+    const casePairing =
+      caseEntry.pairing !== undefined
+        ? validatePairing(caseEntry.pairing, "case")
+        : undefined;
+
+    if (caseEntry.skipped === true) {
+      const skippedCase: PublicCase = {
+        key: publicKey(caseEntry.key),
+        outcome: "skipped",
+        differences: [],
+        error: null,
+      };
+      if (caseHost !== undefined) skippedCase.host = caseHost;
+      if (casePairing !== undefined) skippedCase.pairing = casePairing;
+      return skippedCase;
+    }
+
     const control = caseEntry.control;
     const other = caseEntry.other;
     const error: PublicCaseError | null =
@@ -343,28 +443,35 @@ export function report(run: Run): PublicReport {
       control !== undefined && other !== undefined
         ? compare(control, other).map(publicDifference)
         : [];
-    const outcome: PublicCase["outcome"] =
+    const outcome: CaseOutcome =
       error !== null
         ? "error"
         : differences.length > 0
           ? "difference"
           : "match";
-    return {
+    const result: PublicCase = {
       key: publicKey(caseEntry.key),
       outcome,
       differences,
       error,
     };
+    if (caseHost !== undefined) result.host = caseHost;
+    if (casePairing !== undefined) result.pairing = casePairing;
+    return result;
   });
 
-  const outcomes = {
+  const skippedCount = cases.filter((entry) => entry.outcome === "skipped").length;
+  const outcomes: PublicReport["outcomes"] = {
     total: cases.length,
     match: cases.filter((entry) => entry.outcome === "match").length,
     difference: cases.filter((entry) => entry.outcome === "difference").length,
     error: cases.filter((entry) => entry.outcome === "error").length,
   };
+  if (skippedCount > 0) {
+    outcomes.skipped = skippedCount;
+  }
 
-  return {
+  const publicReport: PublicReport = {
     schemaVersion: 1,
     profileId: run.profileId,
     commits: {
@@ -385,4 +492,8 @@ export function report(run: Run): PublicReport {
     cases,
     outcomes,
   };
+  if (suiteVersion !== undefined) publicReport.suiteVersion = suiteVersion;
+  if (runHost !== undefined) publicReport.host = runHost;
+  if (runPairing !== undefined) publicReport.pairing = runPairing;
+  return publicReport;
 }

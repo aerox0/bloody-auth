@@ -23,6 +23,7 @@ const NO_HOST_PREBUILD_CASES = new Set([
   "cases/transport.test.ts",
   "cases/trace.test.ts",
   "cases/inventory.test.ts",
+  "cases/coverage.test.ts",
   "cases/profile.test.ts",
   "cases/isolation.test.ts",
   "cases/probes.test.ts",

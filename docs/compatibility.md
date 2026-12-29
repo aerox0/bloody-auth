@@ -1,0 +1,130 @@
+# Bloody Auth Compatibility Guide
+
+Compatibility claims for **Bloody Auth** are derived strictly from executed, redacted compatibility reports (`PublicReport`) evaluated against the pinned upstream inventory and interaction contracts—never from manual checklists or partial runs.
+
+## Pinned Baseline
+
+Every compatibility verdict is bound to explicit software revisions and database versions:
+
+| Component | Pinned Value |
+| --- | --- |
+| Upstream Reference | Better Auth `v1.7.31` at commit `4428f08025f4183537a6c29fc924d994a9f974a1` (independent checkout outside this repository with verified `pnpm-lock.yaml` SHA-256) |
+| Consumer SDK | Published `better-auth@1.7.31` installed independently in `compat/node_modules` |
+| Runtime | Pure Blood `0.0.25` (library `src/` + standalone server `server/`) |
+| Database Authority | PostgreSQL 16 via `sql.pg` (`SHOW server_version` recorded in every report) |
+| Suite Contract | `compat/contracts/1.7.31.json`, `compat/contracts/coverage-matrix.json`, `compat/contracts/interactions.json` (`suiteVersion: 1.7.31-compat.1`) |
+
+Compatibility with other Better Auth 1.x versions or older SDK releases is never inferred from a single pinned release.
+
+## How Compatibility Claims Are Derived
+
+1. **Upstream Contract Inventory (`compat/contracts/1.7.31.json`)**: Extracted deterministically from the pinned Better Auth TypeScript AST (`compat/harness/inventory.ts`), tracking 844 rows across HTTP routes, server-only library operations, social providers, generic OAuth presets, options, allowed values, companion package/plugin exports, and upstream security tests.
+2. **Interaction & Risk Matrix (`compat/contracts/interactions.json`)**: Expands required cases beyond single-route rows:
+   - **Session cache cross-product**: **48** base permutations (`4 strategies: disabled | compact | jwt | jwe` × `2 deferredRefresh: off | on` × `3 validity: valid | expired | revoked` × `2 issuers: upstream | blood`), doubled across `2 readKinds: ordinary | sensitive` = **96** required cache cases.
+   - **ID & Schema Naming Matrix**: **8** pairs (`text | uuid | serial | configured` × `default | mapped`).
+   - **Valid Interacting Feature Pairs**: Cross-feature combinations such as `two_factor+organization`, `two_factor+phone_number`, `bearer+oauth_popup`, `oauth_provider+device_authorization`, `sso+scim`, `stripe+organization`, `i18n+open_api`, `multi_session+custom_session`, `admin+session_refresh`, `api_key+organization`, `recovery+key_rotation`, `organization+dynamic_roles`, and `additional_fields+custom_session`.
+   - **Explicit Rejection Pairs**: Incompatible or disabled combinations that must fail closed (unsupported cache strategies, missing JWT capability for OAuth provider, device grant without OAuth provider, missing PostgreSQL authority, disabled sibling routes, standalone refusal of probe-only hooks, withheld JS callbacks/secondary storage modes, unsupported vendor passkey attestation).
+   - **Named Mixed-Host Races**: Single-winner concurrent races across mixed upstream/Blood hosts (one-time-token verify, API-key last-allowance verify, organization invitation accept, email/phone OTP lockout, magic-link redeem, passkey/SIWE nonce, OAuth code/refresh rotation, SAML assertion replay, SCIM user duplicate & decommission fencing, Electron PKCE token replay, password reset redemption, admin ban during refresh, and two-factor backup code redemption).
+   - **Both Blood Host Modes**: `embedded` and `standalone` across all 7 pairings (`upstream/upstream`, `blood/blood`, `upstream/blood`, `blood/upstream` for each Blood host mode).
+   - **Upstream Security Regressions**: Revoked-session cookie-cache denial, CSRF/origin checks, CRLF header injection, raw-byte Stripe webhook verification, untrusted mobile custom-scheme redirects, private-field omission in generated declarations, server-only route non-exposure, open-redirect rejection, cross-origin JWKS/CIMD SSRF protections, and pending 2FA session isolation.
+3. **Redacted Evidence & Strict Qualification (`compat/harness/report.ts`, `compat/harness/coverage.ts`)**:
+   - `report(run)` redacts traces and outcomes into allowlisted `PublicReport` artifacts containing zero cookies, passwords, tokens, database URLs, or raw payload data.
+   - `requiredCases(inventory)` expands all inventory rows and `interactions.json` matrices into unique `CaseKey` requirements.
+   - `qualify(required, reports, expectedProvenance?)` returns `complete: true` **only** when every required case has consistent `"match"` evidence under matching provenance (Better Auth commit/version/SDK pin, repository commit, Blood version/commit, `suiteVersion`, and PostgreSQL version) with:
+     - zero missing cases (`gaps.length === 0`),
+     - zero skipped cases (`skipped.length === 0`),
+     - zero failed/error cases (`failed.length === 0`),
+     - zero contradictory outcomes across reports (`conflicts.length === 0`), and
+     - zero stale or mismatched provenance entries (`stale.length === 0`).
+   - `publishUncovered(verdict)` serializes uncovered keys and summary counts with strict field allowlisting and provenance sanitization so no secrets or data payloads can be published.
+
+## Current Covered Scope (`294 / 844` Inventory Rows)
+
+As recorded in `compat/contracts/coverage-matrix.json`, the current claim boundary is:
+
+- `fixtureOnly`: `true` (tested against controlled offline peers, delivery sinks, and local PostgreSQL 16 fixtures)
+- `productionInterop`: `false`
+- `securityParity`: `false`
+
+| Area | Covered Rows | Notes |
+| --- | ---: | --- |
+| Core HTTP & library (`setPassword`) | 33 | All 30 HTTP paths, 32 method/path pairs, and server-only `setPassword` |
+| Social providers & One Tap | 37 | 36 social providers + `oneTapCallback` (withheld JS `clientAssertion`/`private_key_jwt` callbacks rejected) |
+| Two-Factor Authentication | 10 | TOTP, OTP, backup codes, trust device, server-only `viewBackupCodes`/`generateTOTP` |
+| Organization, Teams & Dynamic Roles | 37 | 23 base + 9 team + 5 dynamic-role rows (`addMember` server-only) |
+| Generic OAuth Presets | 10 | All 10 bundled presets |
+| OAuth Popup & Proxy | 3 | `oauthPopupStart`, `oAuthProxy`, `oauthProxyCompletion` |
+| Admin | 15 | Roles, bans, impersonation, session revocation, permissions |
+| Anonymous & Username | 4 | Guest upgrade, username normalization and uniqueness |
+| Email OTP & Phone Number | 17 | 11 email-OTP + 6 phone-number rows including server-only helpers |
+| Magic Link | 2 | `signInMagicLink`, `magicLinkVerify` |
+| Multi-Session, Custom Session & Additional Fields | 6 | 3 multi-session, custom-session `/get-session`, user/session `additionalFields` |
+| One-Time Token | 2 | `generateOneTimeToken`, `verifyOneTimeToken` (bearer hook verified in `cases/one_time_token.test.ts`) |
+| API Key | 7 | 5 HTTP + 2 server-only (`deleteAllExpiredApiKeys`, `verifyApiKey`) |
+| JWT & JWKS | 4 | `getJwks`, `getToken`, server-only `signJWT`/`verifyJWT` |
+| Passkey (WebAuthn) | 7 | Registration, authentication, CRUD |
+| SIWE | 3 | `getSiweNonce`, `getNonce`, `verifySiweMessage` |
+| Device Authorization | 5 | `deviceCode`, `deviceToken`, `deviceVerify`, `deviceApprove`, `deviceDeny` |
+| OAuth 2.1 / OIDC Provider, Tokens & Resources | 37 | 22 provider + 8 token/OIDC + 7 protected-resource rows |
+| Enterprise SSO & SAML | 16 | OIDC SSO + SAML metadata, ACS, SLO |
+| SCIM Provisioning | 26 | 17 HTTP discovery/User/Group + 9 server-only connection/reconciliation ops |
+| Expo & Electron | 4 | Mobile authorization proxy and Electron PKCE transfer/token handoff |
+| Stripe Billing & Webhooks | 7 | Raw-byte webhook verification and subscription routes |
+| OpenAPI | 2 | Public schema generation and reference HTML |
+| **Total Covered Upstream Rows** | **294 / 844** | **550 rows remain uncovered** |
+
+Additional host capabilities verified by dedicated suites without inflating upstream JavaScript export counts: Bearer auth (`cases/one_time_token.test.ts`), CAPTCHA & HIBP (`cases/checks.test.ts`), MCP & CIMD (`cases/mcp.test.ts`), i18n localization (`cases/public_metadata.test.ts`), generated TypeScript declarations (`cases/declarations.test.ts`), 6 reactive frontend SDK bindings + SSR (`cases/bindings.test.ts`), and privileged admin CLI + isolated test helpers (`cases/tools.test.ts`).
+
+## Explicitly Withheld Surface & Security Warning
+
+### Withheld JavaScript Package Exports & Callbacks
+
+Bloody Auth is a pure Blood implementation and provides **no JavaScript runtime or npm package export surface**. Upstream JavaScript plugin exports, client exports, package subpaths, locale bundles, and arbitrary JavaScript callbacks (such as custom storage adapters, custom JS token/OTP/password hooks, Drizzle/Prisma adapters, and secondary session stores) remain **uncovered and withheld by design**; they are never counted as covered compatibility rows.
+
+### Unaudited Pre-Alpha Blood Cryptography and TLS Warning
+
+> **WARNING:** Blood `0.0.25` explicitly warns that its standard library cryptography and TLS implementation are **unaudited pre-alpha** software. PostgreSQL SCRAM authentication, TLS transports, and pure-Blood cryptographic implementations (including AES-CBC/GCM, A256CBC-HS512, XChaCha20-Poly1305, RSA/JOSE, WebAuthn, EIP-191/secp256k1, SAML XMLDSig/XMLEnc, and NFKC normalization) have **not** undergone independent specialist security review. Do **not** infer production readiness or security parity from passing compatibility tests.
+
+### Session Authority Divergence
+
+Built-in Blood routes resolve sessions authoritatively against PostgreSQL (`disableCookieCache=true`) so a stale or revoked `session_data` cookie cache cannot authorize protected routes. Where upstream `sessionMiddleware`/`freshSessionMiddleware` may trust a valid cache cookie, Blood is intentionally stricter and fails closed; this divergence is explicitly disclosed in `compat/contracts/coverage-matrix.json`.
+
+## Running Checks, Probes, and Compatibility Locally
+
+### Prerequisites
+
+- Blood `0.0.25` on `PATH` (`blood --version`)
+- Bun (compat runner) and Node 26 / pnpm 12.23.0 (reference peer)
+- Docker (disposable PostgreSQL 16 container) and Playwright Chromium
+- Sibling pinned Better Auth checkout at `../better-auth` on commit `4428f08025f4183537a6c29fc924d994a9f974a1`
+
+### Commands
+
+```sh
+# 1. Blood typecheck and native unit tests
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=1 blood check
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=1 blood test
+
+# 2. Compatibility harness lint and strict TypeScript check
+cd compat
+bun run lint
+bun run typecheck
+
+# 3. Pure coverage qualification, contract inventory, and redacted trace reports
+bun run test cases/coverage.test.ts cases/inventory.test.ts cases/trace.test.ts
+
+# 4. Native Blood transport/format probes
+bun run test cases/native.test.ts cases/probes.test.ts cases/vectors.test.ts
+
+# 5. Frontend SDK bindings and SSR framework fixtures
+bun run test cases/bindings.test.ts
+
+# 6. Full compatibility suite across all 7 pairings and both Blood host modes
+BLOODY_PAIR_MODE=all bun run test
+
+# 7. Aggregate redacted PublicReport files and emit uncovered keys (no secrets/payloads)
+bun harness/coverage.ts \
+  --inventory contracts/1.7.31.json \
+  --reports-dir /path/to/public-reports \
+  --out /path/to/coverage-summary.json
+```

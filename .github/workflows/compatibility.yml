@@ -1,0 +1,157 @@
+name: Compatibility Qualification
+
+on:
+  push:
+    branches:
+      - main
+      - "plan-*"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: compatibility-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BETTER_AUTH_VERSION: "1.7.31"
+  BETTER_AUTH_COMMIT: "4428f08025f4183537a6c29fc924d994a9f974a1"
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_NO_VERDICT_CACHE: "1"
+  BLOOD_JOBS: "1"
+  BLOODY_PAIR_MODE: "all"
+
+jobs:
+  blood-build-and-unit:
+    name: Blood clean build & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout bloody-auth
+        uses: actions/checkout@v4
+
+      - name: Verify Blood toolchain
+        run: |
+          command -v blood
+          blood --version
+
+      - name: Blood workspace check
+        run: blood check
+
+      - name: Blood unit tests
+        run: blood test
+
+  compat-qualification:
+    name: Compatibility suite, probes, bindings & coverage aggregation
+    runs-on: ubuntu-latest
+    needs: blood-build-and-unit
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-ephemeral-postgres-password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout bloody-auth
+        uses: actions/checkout@v4
+        with:
+          path: bloody-auth
+
+      - name: Checkout pinned Better Auth reference
+        uses: actions/checkout@v4
+        with:
+          repository: better-auth/better-auth
+          ref: 4428f08025f4183537a6c29fc924d994a9f974a1
+          path: better-auth
+
+      - name: Verify pinned Better Auth commit
+        working-directory: better-auth
+        run: |
+          actual="$(git rev-parse HEAD)"
+          test "$actual" = "$BETTER_AUTH_COMMIT"
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Setup pnpm 12.23.0
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.23.0"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Verify Blood toolchain and PostgreSQL version
+        run: |
+          blood --version
+          PGPASSWORD=ci-ephemeral-postgres-password psql -h 127.0.0.1 -U postgres -d postgres -c "SHOW server_version;" || true
+
+      - name: Install and build pinned Better Auth reference
+        working-directory: better-auth
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Install compat dependencies and Chromium
+        working-directory: bloody-auth/compat
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+
+      - name: Clean Blood check and unit tests
+        working-directory: bloody-auth
+        run: |
+          blood check
+          blood test
+
+      - name: Lint and typecheck compat harness
+        working-directory: bloody-auth/compat
+        run: |
+          bun run lint
+          bun run typecheck
+
+      - name: Run coverage qualification, inventory, and redacted trace checks
+        working-directory: bloody-auth/compat
+        run: |
+          bun run test cases/coverage.test.ts cases/inventory.test.ts cases/trace.test.ts
+
+      - name: Run native Blood boundary and vector probes
+        working-directory: bloody-auth/compat
+        run: |
+          bun run test cases/native.test.ts cases/probes.test.ts cases/vectors.test.ts
+
+      - name: Run frontend SDK bindings and SSR framework fixtures
+        working-directory: bloody-auth/compat
+        run: |
+          bun run test cases/bindings.test.ts
+
+      - name: Run full compatibility suite
+        working-directory: bloody-auth/compat
+        run: |
+          bun run test
+
+      - name: Aggregate redacted compatibility coverage report
+        if: always()
+        working-directory: bloody-auth/compat
+        run: |
+          mkdir -p reports/public-reports
+          bun harness/coverage.ts \
+            --inventory contracts/1.7.31.json \
+            --reports-dir reports/public-reports \
+            --out reports/coverage-summary.json
+
+      - name: Upload redacted compatibility summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compatibility-coverage-summary
+          path: bloody-auth/compat/reports/coverage-summary.json
+          retention-days: 30
