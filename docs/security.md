@@ -17,7 +17,7 @@ Every member of `workspace.blood` has a distinct deployment role and capability 
 | `settings/` | `bloody_auth_settings` (library) | TOML config loader, environment-reference resolver, fail-closed startup validator | None | Reads `[server]`/`[auth]` settings and env vars; rejects inline secrets where env references are required |
 | `server/` | `bloody_auth_server` (`bloody_auth_server.main`) | Production standalone HTTP host (`serve <config.toml>`) | Separate public auth listener (`[server] host:port`) + private readiness listener (`[server] ready_host:ready_port`) | Supplies `ProbeDirect.None` — zero test fixtures, zero probe hooks, zero runtime DDL |
 | `server_runtime/` | `bloody_auth_server_runtime` (library) | Shared HTTP server/sidecar host runtime library imported by `server/` and `compat/probes/` | Provided by caller (`serve` / `sidecar`) | No `entry` root; standalone caller wires `ProbeDirect.None` |
-| `tools/` | `bloody_auth_schema` (`bloody_auth_schema.main`), `bloody_auth_types` (`bloody_auth_types.main`), `bloody_auth_admin` (`bloody_auth_admin.main`) | Operational CLIs: schema `check`/`preview`/`apply`, strict `.d.ts` generation, privileged `secret`/`check`/`create-admin` | None | `bloody_auth_admin create-admin` reads JSON from private stdin only (`MAX_STDIN_BYTES = 65_536`), never CLI argv, and never binds HTTP |
+| `tools/` | `bloody_auth_schema` (`bloody_auth_schema.main`), `bloody_auth_types` (`bloody_auth_types.main`), `bloody_auth_admin` (`bloody_auth_admin.main`) | Operational CLIs: schema `check`/`preview`/`apply` (Postgres & SQLite) + offline `generate` (`--format sql\|blood`), strict `.d.ts` generation, privileged `secret`/`check`/`create-admin` | None | `bloody_auth_admin create-admin` reads JSON from private stdin only (`MAX_STDIN_BYTES = 65_536`), never CLI argv, and never binds HTTP |
 | `compat/probes/` | `bloody_auth_probe` (`main`, `transport`, `formats`, `schema`) | **Test-only** harness binary (`fixture_login`, hook/delivery capture, direct-call IPC) | Localhost test harness only | **Never linked** into `src/`, `settings/`, `server/`, or `tools/` |
 
 ---
@@ -31,10 +31,11 @@ Every member of `workspace.blood` has a distinct deployment role and capability 
 
 ### Locked Runtime Dependencies (`package.lock`)
 
-All 12 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.28` monorepo tag at commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` with verified BLAKE3 content hashes:
+All 14 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.28` monorepo tag at commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` with verified BLAKE3 content hashes:
 
 | Locked Package | Path in `anomalyco/blood` | Pinned Ref / Commit | BLAKE3 Hash | Transitive Deps | Declared Capabilities |
 | --- | --- | --- | --- | --- | --- |
+| `bsqlite` | `pkg/bsqlite` | `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `blake3:b384f907...010531c` | none | `.Clock`, `.Fs`, `.Random`, `.Stdio` |
 | `crypto` | `pkg/crypto` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:af00622a...4a3a581` | none | none |
 | `html` | `pkg/html` | `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `blake3:7b441349...8d4404c` | none | none |
 | `http` | `pkg/http` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:f5ffc6d8...0bf827` | `html`, `schedule`, `tls`, `tls.io` | `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler` |
@@ -44,6 +45,7 @@ All 12 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.2
 | `schedule` | `pkg/schedule` | `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `blake3:f100f2c5...2633b54` | none | `.Clock` |
 | `sql` | `pkg/sql` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:7efb306c...ab10f0` | none | `.Clock` |
 | `sql.pg` | `pkg/sql/pg` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:6650020f...e96709c5` | `crypto`, `pg`, `pool`, `sql`, `tls` | `.Clock`, `.Fs`, `.Net`, `.Random` |
+| `sql.sqlite` | `pkg/sql/sqlite` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:8e431c8f...cb35df3` | `bsqlite`, `sql` | `.Clock`, `.Fs`, `.Random`, `.Stdio` |
 | `tls` | `pkg/tls` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:e819c8b5...67ce2b1` | none | `.Fs` |
 | `tls.io` | `pkg/tls/io` | `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `blake3:4e404bf6...41fff9e1` | `tls` | `.Fs`, `.Net` |
 | `toml` | `pkg/toml` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:8b3f303c...59dbf10f` | none | none |
@@ -52,12 +54,13 @@ All 12 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.2
 
 - `Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }`
 - `Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }`
+- `Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }`
 
 Package-level capability scopes:
-- `bloody_auth`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (direct deps: `http`, `sql`)
+- `bloody_auth`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (direct deps: `http`, `sql`; `test_deps`: `sql.sqlite`)
 - `bloody_auth_settings`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]` (direct deps: `bloody_auth`, `toml`)
-- `bloody_auth_server`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps via `bloody_auth_server_runtime`: `bloody_auth`, `bloody_auth_settings`, `http`, `pg`, `pool`, `redis`, `sql`, `sql.pg`)
-- `bloody_auth_schema` / `bloody_auth_types` / `bloody_auth_admin` (`tools/package.blood`): `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps: `bloody_auth`, `bloody_auth_settings`, `pg`, `redis`, `sql`, `sql.pg`)
+- `bloody_auth_server`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps via `bloody_auth_server_runtime`: `bloody_auth`, `bloody_auth_settings`, `http`, `pg`, `pool`, `redis`, `sql`, `sql.pg`, `sql.sqlite`)
+- `bloody_auth_schema` / `bloody_auth_types` / `bloody_auth_admin` (`tools/package.blood`): `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps: `bloody_auth`, `bloody_auth_settings`, `pg`, `redis`, `sql`, `sql.pg`, `sql.sqlite`)
 
 ---
 
@@ -86,7 +89,7 @@ Package-level capability scopes:
 
 - **Password hashing:** `std.crypto.scrypt` with NFKC normalization (`src/crypto/unicode_data.blood`, Unicode 17.0.0) and constant-time comparison.
 - **Session & cookie protection:** HMAC-SHA-256 signed cookies, versioned `KeyRing` support (`BETTER_AUTH_SECRETS`), `A256CBC-HS512` JWE, `XChaCha20-Poly1305` sealed envelopes, and purpose-scoped OAuth/verification state.
-- **JOSE / OIDC / WebAuthn / SIWE / SAML:** Pure-Blood `EdDSA` (Ed25519), `ES256` (P-256), `ES512` (P-521), `PS256` (RSA-PSS), `RS256` (RSA PKCS#1 v1.5), WebAuthn attestation verification (unsupported vendor trust-anchor formats `tpm`/`android-key`/`android-safetynet`/`apple` fail closed), EIP-191/secp256k1 low-s recovery, and SAML XMLDSig/XML Encryption.
+- **JOSE / OIDC / WebAuthn / SIWE / SAML:** Pure-Blood `EdDSA` (Ed25519), `ES256` (P-256), `ES512` (P-521), `PS256` (RSA-PSS), `RS256` (RSA PKCS#1 v1.5), WebAuthn attestation verification (including pure-Blood `apple`, `android-key`, `android-safetynet`, and `tpm` X.509 certificate chain verification against explicit `[auth.passkey] attestation_trust_anchors`, failing closed when no matching trust anchor is configured), EIP-191/secp256k1 low-s recovery, and SAML XMLDSig/XML Encryption.
 - **Webhook raw-byte verification:** Stripe webhooks verify HMAC signatures strictly over raw wire bytes with timestamp tolerance before any JSON mutation or DB write.
 - **TLS & outbound verification:** Outbound HTTPS (`pg`/`sql.pg`, `redis` over `rediss://`, OAuth/OIDC/JWKS/CIMD/CAPTCHA/HIBP/delivery webhooks) uses Blood's `tls` / `tls.io` with certificate and hostname validation; private-IP SSRF protections fail closed unless explicitly overridden in test-only profiles.
 - **Secondary Storage DI (`SecondaryStorage` + pure-Blood `pkg/redis`):** Optional secondary storage (`src/storage/secondary.blood`) is modeled as a Blood DI service (`SecondaryStorage.None`, `SecondaryStorage.Memory`, or `bloody_auth_server_runtime.RedisSecondaryStorage` backed by pooled pure-Blood `pkg/redis`). `REDIS_URL` is resolved strictly from environment variables (`[auth.secondary_storage] url_env = "REDIS_URL"`), validated without leaking URLs or credentials, and uses ambient `tls.Tls` so `rediss://` automatically inherits AWS-LC TLS swaps.
@@ -125,14 +128,14 @@ Package-level capability scopes:
 
 ### 3.5 Secret Handling, Redaction & Memory Wiping
 
-- Secrets (`BETTER_AUTH_SECRET`, `BETTER_AUTH_SECRETS`, `DATABASE_URL`, OAuth client secrets, webhook secrets, CAPTCHA secrets) are referenced via environment variables in TOML configuration and never serialized into error messages, readiness responses, `CheckSummary`, generated `.d.ts` files, or `PublicReport` artifacts.
+- Secrets (`BETTER_AUTH_SECRET`, `BETTER_AUTH_SECRETS`, `DATABASE_URL`, OAuth client secrets, webhook secrets, CAPTCHA secrets) are referenced via environment variables in TOML configuration and never serialized into error messages, readiness responses, `CheckSummary`, generated `.d.ts` files, `AuthLogger` output (`redact_log_text` scrubs URL credentials, Bearer tokens, secret/password/token/cookie key-value pairs, and CRLF), or `PublicReport` artifacts.
 - `bloody_auth_admin secret` generates 32 CSPRNG bytes via `std.sys.Random`, emits base64url once on stdout, and wipes intermediate key buffers; `create-admin` wipes its raw stdin byte buffers (`raw: Vec<u8>` and `chunk: std.bytes.Bytes`) on return from `read_private_stdin()`.
 - Compatibility reports (`compat/harness/report.ts`), coverage summaries (`compat/harness/coverage.ts`), and release qualification reports (`compat/harness/qualify.ts`) enforce strict field allowlisting and regex sanitization so raw tokens, cookies, passwords, and DB URLs cannot leak into CI artifacts.
 
 ### 3.6 Denial-of-Service & Rate Limits
 
 - Built-in sliding/fixed-window rate limiters guard sensitive authentication endpoints (`sign-in`, `sign-up`, password reset, OTP verification, magic link, API-key verification) with PostgreSQL-backed single-winner locking for concurrent single-use token/code redemption.
-- Bounded PostgreSQL connection pools (`[server.pool] max_size`, `acquire_timeout_ms`, `connect_timeout_ms`) and outbound HTTP timeouts (CAPTCHA deadline, HIBP timeout, 5s backchannel logout per target, CIMD fetch governor) prevent unbounded resource exhaustion.
+- Bounded PostgreSQL connection pools (`[server.pool] max_size`, `acquire_timeout_ms`, `connect_timeout_ms`), bounded `BackgroundTasks` scoped queues (`[auth.background_tasks] max_pending`, draining cleanly on scope exit with inline overflow fallback), bounded OAuth discovery/JWKS TTL caches (`src/oauth/discovery_cache.blood`), and outbound HTTP timeouts (CAPTCHA deadline, HIBP timeout, 5s backchannel logout per target, CIMD fetch governor) prevent unbounded resource exhaustion.
 
 ### 3.7 Compile-Time Isolation of Test Facilities
 

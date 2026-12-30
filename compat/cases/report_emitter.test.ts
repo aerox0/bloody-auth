@@ -278,7 +278,7 @@ describe("live public report emission", () => {
     expect(verdict.testedScope.hosts).toEqual(["embedded"]);
   });
 
-  it("emits 638/638 matched with 0 gaps, 0 stale defects, and 360 withheld tracked on a full passing run while keeping securityParity false until specialist review", async () => {
+  it("emits 645/645 matched with 0 gaps, 0 stale defects, and 353 withheld tracked on a full passing run while keeping securityParity false until specialist review", async () => {
     const { inventory, matrix } = await loadContracts();
     const interactions = loadInteractions();
     const required = requiredCases(inventory, interactions);
@@ -338,11 +338,11 @@ describe("live public report emission", () => {
     expect(verdict.failed).toEqual([]);
     expect(verdict.skipped).toEqual([]);
     expect(verdict.conflicts).toEqual([]);
-    expect(verdict.testedScope.required).toBe(638);
-    // 484 covered matrix rows + 154 interaction rows = 638; 0 uncovered gaps; 360 withheld rows tracked separately
-    expect(verdict.testedScope.matched).toBe(638);
+    expect(verdict.testedScope.required).toBe(645);
+    // 491 covered matrix rows + 154 interaction rows = 645; 0 uncovered gaps; 353 withheld rows tracked separately
+    expect(verdict.testedScope.matched).toBe(645);
     expect(verdict.testedScope.gaps).toBe(0);
-    expect(verdict.testedScope.withheld).toBe(360);
+    expect(verdict.testedScope.withheld).toBe(353);
     expect(verdict.testedScope.hosts).toEqual([
       "embedded",
       "standalone",
@@ -354,9 +354,9 @@ describe("live public report emission", () => {
     expect(decision.compatibilityComplete).toBe(true);
     expect(decision.securityParity).toBe(false);
     expect(decision.productionReady).toBe(false);
-    expect(decision.releaseScope.coveredRows).toBe(638);
+    expect(decision.releaseScope.coveredRows).toBe(645);
     expect(decision.releaseScope.gapsCount).toBe(0);
-    expect(decision.releaseScope.withheldCount).toBe(360);
+    expect(decision.releaseScope.withheldCount).toBe(353);
     expect(decision.releaseScope.staleCount).toBe(0);
   });
 

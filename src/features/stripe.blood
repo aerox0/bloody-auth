@@ -3849,6 +3849,81 @@ pub fn stripe_after_reply(
         }
     }
 
+    // 1b. OAuth / SSO redirect sign-ups -> createCustomerOnSignUp (302 with session cookie)
+    if config.stripe.create_customer_on_sign_up
+        && reply.status == 302u16
+        && (path.starts_with("/callback/".clone())
+            || path.starts_with("/oauth2/callback/".clone())
+            || path.starts_with("/sso/callback/".clone())
+            || path.starts_with("/sso/saml2/callback/".clone()))
+    {
+        let is_err_redir: bool = match reply.header("Location".clone()) {
+            .Some(loc) => loc.contains("?error=".clone()) || loc.contains("&error=".clone()),
+            .None => false,
+        }
+        if !is_err_redir {
+            let tok_name: str = "${config.cookies.secure_prefix}${config.cookies.name}"
+            let prefix: str = "${tok_name}="
+            let mut_cookie_pair: Option<str> = Option.None
+            for h in reply.headers.clone() {
+                if h.name.eq_ignore_ascii_case("Set-Cookie".clone())
+                    && h.value.starts_with(prefix.clone())
+                {
+                    let parts: Vec<str> = h.value.split(";")
+                    if parts.len() > 0u64 {
+                        mut_cookie_pair = Option.Some(parts[0u64].clone())
+                        break
+                    }
+                }
+            }
+            match mut_cookie_pair {
+                .Some(pair) => {
+                    let probe_call: Call = Call {
+                        cookie: Option.Some(pair),
+                        ..call.clone()
+                    }
+                    match session_token_from_cookie(probe_call, config.cookies.clone()) {
+                        .Some(raw_token) => {
+                            let sess_opt: Option<Session> = try {
+                                find_session_by_token_with_config(config.clone(), raw_token)?
+                            } catch {
+                                _ => Option.None,
+                            }
+                            match sess_opt {
+                                .Some(sess) => {
+                                    let user_opt: Option<User> = try {
+                                        find_user_by_id_with_config(config.clone(), sess.user_id.clone())?
+                                    } catch {
+                                        _ => Option.None,
+                                    }
+                                    match user_opt {
+                                        .Some(user) => {
+                                            let _ = try {
+                                                let _ = stripe_ensure_user_customer(
+                                                    config.clone(),
+                                                    user,
+                                                    Option.None,
+                                                    true,
+                                                )?
+                                                true
+                                            } catch {
+                                                _ => false,
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                                .None => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+
     // 2. User email update -> sync email to Stripe customer (supports 2xx and 302 verify-email redirects)
     if path == "/change-email" || path == "/update-user" || path == "/verify-email" {
         let is_error_redirect: bool = if reply.status == 302u16 {

@@ -1,7 +1,12 @@
+import { spawnSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, type Side } from "../harness/pair.js";
+import { ensureAdminTool } from "../harness/probes.js";
 import {
   appNameProfile,
   crossSubDomainAdditionalProfile,
@@ -397,5 +402,82 @@ describe("remaining Blood-compatible core options parity", () => {
       expect(cookies.some((c) => c.startsWith("__Secure-"))).toBe(true);
       expect(cookies.some((c) => /;\s*Secure\b/i.test(c))).toBe(true);
     });
+  });
+
+  it("validates [auth.logger] and [auth.background_tasks] TOML settings via bloody_auth_admin check", async () => {
+    const adminBin = await ensureAdminTool();
+    const repoRoot = resolve(import.meta.dir, "../..");
+    const workDir = await mkdtemp(join(tmpdir(), "bloody-logger-bg-"));
+    try {
+      const baseToml = renderBloodHostConfig(defaultProfile);
+      const validPath = join(workDir, "valid.toml");
+      await writeFile(
+        validPath,
+        [
+          baseToml,
+          "",
+          "[auth.logger]",
+          "disabled = false",
+          'level = "info"',
+          "disable_colors = true",
+          "",
+          "[auth.background_tasks]",
+          'mode = "scoped"',
+          "max_pending = 128",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const env = {
+        ...process.env,
+        BETTER_AUTH_URL: defaultProfile.origin,
+        BETTER_AUTH_SECRET: "logger-bg-check-secret-0123456789abcdef",
+        DATABASE_URL: "postgresql://postgres:unused@127.0.0.1:5432/unused",
+      };
+      const okCheck = spawnSync(adminBin, ["check", validPath], {
+        cwd: repoRoot,
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(okCheck.status, okCheck.stderr).toBe(0);
+
+      const badLoggerPath = join(workDir, "bad-logger.toml");
+      await writeFile(
+        badLoggerPath,
+        [baseToml, "", "[auth.logger]", 'level = "verbose"', ""].join("\n"),
+        "utf8",
+      );
+      const badLogger = spawnSync(adminBin, ["check", badLoggerPath], {
+        cwd: repoRoot,
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(badLogger.status).not.toBe(0);
+
+      const badBgPath = join(workDir, "bad-bg.toml");
+      await writeFile(
+        badBgPath,
+        [
+          baseToml,
+          "",
+          "[auth.background_tasks]",
+          'mode = "scoped"',
+          "max_pending = 0",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const badBg = spawnSync(adminBin, ["check", badBgPath], {
+        cwd: repoRoot,
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(badBg.status).not.toBe(0);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 });
