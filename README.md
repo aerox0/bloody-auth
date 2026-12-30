@@ -8,6 +8,45 @@ Bloody Auth implements Better Auth's HTTP wire protocol, cookies, signing/encryp
 
 > **Security & Pre-Alpha Status Notice:** Blood `0.0.28`'s default standard-library cryptography and TLS (`crypto.Unaudited` / `tls.Unaudited`) are **unaudited pre-alpha software**, and Bloody Auth's pure-Blood auth codecs have not yet undergone independent specialist security review. Downstream applications can swap in statically linked AWS-LC (`crypto.awslc` / `tls.awslc`) at their `main()` entrypoint via Blood dependency injection without modifying `bloody_auth`. See [docs/security.md](docs/security.md) before deploying to production.
 
+## Contents
+
+- [Compatibility with Better Auth `v1.7.31`](#compatibility-with-better-auth-v1731)
+- [Performance Benchmarks](#performance-benchmarks)
+- [Installation](#installation)
+  - [Install `bloody_auth` as a Library](#option-1-install-bloody_auth-as-a-library-in-another-blood-project)
+  - [Build the Standalone Server & CLI Tools](#option-2-build-the-standalone-server--cli-tools)
+- [How to Use](#how-to-use)
+  - [1. Embedded in a Blood Application](#1-embedded-in-a-blood-application)
+  - [2. Standalone Server (`bloody_auth_server`)](#2-standalone-server-bloody_auth_server)
+  - [3. CLI Reference (Schema, Migrations, Types & Admin)](#3-cli-reference-schema-migrations-types--admin)
+  - [4. Connect with the Official Better Auth JS/TS Client](#4-connect-with-the-official-better-auth-jsts-client)
+  - [5. Production Wiring: AWS-LC Swap, KDF Budget & Service Overrides](#5-production-wiring-aws-lc-swap-kdf-budget--service-overrides)
+- [Side-by-Side Comparison: Better Auth vs Bloody Auth](#side-by-side-comparison-better-auth-vs-bloody-auth)
+- [Examples](#examples)
+- [Documentation & Community](#documentation--community)
+- [License](#license)
+
+---
+
+## Compatibility with Better Auth `v1.7.31`
+
+Bloody Auth covers **495 / 844** upstream Better Auth AST inventory rows (**100% of the Blood-compatible surface**, `0` uncovered gaps, `349` explicitly withheld JS/npm/non-Postgres-SQLite rows) and **649 / 649** required compatibility + interaction cases across embedded and standalone host modes. See [docs/compatibility.md](docs/compatibility.md) for the full contract breakdown.
+
+| Capability / Area | Status | Notes |
+| --- | --- | --- |
+| **PostgreSQL** (`sql.pg`) | Supported | Full parity including native SQL JOINs (`database_joins = true`), UUID/text/serial/custom IDs, mapped tables/columns, additive schema CLI |
+| **SQLite** (`sql.sqlite` / `bsqlite`) | Supported | Pure-Blood SQLite (zero FFI), bidirectional `bun:sqlite` ↔ `pkg/bsqlite` interop, offline SQL & Blood migration generator |
+| **Redis Secondary Storage** (`pkg/redis`) | Supported | Pure-Blood pooled Redis via Blood `SecondaryStorage` DI (sessions, rate limits, API key storage, domain verification) |
+| **MySQL / MSSQL / MongoDB** | **Not supported** | Inexistent Blood database drivers (no pure-Blood MySQL, MSSQL, or MongoDB drivers exist yet) |
+| **Core Auth** | Supported | Email & password (scrypt + NFKC), sessions, cookie cache (`compact`/`jwt`/`jwe`), email verification, password reset, user lifecycle, key rotation (`BETTER_AUTH_SECRETS`) |
+| **Social OAuth & One Tap** | Supported | All 36 social providers, Google One Tap, Generic OAuth (all 10 presets), OAuth Popup & Proxy, RFC 7523 `private_key_jwt` |
+| **MFA & Passwordless** | Supported | Two-Factor (TOTP, OTP, backup codes, trusted devices, lockout), Passkey / WebAuthn (incl. `apple`, `android-key`, `android-safetynet`, `tpm` attestation), Magic Link, Email OTP, Phone Number, SIWE (EIP-191 + EIP-1271) |
+| **B2B, Admin & Enterprise** | Supported | Organization, Teams, Dynamic Roles/RBAC, Admin (bans, impersonation, permissions), Enterprise SSO (OIDC + SAML 2.0 POST/Redirect/SLO + DNS verification), SCIM 2.0 |
+| **Tokens, APIs & Integrations** | Supported | API Key, Bearer, JWT/JWKS (`EdDSA`/`ES256`/`ES512`/`PS256`/`RS256`), One-Time Token, Device Authorization, OAuth 2.1 / OIDC Provider, MCP, CIMD, Stripe Billing & Webhooks, Expo, Electron, OpenAPI, i18n, CAPTCHA, HaveIBeenPwned |
+| **Frontend SDKs** | Supported | Wire-compatible with official `better-auth@1.7.31` clients (Vanilla JS/TS, React, Vue, Svelte, Solid, SSR) + `bloody_auth_types` `.d.ts` generator |
+| **JS/npm Server Plugins & Arbitrary JS Callbacks** | **Withheld by design** | Pure Blood provides no JS runtime or npm server exports; callbacks map to typed declarative Blood config or DI services (`needs { ... }`) |
+| **Experimental OpenTelemetry JS Instrumentation** | **Withheld by design** | Non-experimental `AuthTelemetry`, `AuthLogger`, and `BackgroundTasks` DI services are supported natively |
+
 ---
 
 ## Performance Benchmarks
@@ -47,27 +86,6 @@ Measured sequentially against **Better Auth `v1.7.31`** on the same PostgreSQL 1
 | Cold Start | **22.1 ms** | 121.7 ms | 303.8 ms | **5.5× faster than Bun · 13.7× faster than Node** |
 | Idle RSS | **14.5 MB** | 58.6 MB | 109.5 MB | **4.04× less than Bun · 7.55× less than Node** |
 | Peak RSS (under scrypt) | **150.4 MB** | 215.2 MB | 413.8 MB | **1.43× less than Bun · 2.75× less than Node** |
-
----
-
-## Compatibility with Better Auth `v1.7.31`
-
-Bloody Auth covers **495 / 844** upstream Better Auth AST inventory rows (**100% of the Blood-compatible surface**, `0` uncovered gaps, `349` explicitly withheld JS/npm/non-Postgres-SQLite rows) and **649 / 649** required compatibility + interaction cases across embedded and standalone host modes. See [docs/compatibility.md](docs/compatibility.md) for the full contract breakdown.
-
-| Capability / Area | Status | Notes |
-| --- | --- | --- |
-| **PostgreSQL** (`sql.pg`) | Supported | Full parity including native SQL JOINs (`database_joins = true`), UUID/text/serial/custom IDs, mapped tables/columns, additive schema CLI |
-| **SQLite** (`sql.sqlite` / `bsqlite`) | Supported | Pure-Blood SQLite (zero FFI), bidirectional `bun:sqlite` ↔ `pkg/bsqlite` interop, offline SQL & Blood migration generator |
-| **Redis Secondary Storage** (`pkg/redis`) | Supported | Pure-Blood pooled Redis via Blood `SecondaryStorage` DI (sessions, rate limits, API key storage, domain verification) |
-| **MySQL / MSSQL / MongoDB** | **Not supported** | Inexistent Blood database drivers (no pure-Blood MySQL, MSSQL, or MongoDB drivers exist yet) |
-| **Core Auth** | Supported | Email & password (scrypt + NFKC), sessions, cookie cache (`compact`/`jwt`/`jwe`), email verification, password reset, user lifecycle, key rotation (`BETTER_AUTH_SECRETS`) |
-| **Social OAuth & One Tap** | Supported | All 36 social providers, Google One Tap, Generic OAuth (all 10 presets), OAuth Popup & Proxy, RFC 7523 `private_key_jwt` |
-| **MFA & Passwordless** | Supported | Two-Factor (TOTP, OTP, backup codes, trusted devices, lockout), Passkey / WebAuthn (incl. `apple`, `android-key`, `android-safetynet`, `tpm` attestation), Magic Link, Email OTP, Phone Number, SIWE (EIP-191 + EIP-1271) |
-| **B2B, Admin & Enterprise** | Supported | Organization, Teams, Dynamic Roles/RBAC, Admin (bans, impersonation, permissions), Enterprise SSO (OIDC + SAML 2.0 POST/Redirect/SLO + DNS verification), SCIM 2.0 |
-| **Tokens, APIs & Integrations** | Supported | API Key, Bearer, JWT/JWKS (`EdDSA`/`ES256`/`ES512`/`PS256`/`RS256`), One-Time Token, Device Authorization, OAuth 2.1 / OIDC Provider, MCP, CIMD, Stripe Billing & Webhooks, Expo, Electron, OpenAPI, i18n, CAPTCHA, HaveIBeenPwned |
-| **Frontend SDKs** | Supported | Wire-compatible with official `better-auth@1.7.31` clients (Vanilla JS/TS, React, Vue, Svelte, Solid, SSR) + `bloody_auth_types` `.d.ts` generator |
-| **JS/npm Server Plugins & Arbitrary JS Callbacks** | **Withheld by design** | Pure Blood provides no JS runtime or npm server exports; callbacks map to typed declarative Blood config or DI services (`needs { ... }`) |
-| **Experimental OpenTelemetry JS Instrumentation** | **Withheld by design** | Non-experimental `AuthTelemetry`, `AuthLogger`, and `BackgroundTasks` DI services are supported natively |
 
 ---
 
@@ -153,50 +171,37 @@ pub fn main() -> u8 {
             crypto.Unaudited,
             tls.Unaudited,
             sql.sqlite.Memory,
-        bloody_auth.DispatchHooks.None,
-        bloody_auth.CustomOperations.None,
-        bloody_auth.RateLimitMemory.Default,
-        bloody_auth.IdentityHooks.None,
-        bloody_auth.VerificationHooks.None,
-        bloody_auth.VerificationCleanup.Default,
-        bloody_auth.PasswordKdfBudget.Limited(bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
-        bloody_auth.CacheSigner.Default,
-        bloody_auth.EmailServices.None,
-        bloody_auth.OAuthProviderService.None,
-        bloody_auth.SsoDnsService.Empty,
-        bloody_auth.OAuthContext.None,
-        bloody_auth.OrganizationServices.None,
-        bloody_auth.SecondaryStorage.None,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
-        let result: Result<(), bloody_auth.AuthError> = try {
-            // Apply Better Auth-compatible schema
-            let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
-            bloody_auth.apply(expected)?
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            bloody_auth.Defaults,
+        } {
+            let result: Result<(), bloody_auth.AuthError> = try {
+                // Apply Better Auth-compatible schema
+                let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+                bloody_auth.apply(expected)?
 
-            // Build the runtime and invoke typed server-side APIs (or pass http.Request to bloody_auth.handle)
-            let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
-            let created: bloody_auth.SignUpEmailOutput = bloody_auth.api_signup_email(
-                auth,
-                bloody_auth.TrustedContext.library(),
-                bloody_auth.SignUpEmailInput {
-                    name: "Ada Lovelace".clone(),
-                    email: "ada@example.com".clone(),
-                    password: "StrongPass123!".clone(),
+                // Build the runtime and invoke typed server-side APIs (or pass http.Request to bloody_auth.handle)
+                let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+                let created: bloody_auth.SignUpEmailOutput = bloody_auth.api_signup_email(
+                    auth,
+                    bloody_auth.TrustedContext.library(),
+                    bloody_auth.SignUpEmailInput {
+                        name: "Ada Lovelace".clone(),
+                        email: "ada@example.com".clone(),
+                        password: "StrongPass123!".clone(),
+                    },
+                )?
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Created user ${created.user.email}\n"))? } catch { _ => () }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(()) => 0u8,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+                    1u8
                 },
-            )?
-            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Created user ${created.user.email}\n"))? } catch { _ => () }
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
-        }
-        match result {
-            .Ok(()) => 0u8,
-            .Err(err) => {
-                std.sys.Stdio.eprintln("${err.code}: ${err.message}")
-                1u8
-            },
-        }
+            }
         }
     } catch {
         _ => 1u8,
@@ -219,7 +224,81 @@ export DATABASE_URL="sqlite://./auth.sqlite"
 .blood/bloody-auth serve examples/configs/minimal-sqlite.toml
 ```
 
-### 3. Connect with the Official Better Auth JS/TS Client
+### 3. CLI Reference (Schema, Migrations, Types & Admin)
+
+You can run every CLI either from compiled binaries (`.blood/bloody-auth-*` built via `blood build` above) or directly from a checkout without a separate build step using `blood run <target> -- <args>`.
+
+#### `bloody-auth-schema` (`blood run bloody_auth_schema.main -- ...`)
+
+Manages Better Auth-compatible PostgreSQL and SQLite schemas. Neither `bloody_auth_server` nor embedded apps run DDL at runtime — use this CLI (or the library functions below) to inspect, preview, generate, or apply additive migrations explicitly.
+
+| Command | DB Connection? | What it does |
+| --- | :---: | --- |
+| `bloody-auth-schema check <config.toml>` | Yes | Verifies the live DB matches the config schema (exits `0` if aligned, `1` with drift details if mismatched). |
+| `bloody-auth-schema preview <config.toml>` | Yes | Prints additive SQL statements required to align the DB without mutating anything (empty stdout when up to date). |
+| `bloody-auth-schema apply <config.toml>` | Yes | Applies additive schema migrations (`CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`, `CREATE INDEX`). |
+| `bloody-auth-schema generate <config.toml> [flags]` | **No (offline)** | Emits deterministic SQL DDL or pure-Blood `sql.Migration` source without connecting to a database. |
+
+**`generate` flags:**
+- `--dialect postgres|sqlite` — target SQL dialect (defaults to `[auth] authority` in `<config.toml>`).
+- `--format sql|blood` — emit raw `.sql` DDL (default: `sql`) or a pure-Blood `sql.Migration` file (`blood`).
+- `--name <name>` — migration identifier when using `--format blood` (default: `bloody_auth_initial`).
+- `--out <path>` — write atomically to `<path>` instead of stdout.
+
+```sh
+# Offline SQL migration file for PostgreSQL (no DB connection needed)
+.blood/bloody-auth-schema generate examples/configs/postgres-saas.toml \
+  --dialect postgres --format sql --out migrations/001_auth.sql
+
+# Offline pure-Blood sql.Migration module for SQLite
+.blood/bloody-auth-schema generate examples/configs/minimal-sqlite.toml \
+  --dialect sqlite --format blood --name auth_initial --out src/migrations/auth_initial.blood
+
+# Against a live database: preview first, then apply, then verify zero drift
+.blood/bloody-auth-schema preview examples/configs/minimal-sqlite.toml
+.blood/bloody-auth-schema apply   examples/configs/minimal-sqlite.toml
+.blood/bloody-auth-schema check   examples/configs/minimal-sqlite.toml
+```
+
+#### `bloody-auth-admin` (`blood run bloody_auth_admin.main -- ...`)
+
+Privileged operational CLI (never binds a network listener, never runs migrations, never accepts passwords in CLI arguments):
+
+```sh
+# 1. Generate a 32-byte CSPRNG base64url secret for BETTER_AUTH_SECRET
+.blood/bloody-auth-admin secret
+
+# 2. Validate TOML, env vars, and DATABASE_URL/REDIS_URL syntax offline (prints JSON summary)
+.blood/bloody-auth-admin check examples/configs/postgres-saas.toml
+
+# 3. Bootstrap an admin user via private stdin JSON (requires [auth.features] admin = true)
+printf '%s\n' '{"email":"admin@example.com","password":"StrongPass123!","name":"Admin","role":"admin","emailVerified":true}' \
+  | .blood/bloody-auth-admin create-admin examples/configs/postgres-saas.toml
+```
+
+#### `bloody-auth-types` (`blood run bloody_auth_types.main -- ...`)
+
+Generates strict type-only `.d.ts` declarations for Better Auth TypeScript frontends completely offline (no DB or listener):
+
+```sh
+.blood/bloody-auth-types types examples/configs/postgres-saas.toml ./web/src/bloody-auth.d.ts
+```
+
+#### `bloody-auth` (`blood run bloody_auth_server.main -- ...`)
+
+Runs the standalone HTTP auth server (public listener on `[server] host:port`, private readiness listener on `[server] ready_host:ready_port` serving `GET /ready` and `GET /healthz`; fails closed with `schema_mismatch` if migrations have not been applied):
+
+```sh
+.blood/bloody-auth serve examples/configs/postgres-saas.toml
+```
+
+> **Using `bloody_auth` as a library (`blood pkg add`) without cloning this repo?**
+> `blood pkg add` installs the `bloody_auth` library package directly — you don't need the standalone CLIs to manage schemas or types in an embedded Blood app. Call the exact same functions from your own Blood binary or migration tool:
+> - **Offline DDL / Blood migration generation:** `bloody_auth.schema_for_config(cfg)?` → `bloody_auth.render_schema_sql(expected, sql.Dialect.Postgres)?` or `bloody_auth.render_schema_blood_migration(expected, sql.Dialect.Postgres, "auth_init")?`
+> - **Live DB check / preview / apply:** `bloody_auth.schema(cfg)?` → `bloody_auth.check_schema(expected)?` / `bloody_auth.inspect_schema(expected)?` / `bloody_auth.preview(expected)?` / `bloody_auth.apply(expected)?`
+> - **Frontend `.d.ts` declarations:** `bloody_auth.declarations(auth.registry)`
+
+### 4. Connect with the Official Better Auth JS/TS Client
 
 No custom client library is required—point `better-auth@1.7.31` straight at Bloody Auth:
 
@@ -241,9 +320,9 @@ await authClient.signUp.email({
 const { data: session } = await authClient.getSession();
 ```
 
-### 4. Optional AWS-LC Cryptography & TLS Swap
+### 5. Production Wiring: AWS-LC Swap, KDF Budget & Service Overrides
 
-Because `bloody_auth` threads `needs { crypto.Crypto, tls.Tls }` without hardcoding `crypto.Unaudited`/`tls.Unaudited`, downstream apps can opt into Blood's statically linked AWS-LC providers at `main()` with zero changes to `bloody_auth`:
+Because `bloody_auth` threads `needs { crypto.Crypto, tls.Tls }` without hardcoding `crypto.Unaudited`/`tls.Unaudited`, downstream apps can opt into Blood's statically linked AWS-LC providers at `main()` and override only the auth services they customize (such as email delivery or Redis secondary storage) in one inner `provide`:
 
 ```blood
 provide {
@@ -253,9 +332,23 @@ provide {
     crypto.awslc.Live,
     tls.awslc.Sys,
     tls.awslc.Live,
-    // ...
+    sql.pg.Pooled(pg_pool),
+    http.DnsLookup,
+    http.ClientFetch(http.ClientFetchConfig {
+        allow_http: false,
+        allow_private_ips: false,
+    }),
+    bloody_auth.DefaultsWithKdfBudget(4u64 * bloody_auth.PASSWORD_DERIVATION_MEMORY_BYTES),
 } {
-    // HTTP TLS 1.3 and PostgreSQL TLS 1.3 + SCRAM-SHA-256 now run on AWS-LC
+    // Override only the services you customize; all other defaults stay active
+    provide {
+        MySmtpEmailServices,
+        MyRedisSecondaryStorage(redis_pool),
+    } {
+        // HTTP TLS 1.3 and PostgreSQL TLS 1.3 + SCRAM-SHA-256 run on AWS-LC
+        let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+        // ...
+    }
 }
 ```
 
@@ -264,6 +357,8 @@ provide {
 ## Side-by-Side Comparison: Better Auth vs Bloody Auth
 
 Bloody Auth mirrors Better Auth's configuration structure, plugin model, routes, cookies, and database tables so teams already familiar with Better Auth feel immediately at home.
+
+You can configure Bloody Auth **either in typed Blood code** (`bloody_auth.Config` when embedding the library) **or via `config.toml`** (when running the standalone `bloody_auth_server` and CLIs — `bloody_auth_settings` simply parses TOML into the exact same `bloody_auth.Config` struct).
 
 ### Configuration Comparison
 
@@ -297,7 +392,61 @@ export const auth = betterAuth({
 });
 ```
 
-**Bloody Auth (Standalone `config.toml`):**
+**Bloody Auth — In Blood Code (Embedded Library `bloody_auth.Config`):**
+
+```blood
+let cfg: bloody_auth.Config = bloody_auth.apply_organization_models(
+    bloody_auth.apply_two_factor_models(bloody_auth.Config {
+        authority: bloody_auth.Authority.postgres(),
+        origin: origin.clone(),
+        database_joins: true,
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret: secret,
+            ..bloody_auth.CookieSettings.default()
+        },
+        features: bloody_auth.Features {
+            session_cache: true,
+            two_factor: true,
+            organization: true,
+            bearer: true,
+            ..bloody_auth.Features.default()
+        },
+        session_cache: bloody_auth.SessionCacheSettings {
+            enabled: true,
+            strategy: .Compact,
+            max_age_seconds: 300u64,
+            ..bloody_auth.SessionCacheSettings.default()
+        },
+        oauth: bloody_auth.OAuthSettings {
+            github: .Some(bloody_auth.GitHubProviderConfig {
+                client_id: github_client_id,
+                client_secret: github_client_secret,
+                ..bloody_auth.GitHubProviderConfig.default()
+            }),
+            ..bloody_auth.OAuthSettings.default()
+        },
+        two_factor: bloody_auth.TwoFactorSettings {
+            enabled: true,
+            issuer: "Acme SaaS".clone(),
+            ..bloody_auth.TwoFactorSettings.default()
+        },
+        organization: bloody_auth.OrganizationSettings {
+            enabled: true,
+            teams_enabled: true,
+            ..bloody_auth.OrganizationSettings.default()
+        },
+        bearer: bloody_auth.BearerSettings {
+            enabled: true,
+            ..bloody_auth.BearerSettings.default()
+        },
+        ..bloody_auth.Config.default()
+    }),
+)
+let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+```
+
+**Bloody Auth — Declarative TOML (Standalone Server & CLIs `config.toml`):**
 
 ```toml
 [auth]
@@ -339,6 +488,7 @@ enabled = true
 
 | Aspect | Better Auth (`v1.7.31`) | Bloody Auth (`v0.1.0`) |
 | --- | --- | --- |
+| Configuration | TypeScript `betterAuth({ ... })` | Typed Blood code (`bloody_auth.Config`) **or** declarative `config.toml` (standalone & CLIs) |
 | HTTP endpoints | `/api/auth/sign-up/email`, `/api/auth/get-session`, `/api/auth/organization/*`, etc. | Identical paths, methods, status codes, JSON shapes & error codes |
 | Cookies & crypto formats | `better-auth.session_token`, `better-auth.session_data`, scrypt + NFKC, JWE/JWT/compact | Byte-for-byte interoperable across mixed upstream/Blood hosts |
 | Database schema | `user`, `session`, `account`, `verification`, plugin tables | Identical tables/columns; supports live mixed-host traffic on one PostgreSQL 16 DB |

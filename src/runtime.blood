@@ -1,0 +1,623 @@
+namespace bloody_auth
+
+/// Process-scoped stateful runtime layer providing the four long-lived,
+/// `shareable` process-state services in one flat layer:
+/// - `RateLimitMemory`
+/// - `PasswordKdfBudget` (using `DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES`)
+/// - `CacheSigner`
+/// - `VerificationCleanup`
+///
+/// Use `Runtime` when wiring custom hook/integration layers alongside
+/// `bloody_auth`, or use `Defaults` for the single-line all-in-one setup.
+pub layer Runtime:
+    RateLimitMemory,
+    PasswordKdfBudget,
+    CacheSigner,
+    VerificationCleanup
+    needs { std.sys.Clock }
+{
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
+        std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
+    let permits: std.sync.Semaphore =
+        std.sync.Semaphore.new(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES)
+    let scratch_pool: std.sync.Shared<std.sync.Mutex<Vec<Vec<u32>>>> =
+        std.sync.Shared.new_mutex<Vec<Vec<u32>>>(Vec.new<Vec<u32>>())
+    defer kdf_release_scratch_pool(move scratch_pool)
+    let logout_queue: std.sync.Shared<std.sync.Mutex<Vec<OAuthLogoutPlan>>> =
+        std.sync.Shared.new_mutex<Vec<OAuthLogoutPlan>>(Vec.new<OAuthLogoutPlan>())
+    let cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> =
+        std.sync.Shared.new_mutex<Vec<(str, str)>>(Vec.new<(str, str)>())
+    let next_cleanup_ms: std.sync.Shared<std.sync.Mutex<i64>> =
+        std.sync.Shared.new_mutex<i64>(0i64)
+
+    fn consume(
+        key: str,
+        window_seconds: u64,
+        max_requests: u64,
+        now_ms: i64,
+    ) -> Option<u64> {
+        rate_limit_memory_consume(entries, key, window_seconds, max_requests, now_ms)
+    }
+
+    fn acquire(bytes: u64) {
+        if bytes > 0u64 {
+            std.sync.Semaphore.acquire(permits, bytes)
+        }
+    }
+
+    fn release(bytes: u64) {
+        if bytes > 0u64 {
+            std.sync.Semaphore.release(permits, bytes)
+        }
+    }
+
+    fn limit() -> u64 {
+        DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES
+    }
+
+    fn checkout_v(words: u64) -> Vec<u32> {
+        kdf_checkout_v(scratch_pool, words)
+    }
+
+    fn checkin_v(move buf: Vec<u32>) {
+        kdf_checkin_v(scratch_pool, DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES, move buf)
+    }
+
+    fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError } {
+        match cache_default_jwt_sign(call, data, ttl_seconds) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn verify(call: Call, token: str) -> Option<VerifiedCache> {
+        cache_default_jwt_verify(call, token)
+    }
+
+    fn queue_logout(plan: OAuthLogoutPlan) -> () {
+        cache_queue_logout(logout_queue, plan)
+    }
+
+    fn drain_logouts() -> Vec<OAuthLogoutPlan> {
+        cache_drain_logouts(logout_queue)
+    }
+
+    fn cimd_cache_get(key: str) -> Option<str> {
+        cache_cimd_get(cimd_cache, key)
+    }
+
+    fn cimd_cache_set(key: str, value: str) -> () {
+        cache_cimd_set(cimd_cache, key, value)
+    }
+
+    fn cimd_cache_set_bounded(key: str, value: str, max_entries: u64) -> () {
+        cache_cimd_set_bounded(cimd_cache, key, value, max_entries)
+    }
+
+    fn cimd_cache_delete(key: str) -> () {
+        cache_cimd_delete(cimd_cache, key)
+    }
+
+    fn cimd_cache_clear() -> () {
+        cache_cimd_clear(cimd_cache)
+    }
+
+    fn claim_sweep(now_ms: i64) -> bool {
+        verification_claim_sweep(next_cleanup_ms, now_ms)
+    }
+}
+
+/// Same as `Runtime` with an explicit password KDF memory budget in bytes
+/// (recommended for multi-core `http.WorkerPool` hosts, e.g.
+/// `workers * PASSWORD_DERIVATION_MEMORY_BYTES`).
+pub layer RuntimeWithKdfBudget(budget_bytes: u64):
+    RateLimitMemory,
+    PasswordKdfBudget,
+    CacheSigner,
+    VerificationCleanup
+    needs { std.sys.Clock }
+{
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
+        std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
+    let permits: std.sync.Semaphore = std.sync.Semaphore.new(budget_bytes)
+    let scratch_pool: std.sync.Shared<std.sync.Mutex<Vec<Vec<u32>>>> =
+        std.sync.Shared.new_mutex<Vec<Vec<u32>>>(Vec.new<Vec<u32>>())
+    defer kdf_release_scratch_pool(move scratch_pool)
+    let logout_queue: std.sync.Shared<std.sync.Mutex<Vec<OAuthLogoutPlan>>> =
+        std.sync.Shared.new_mutex<Vec<OAuthLogoutPlan>>(Vec.new<OAuthLogoutPlan>())
+    let cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> =
+        std.sync.Shared.new_mutex<Vec<(str, str)>>(Vec.new<(str, str)>())
+    let next_cleanup_ms: std.sync.Shared<std.sync.Mutex<i64>> =
+        std.sync.Shared.new_mutex<i64>(0i64)
+
+    fn consume(
+        key: str,
+        window_seconds: u64,
+        max_requests: u64,
+        now_ms: i64,
+    ) -> Option<u64> {
+        rate_limit_memory_consume(entries, key, window_seconds, max_requests, now_ms)
+    }
+
+    fn acquire(bytes: u64) {
+        if bytes > 0u64 {
+            std.sync.Semaphore.acquire(permits, bytes)
+        }
+    }
+
+    fn release(bytes: u64) {
+        if bytes > 0u64 {
+            std.sync.Semaphore.release(permits, bytes)
+        }
+    }
+
+    fn limit() -> u64 {
+        budget_bytes
+    }
+
+    fn checkout_v(words: u64) -> Vec<u32> {
+        kdf_checkout_v(scratch_pool, words)
+    }
+
+    fn checkin_v(move buf: Vec<u32>) {
+        kdf_checkin_v(scratch_pool, budget_bytes, move buf)
+    }
+
+    fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError } {
+        match cache_default_jwt_sign(call, data, ttl_seconds) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn verify(call: Call, token: str) -> Option<VerifiedCache> {
+        cache_default_jwt_verify(call, token)
+    }
+
+    fn queue_logout(plan: OAuthLogoutPlan) -> () {
+        cache_queue_logout(logout_queue, plan)
+    }
+
+    fn drain_logouts() -> Vec<OAuthLogoutPlan> {
+        cache_drain_logouts(logout_queue)
+    }
+
+    fn cimd_cache_get(key: str) -> Option<str> {
+        cache_cimd_get(cimd_cache, key)
+    }
+
+    fn cimd_cache_set(key: str, value: str) -> () {
+        cache_cimd_set(cimd_cache, key, value)
+    }
+
+    fn cimd_cache_set_bounded(key: str, value: str, max_entries: u64) -> () {
+        cache_cimd_set_bounded(cimd_cache, key, value, max_entries)
+    }
+
+    fn cimd_cache_delete(key: str) -> () {
+        cache_cimd_delete(cimd_cache, key)
+    }
+
+    fn cimd_cache_clear() -> () {
+        cache_cimd_clear(cimd_cache)
+    }
+
+    fn claim_sweep(now_ms: i64) -> bool {
+        verification_claim_sweep(next_cleanup_ms, now_ms)
+    }
+}
+
+/// All-in-one flat default layer for embedded `bloody_auth` hosts.
+///
+/// Wires all 14 internal `bloody_auth` services required by `handle` and
+/// `invoke` in a single flat layer (requiring only `http.Client`,
+/// `std.sys.Clock`, and `std.sys.Random`, which `handle`/`invoke` already
+/// require):
+/// - Stateful process-scoped defaults (`RateLimitMemory`, `PasswordKdfBudget`,
+///   `CacheSigner`, `VerificationCleanup`)
+/// - Built-in live `OAuthProviderService` (all 36 social providers + Generic
+///   OAuth; `.Custom` fails closed)
+/// - Stateless no-op/fail-closed defaults (`DispatchHooks`, `CustomOperations`,
+///   `IdentityHooks`, `VerificationHooks`, `EmailServices`, `SsoDnsService`,
+///   `OAuthContext`, `OrganizationServices`, `SecondaryStorage`)
+///
+/// Override any individual service (for example custom `EmailServices`, Redis
+/// `SecondaryStorage`, or `OAuthProviderService.None`) in a single inner
+/// `provide { ... }` block.
+pub layer Defaults:
+    RateLimitMemory,
+    PasswordKdfBudget,
+    CacheSigner,
+    VerificationCleanup,
+    DispatchHooks,
+    CustomOperations,
+    IdentityHooks,
+    VerificationHooks,
+    EmailServices,
+    OAuthProviderService,
+    SsoDnsService,
+    OAuthContext,
+    OrganizationServices,
+    SecondaryStorage
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
+        std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
+    let permits: std.sync.Semaphore =
+        std.sync.Semaphore.new(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES)
+    let scratch_pool: std.sync.Shared<std.sync.Mutex<Vec<Vec<u32>>>> =
+        std.sync.Shared.new_mutex<Vec<Vec<u32>>>(Vec.new<Vec<u32>>())
+    defer kdf_release_scratch_pool(move scratch_pool)
+    let logout_queue: std.sync.Shared<std.sync.Mutex<Vec<OAuthLogoutPlan>>> =
+        std.sync.Shared.new_mutex<Vec<OAuthLogoutPlan>>(Vec.new<OAuthLogoutPlan>())
+    let cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> =
+        std.sync.Shared.new_mutex<Vec<(str, str)>>(Vec.new<(str, str)>())
+    let next_cleanup_ms: std.sync.Shared<std.sync.Mutex<i64>> =
+        std.sync.Shared.new_mutex<i64>(0i64)
+
+    // RateLimitMemory
+    fn consume(
+        key: str,
+        window_seconds: u64,
+        max_requests: u64,
+        now_ms: i64,
+    ) -> Option<u64> {
+        rate_limit_memory_consume(entries, key, window_seconds, max_requests, now_ms)
+    }
+
+    // PasswordKdfBudget
+    fn acquire(bytes: u64) {
+        if bytes > 0u64 {
+            std.sync.Semaphore.acquire(permits, bytes)
+        }
+    }
+
+    fn release(bytes: u64) {
+        if bytes > 0u64 {
+            std.sync.Semaphore.release(permits, bytes)
+        }
+    }
+
+    fn limit() -> u64 {
+        DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES
+    }
+
+    fn checkout_v(words: u64) -> Vec<u32> {
+        kdf_checkout_v(scratch_pool, words)
+    }
+
+    fn checkin_v(move buf: Vec<u32>) {
+        kdf_checkin_v(scratch_pool, DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES, move buf)
+    }
+
+    // CacheSigner
+    fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError } {
+        match cache_default_jwt_sign(call, data, ttl_seconds) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn verify(call: Call, token: str) -> Option<VerifiedCache> {
+        cache_default_jwt_verify(call, token)
+    }
+
+    fn queue_logout(plan: OAuthLogoutPlan) -> () {
+        cache_queue_logout(logout_queue, plan)
+    }
+
+    fn drain_logouts() -> Vec<OAuthLogoutPlan> {
+        cache_drain_logouts(logout_queue)
+    }
+
+    fn cimd_cache_get(key: str) -> Option<str> {
+        cache_cimd_get(cimd_cache, key)
+    }
+
+    fn cimd_cache_set(key: str, value: str) -> () {
+        cache_cimd_set(cimd_cache, key, value)
+    }
+
+    fn cimd_cache_set_bounded(key: str, value: str, max_entries: u64) -> () {
+        cache_cimd_set_bounded(cimd_cache, key, value, max_entries)
+    }
+
+    fn cimd_cache_delete(key: str) -> () {
+        cache_cimd_delete(cimd_cache, key)
+    }
+
+    fn cimd_cache_clear() -> () {
+        cache_cimd_clear(cimd_cache)
+    }
+
+    // VerificationCleanup
+    fn claim_sweep(now_ms: i64) -> bool {
+        verification_claim_sweep(next_cleanup_ms, now_ms)
+    }
+
+    // DispatchHooks
+    fn before_feature(mut _call: Call) -> HookAction { .Continue }
+    fn before_route(mut _call: Call) -> HookAction { .Continue }
+    fn on_error(mut _call: Call, move _err: AuthError, move reply: Reply) -> Reply { reply }
+    fn after_route(mut _call: Call, move reply: Reply) -> Reply { reply }
+    fn after_feature(mut _call: Call, move reply: Reply) -> Reply { reply }
+
+    // CustomOperations
+    fn execute(_op: str, _call: Call) -> Reply fails { AuthError } {
+        fail AuthError.new(.Unsupported, 404u16, "unknown_operation", "unknown operation")
+    }
+
+    // IdentityHooks
+    fn before_commit(_user: User) -> IdentityHookDecision { .Continue }
+    fn after_create(_effect: IdentityEffect) -> () {}
+    fn before_delete(
+        _user: User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> IdentityHookDecision {
+        .Continue
+    }
+    fn after_delete(
+        _user: User,
+        _user_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { AuthError } {}
+
+    // VerificationHooks
+    fn create_before(_row: Verification) -> VerificationHookDecision { .Continue }
+    fn create_after(_effect: VerificationEffect) -> () {}
+    fn delete_before(_row: Verification) -> VerificationHookDecision { .Continue }
+    fn delete_after(_effect: VerificationEffect) -> () {}
+    fn update_before(_update_json: str) -> VerificationUpdateDecision { .Continue }
+    fn update_after(_effect: VerificationEffect) -> () {}
+
+    // EmailServices
+    fn send(_request: EmailSendRequest) -> () fails { AuthError } {
+        fail AuthError.new(.Unavailable, 503u16, "delivery_unavailable", "delivery service is not configured")
+    }
+    fn hook(_kind: str, _effect_name: str, _user: User) -> () fails { AuthError } {}
+    fn anonymous_link(_effect_name: str, _payload_json: str) -> () {}
+    fn effect(_effect_name: str, _payload_json: str) -> () {}
+
+    // OAuthProviderService (built-in 36 social + generic OAuth; .Custom fails closed)
+    fn authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.authorize(provider, input)?
+        }
+    }
+    fn exchange(provider: Provider, input: Exchange) -> Tokens fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.exchange(provider, input)?
+        }
+    }
+    fn profile(provider: Provider, tokens: Tokens) -> Profile fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.profile(provider, tokens)?
+        }
+    }
+    fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.refresh(provider, token)?
+        }
+    }
+    fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.verify_id(provider, input)?
+        }
+    }
+    fn user_info(provider: Provider, tokens: Tokens) -> Profile fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.user_info(provider, tokens)?
+        }
+    }
+    fn expected_issuer(provider: Provider) -> Option<str> fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.expected_issuer(provider)?
+        }
+    }
+    fn logout_url(provider: Provider, input: EndSessionRequest) -> Option<str> fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.logout_url(provider, input)?
+        }
+    }
+    fn refresh_with_context(provider: Provider, token: str, ctx: RefreshContext) -> Tokens fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.refresh_with_context(provider, token, ctx)?
+        }
+    }
+
+    // SsoDnsService
+    fn lookup_txt(_name: str) -> Vec<str> fails { AuthError } { Vec.new<str>() }
+    fn resolve_host(_name: str) -> Vec<str> fails { AuthError } { Vec.new<str>() }
+
+    // OAuthContext
+    fn server_context() -> Option<str> { Option.None }
+    fn record_state(_state_json: str) -> () {}
+    fn warn(_kind: str) -> () {}
+
+    // OrganizationServices
+    fn before_hook(
+        _kind: str,
+        _payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+        _data_json: Option<str>,
+    ) -> OrganizationHookResult {
+        OrganizationHookResult {
+            decision: .Continue,
+            data_json: Option.None,
+        }
+    }
+    fn after_hook(
+        _kind: str,
+        _payload_json: str,
+        _effect_name: str,
+        _veto_value: Option<str>,
+    ) -> () fails { AuthError } {}
+    fn send_invitation(_request: OrganizationInvitationEmail) -> () fails { AuthError } {
+        fail AuthError.new(.Unavailable, 503u16, "delivery_unavailable", "delivery service is not configured")
+    }
+
+    // SecondaryStorage
+    fn is_enabled() -> bool { false }
+    fn get(_key: str) -> Option<str> fails { SecondaryStorageError } { Option.None }
+    fn set(_key: str, _value: str, _ttl_seconds: Option<u64>) -> () fails { SecondaryStorageError } {}
+    fn delete(_key: str) -> () fails { SecondaryStorageError } {}
+    fn get_and_delete(_key: str) -> Option<str> fails { SecondaryStorageError } { Option.None }
+    fn increment(_key: str, _ttl_seconds: u64) -> i64 fails { SecondaryStorageError } {
+        fail SecondaryStorageError.Unavailable("secondary storage is not configured".clone())
+    }
+}
+
+/// Same as `Defaults` with an explicit password KDF memory budget in bytes
+/// (e.g. `workers * PASSWORD_DERIVATION_MEMORY_BYTES` for multi-core hosts).
+pub layer DefaultsWithKdfBudget(budget_bytes: u64):
+    RateLimitMemory,
+    PasswordKdfBudget,
+    CacheSigner,
+    VerificationCleanup,
+    DispatchHooks,
+    CustomOperations,
+    IdentityHooks,
+    VerificationHooks,
+    EmailServices,
+    OAuthProviderService,
+    SsoDnsService,
+    OAuthContext,
+    OrganizationServices,
+    SecondaryStorage
+    needs { http.Client, std.sys.Clock, std.sys.Random }
+{
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
+        std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
+    let permits: std.sync.Semaphore = std.sync.Semaphore.new(budget_bytes)
+    let scratch_pool: std.sync.Shared<std.sync.Mutex<Vec<Vec<u32>>>> =
+        std.sync.Shared.new_mutex<Vec<Vec<u32>>>(Vec.new<Vec<u32>>())
+    defer kdf_release_scratch_pool(move scratch_pool)
+    let logout_queue: std.sync.Shared<std.sync.Mutex<Vec<OAuthLogoutPlan>>> =
+        std.sync.Shared.new_mutex<Vec<OAuthLogoutPlan>>(Vec.new<OAuthLogoutPlan>())
+    let cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> =
+        std.sync.Shared.new_mutex<Vec<(str, str)>>(Vec.new<(str, str)>())
+    let next_cleanup_ms: std.sync.Shared<std.sync.Mutex<i64>> =
+        std.sync.Shared.new_mutex<i64>(0i64)
+
+    fn consume(key: str, window_seconds: u64, max_requests: u64, now_ms: i64) -> Option<u64> {
+        rate_limit_memory_consume(entries, key, window_seconds, max_requests, now_ms)
+    }
+    fn acquire(bytes: u64) { if bytes > 0u64 { std.sync.Semaphore.acquire(permits, bytes) } }
+    fn release(bytes: u64) { if bytes > 0u64 { std.sync.Semaphore.release(permits, bytes) } }
+    fn limit() -> u64 { budget_bytes }
+    fn checkout_v(words: u64) -> Vec<u32> { kdf_checkout_v(scratch_pool, words) }
+    fn checkin_v(move buf: Vec<u32>) { kdf_checkin_v(scratch_pool, budget_bytes, move buf) }
+
+    fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError } {
+        match cache_default_jwt_sign(call, data, ttl_seconds) {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+    }
+    fn verify(call: Call, token: str) -> Option<VerifiedCache> { cache_default_jwt_verify(call, token) }
+    fn queue_logout(plan: OAuthLogoutPlan) -> () { cache_queue_logout(logout_queue, plan) }
+    fn drain_logouts() -> Vec<OAuthLogoutPlan> { cache_drain_logouts(logout_queue) }
+    fn cimd_cache_get(key: str) -> Option<str> { cache_cimd_get(cimd_cache, key) }
+    fn cimd_cache_set(key: str, value: str) -> () { cache_cimd_set(cimd_cache, key, value) }
+    fn cimd_cache_set_bounded(key: str, value: str, max_entries: u64) -> () {
+        cache_cimd_set_bounded(cimd_cache, key, value, max_entries)
+    }
+    fn cimd_cache_delete(key: str) -> () { cache_cimd_delete(cimd_cache, key) }
+    fn cimd_cache_clear() -> () { cache_cimd_clear(cimd_cache) }
+
+    fn claim_sweep(now_ms: i64) -> bool { verification_claim_sweep(next_cleanup_ms, now_ms) }
+
+    fn before_feature(mut _call: Call) -> HookAction { .Continue }
+    fn before_route(mut _call: Call) -> HookAction { .Continue }
+    fn on_error(mut _call: Call, move _err: AuthError, move reply: Reply) -> Reply { reply }
+    fn after_route(mut _call: Call, move reply: Reply) -> Reply { reply }
+    fn after_feature(mut _call: Call, move reply: Reply) -> Reply { reply }
+    fn execute(_op: str, _call: Call) -> Reply fails { AuthError } {
+        fail AuthError.new(.Unsupported, 404u16, "unknown_operation", "unknown operation")
+    }
+    fn before_commit(_user: User) -> IdentityHookDecision { .Continue }
+    fn after_create(_effect: IdentityEffect) -> () {}
+    fn before_delete(_user: User, _user_json: str, _effect_name: str, _veto_value: Option<str>) -> IdentityHookDecision { .Continue }
+    fn after_delete(_user: User, _user_json: str, _effect_name: str, _veto_value: Option<str>) -> () fails { AuthError } {}
+    fn create_before(_row: Verification) -> VerificationHookDecision { .Continue }
+    fn create_after(_effect: VerificationEffect) -> () {}
+    fn delete_before(_row: Verification) -> VerificationHookDecision { .Continue }
+    fn delete_after(_effect: VerificationEffect) -> () {}
+    fn update_before(_update_json: str) -> VerificationUpdateDecision { .Continue }
+    fn update_after(_effect: VerificationEffect) -> () {}
+    fn send(_request: EmailSendRequest) -> () fails { AuthError } {
+        fail AuthError.new(.Unavailable, 503u16, "delivery_unavailable", "delivery service is not configured")
+    }
+    fn hook(_kind: str, _effect_name: str, _user: User) -> () fails { AuthError } {}
+    fn anonymous_link(_effect_name: str, _payload_json: str) -> () {}
+    fn effect(_effect_name: str, _payload_json: str) -> () {}
+    fn authorize(provider: Provider, input: Authorization) -> str fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.authorize(provider, input)?
+        }
+    }
+    fn exchange(provider: Provider, input: Exchange) -> Tokens fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.exchange(provider, input)?
+        }
+    }
+    fn profile(provider: Provider, tokens: Tokens) -> Profile fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.profile(provider, tokens)?
+        }
+    }
+    fn refresh(provider: Provider, token: str) -> Tokens fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.refresh(provider, token)?
+        }
+    }
+    fn verify_id(provider: Provider, input: IdToken) -> Profile fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.verify_id(provider, input)?
+        }
+    }
+    fn user_info(provider: Provider, tokens: Tokens) -> Profile fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.user_info(provider, tokens)?
+        }
+    }
+    fn expected_issuer(provider: Provider) -> Option<str> fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.expected_issuer(provider)?
+        }
+    }
+    fn logout_url(provider: Provider, input: EndSessionRequest) -> Option<str> fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.logout_url(provider, input)?
+        }
+    }
+    fn refresh_with_context(provider: Provider, token: str, ctx: RefreshContext) -> Tokens fails { AuthError } {
+        provide { OAuthCustomProvider.None, EmailEvents.None, OAuthProviderService.Default } {
+            OAuthProviderService.refresh_with_context(provider, token, ctx)?
+        }
+    }
+    fn lookup_txt(_name: str) -> Vec<str> fails { AuthError } { Vec.new<str>() }
+    fn resolve_host(_name: str) -> Vec<str> fails { AuthError } { Vec.new<str>() }
+    fn server_context() -> Option<str> { Option.None }
+    fn record_state(_state_json: str) -> () {}
+    fn warn(_kind: str) -> () {}
+    fn before_hook(_kind: str, _payload_json: str, _effect_name: str, _veto_value: Option<str>, _data_json: Option<str>) -> OrganizationHookResult {
+        OrganizationHookResult { decision: .Continue, data_json: Option.None }
+    }
+    fn after_hook(_kind: str, _payload_json: str, _effect_name: str, _veto_value: Option<str>) -> () fails { AuthError } {}
+    fn send_invitation(_request: OrganizationInvitationEmail) -> () fails { AuthError } {
+        fail AuthError.new(.Unavailable, 503u16, "delivery_unavailable", "delivery service is not configured")
+    }
+    fn is_enabled() -> bool { false }
+    fn get(_key: str) -> Option<str> fails { SecondaryStorageError } { Option.None }
+    fn set(_key: str, _value: str, _ttl_seconds: Option<u64>) -> () fails { SecondaryStorageError } {}
+    fn delete(_key: str) -> () fails { SecondaryStorageError } {}
+    fn get_and_delete(_key: str) -> Option<str> fails { SecondaryStorageError } { Option.None }
+    fn increment(_key: str, _ttl_seconds: u64) -> i64 fails { SecondaryStorageError } {
+        fail SecondaryStorageError.Unavailable("secondary storage is not configured".clone())
+    }
+}

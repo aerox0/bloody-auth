@@ -388,6 +388,43 @@ priv fn session_ok_reply(
     }
 }
 
+priv fn session_cache_cookie_is_fresh(
+    call: Call,
+    config: Config,
+    session_data_cookie: Option<str>,
+    token: str,
+    now_ms: i64,
+) -> bool needs { sql.Db, std.sys.Clock, CacheSigner } {
+    let raw: str = match session_data_cookie {
+        .Some(v) if !v.is_empty() => v,
+        _ => return false,
+    }
+    let decoded: DecodedSessionCache = match decode_session_cache_value(call, config, raw, now_ms) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    if decoded.session_token != token {
+        return false
+    }
+    let expected_version: str = if config.session_cache.version.is_empty() {
+        "1".clone()
+    } else {
+        config.session_cache.version.clone()
+    }
+    let cookie_version: str = if decoded.version.is_empty() {
+        "1".clone()
+    } else {
+        decoded.version.clone()
+    }
+    if cookie_version != expected_version
+        || decoded.expires_at_ms < now_ms
+        || decoded.session_expires_at_ms < now_ms
+    {
+        return false
+    }
+    true
+}
+
 /// Mirror Better Auth `GET`/`POST /get-session` for one request. Serves a
 /// valid cookie-cache snapshot when enabled, falls back to the authoritative
 /// database for missing/expired/revoked/mismatched caches, refreshes due
@@ -400,7 +437,7 @@ pub fn get_session(call: Call) -> Reply needs {
     CacheSigner,
     SecondaryStorage,
 } {
-    get_session_with_flags(call, false, false, false)
+    get_session_with_flags(call, false, false, false, false)
 }
 
 priv fn get_session_with_flags(
@@ -408,6 +445,7 @@ priv fn get_session_with_flags(
     force_get: bool,
     force_disable_cache: bool,
     force_disable_refresh: bool,
+    suppress_redundant_cache: bool,
 ) -> Reply needs {
     sql.Db,
     std.sys.Clock,
@@ -959,40 +997,53 @@ priv fn get_session_with_flags(
         return append_headers(with_old, cookies)
     }
 
-    let cache_outcome: Result<Vec<Header>, AuthError> = try {
-        match precomputed_json {
-            .Some(pair) => Result.Ok(set_session_cache_headers_from_json(
-                call,
-                call.config,
-                session.user_id,
-                pair.0,
-                pair.1,
-                now_ms_value,
-                dont_remember,
-                headers.clone(),
-            )?),
-            .None => Result.Ok(set_session_cache_headers(
-                call,
-                call.config,
-                session,
-                user,
-                now_ms_value,
-                dont_remember,
-                headers.clone(),
-            )?),
-        }
-    } catch {
-        err => Result.Err(err),
+    let skip_cache_cookie: bool = if suppress_redundant_cache && cache_enabled {
+        session_cache_cookie_is_fresh(
+            call,
+            call.config,
+            session_data_cookie.clone(),
+            token.clone(),
+            now_ms_value,
+        )
+    } else {
+        false
     }
-    match cache_outcome {
-        .Ok(list) => {
-            let ci: u64 = 0u64
-            while ci < list.len() {
-                headers.push(list[ci].clone())
-                ci += 1u64
+    if !skip_cache_cookie {
+        let cache_outcome: Result<Vec<Header>, AuthError> = try {
+            match precomputed_json {
+                .Some(pair) => Result.Ok(set_session_cache_headers_from_json(
+                    call,
+                    call.config,
+                    session.user_id,
+                    pair.0,
+                    pair.1,
+                    now_ms_value,
+                    dont_remember,
+                    headers.clone(),
+                )?),
+                .None => Result.Ok(set_session_cache_headers(
+                    call,
+                    call.config,
+                    session,
+                    user,
+                    now_ms_value,
+                    dont_remember,
+                    headers.clone(),
+                )?),
             }
-        },
-        .Err(_) => return session_internal_error_reply(),
+        } catch {
+            err => Result.Err(err),
+        }
+        match cache_outcome {
+            .Ok(list) => {
+                let ci: u64 = 0u64
+                while ci < list.len() {
+                    headers.push(list[ci].clone())
+                    ci += 1u64
+                }
+            },
+            .Err(_) => return session_internal_error_reply(),
+        }
     }
     let reply: Reply = match precomputed_json {
         .Some(pair) => session_json_reply(
@@ -1384,7 +1435,8 @@ priv fn resolve_session_context_inner(
             Vec.new<Header>(),
         )
     }
-    let reply: Reply = get_session_with_flags(call, true, true, disable_refresh)
+    let suppress_cache: bool = !(policy is Policy.Stored)
+    let reply: Reply = get_session_with_flags(call, true, true, disable_refresh, suppress_cache)
     let headers: Vec<Header> = session_context_set_cookie_headers(reply.clone())
     if reply.status != 200u16 {
         return (Option.None, Vec.new<Header>())

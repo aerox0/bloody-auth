@@ -1,11 +1,8 @@
 name: Compatibility Qualification
 
+# Manual-only CI: does not run automatically on push or pull_request.
+# Unlock and trigger manually from GitHub Actions -> Run workflow (owner-only).
 on:
-  push:
-    branches:
-      - main
-      - "plan-*"
-  pull_request:
   workflow_dispatch:
     inputs:
       enforce_release_gate:
@@ -30,18 +27,16 @@ env:
   PLAYWRIGHT_SKIP_BROWSER_GC: "1"
 
 jobs:
-  blood-build-and-unit:
-    name: Blood build, unit tests & prebuilt hosts
+  blood-unit-tests:
+    name: Blood check & unit tests
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - name: Checkout bloody-auth
         uses: actions/checkout@v4
         with:
           path: bloody-auth
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
 
       - name: Cache Blood toolchain and package store
         uses: actions/cache@v4
@@ -49,8 +44,9 @@ jobs:
           path: |
             ~/.blood
             ~/.cache/blood
-          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('bloody-auth/package.lock', 'bloody-auth/package.blood', 'bloody-auth/src/**/*.blood', 'bloody-auth/settings/**/*.blood', 'bloody-auth/server_runtime/**/*.blood') }}
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-unit-${{ hashFiles('bloody-auth/package.lock', 'bloody-auth/package.blood', 'bloody-auth/src/**/*.blood', 'bloody-auth/settings/**/*.blood', 'bloody-auth/server_runtime/**/*.blood') }}
           restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-unit-
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
           save-always: true
 
@@ -89,24 +85,83 @@ jobs:
         working-directory: bloody-auth
         run: blood test
 
-      - name: Prebuild Blood hosts, probes, and CLI tools once for all shards
-        working-directory: bloody-auth/compat
-        run: bun --smol harness/prebuild.ts
+  prebuild-blood:
+    name: Prebuild Blood (${{ matrix.group }})
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [server, probe, tools]
+    steps:
+      - name: Checkout bloody-auth
+        uses: actions/checkout@v4
+        with:
+          path: bloody-auth
 
-      - name: Upload prebuilt Blood binaries
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Cache Blood toolchain and package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ matrix.group }}-${{ hashFiles('bloody-auth/package.lock', 'bloody-auth/package.blood', 'bloody-auth/src/**/*.blood', 'bloody-auth/settings/**/*.blood', 'bloody-auth/server_runtime/**/*.blood') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ matrix.group }}-
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+          save-always: true
+
+      - name: Install and verify Blood 0.0.28 toolchain
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang lld
+          fi
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+            tmpdir="$(mktemp -d)"
+            trap 'rm -rf "$tmpdir"' EXIT
+            curl -fsSL "$url" -o "$tmpdir/$archive"
+            echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmpdir}/${archive}" | sha256sum -c -
+            mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
+            tar -xzf "$tmpdir/$archive" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+            ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+            ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+            if [ -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then
+              ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+            fi
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch locked Blood packages
+        working-directory: bloody-auth
+        run: blood pkg fetch
+
+      - name: Prebuild Blood ${{ matrix.group }} binaries
+        working-directory: bloody-auth/compat
+        run: bun --smol harness/prebuild.ts --only=${{ matrix.group }}
+
+      - name: Upload prebuilt Blood ${{ matrix.group }} binaries
         uses: actions/upload-artifact@v4
         with:
-          name: prebuilt-blood-binaries
+          name: prebuilt-blood-${{ matrix.group }}
           path: |
             bloody-auth/.blood/*
             !bloody-auth/.blood/unicode/**
             !bloody-auth/.blood/store-*/**
+            !bloody-auth/.blood/*.lock
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
 
   prepare-deps:
     name: Prepare reference & compat dependency caches
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -188,7 +243,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs:
-      - blood-build-and-unit
+      - prebuild-blood
       - prepare-deps
     strategy:
       fail-fast: false
@@ -241,7 +296,8 @@ jobs:
       - name: Download prebuilt Blood binaries
         uses: actions/download-artifact@v4
         with:
-          name: prebuilt-blood-binaries
+          pattern: prebuilt-blood-*
+          merge-multiple: true
           path: bloody-auth/.blood
 
       - name: Prepare Blood PATH, Playwright OS deps, and pinned PostgreSQL 16 image
@@ -280,9 +336,10 @@ jobs:
     name: Aggregate coverage & release qualification
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: ${{ !cancelled() && needs.blood-build-and-unit.result == 'success' && needs.prepare-deps.result == 'success' }}
+    if: ${{ !cancelled() && needs.blood-unit-tests.result == 'success' && needs.prebuild-blood.result == 'success' && needs.prepare-deps.result == 'success' }}
     needs:
-      - blood-build-and-unit
+      - blood-unit-tests
+      - prebuild-blood
       - prepare-deps
       - compat-shard
     steps:

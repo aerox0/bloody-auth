@@ -479,6 +479,18 @@ export async function ensureProbe(
   return await ensureTarget(name, PROBES[name], options);
 }
 
+export async function ensureBloodServer(
+  options?: EnsureProbeOptions,
+): Promise<string> {
+  return await ensureTarget("bloody-auth", BLOOD_HOSTS["bloody-auth"], options);
+}
+
+export async function ensureBloodProbe(
+  options?: EnsureProbeOptions,
+): Promise<string> {
+  return await ensureTarget("probe", BLOOD_HOSTS.probe, options);
+}
+
 export async function ensureBloodHosts(
   options?: EnsureProbeOptions,
 ): Promise<{ server: string; probe: string }> {
@@ -500,8 +512,8 @@ export async function ensureBloodHosts(
       // Fall through to full fingerprint verification.
     }
   }
-  const server = await ensureTarget("bloody-auth", BLOOD_HOSTS["bloody-auth"], options);
-  const probe = await ensureTarget("probe", BLOOD_HOSTS.probe, options);
+  const server = await ensureBloodServer(options);
+  const probe = await ensureBloodProbe(options);
   return { server, probe };
 }
 
