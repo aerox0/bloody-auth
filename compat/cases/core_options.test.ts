@@ -12,6 +12,7 @@ import {
   crossSubDomainAdditionalProfile,
   databaseCasingCamelProfile,
   databaseCasingSnakeProfile,
+  databaseJoinsProfile,
   defaultFindManyLimitProfile,
   disabledPathsProfile,
   dynamicBaseUrlAutoProfile,
@@ -73,6 +74,9 @@ describe("remaining Blood-compatible core options parity", () => {
     );
     expect(renderBloodHostConfig(defaultFindManyLimitProfile)).toContain(
       "default_find_many_limit = 2",
+    );
+    expect(renderBloodHostConfig(databaseJoinsProfile)).toContain(
+      "database_joins = true",
     );
     expect(renderBloodHostConfig(crossSubDomainAdditionalProfile)).toContain(
       'cross_sub_domain_additional_cookies = ["custom_shared_cookie"]',
@@ -502,8 +506,159 @@ describe("remaining Blood-compatible core options parity", () => {
         timeout: 30_000,
       });
       expect(badBg.status).not.toBe(0);
+
+      // Experimental joins alias & [server] reuseport = true pass config check,
+      // while conflicting database_joins / experimental.joins fail closed.
+      const reuseAndExpPath = join(workDir, "reuse-and-exp-joins.toml");
+      await writeFile(
+        reuseAndExpPath,
+        [
+          baseToml
+            .replace(
+              'host = "127.0.0.1"',
+              'host = "127.0.0.1"\nreuseport = true',
+            )
+            .replace("database_joins = false\n", ""),
+          "",
+          "[auth.experimental]",
+          "joins = true",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const okExp = spawnSync(adminBin, ["check", reuseAndExpPath], {
+        cwd: repoRoot,
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(okExp.status, okExp.stderr).toBe(0);
+
+      const conflictJoinsPath = join(workDir, "conflict-joins.toml");
+      await writeFile(
+        conflictJoinsPath,
+        [
+          baseToml.replace("database_joins = false", "database_joins = true"),
+          "",
+          "[auth.experimental]",
+          "joins = false",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const badConflict = spawnSync(adminBin, ["check", conflictJoinsPath], {
+        cwd: repoRoot,
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(badConflict.status).not.toBe(0);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  it("honors options.advanced.database.joins across session, organization list, and member list", async () => {
+    await runPair(databaseJoinsProfile, async (s) => {
+      const signUp = await signUpWith(
+        s.a,
+        s.profile.origin,
+        "joins-parity@example.test",
+        "joins-parity-pass-1234",
+      );
+      expect(signUp.status).toBe(200);
+      const cookie = cookieHeaderFrom(signUp);
+
+      const org1Res = await s.a.request("/organization/create", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: s.profile.origin,
+          cookie,
+        },
+        body: JSON.stringify({ name: "Joined Org 1", slug: "joined-org-1" }),
+      });
+      expect(org1Res.status).toBe(200);
+      const org1 = (await org1Res.json()) as { id: string; slug: string };
+
+      const org2Res = await s.b.request("/organization/create", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: s.profile.origin,
+          cookie,
+        },
+        body: JSON.stringify({ name: "Joined Org 2", slug: "joined-org-2" }),
+      });
+      expect(org2Res.status).toBe(200);
+
+      // Cross-host DB-backed get-session with SQL JOINs enabled
+      const sessA = await s.a.request("/get-session?disableCookieCache=true", {
+        headers: { cookie },
+      });
+      const sessB = await s.b.request("/get-session?disableCookieCache=true", {
+        headers: { cookie },
+      });
+      expect(sessA.status).toBe(200);
+      expect(sessB.status).toBe(200);
+      const bodyA = (await sessA.json()) as {
+        user?: { email?: string; role?: string };
+        session?: { token?: string };
+      };
+      const bodyB = (await sessB.json()) as {
+        user?: { email?: string; role?: string };
+        session?: { token?: string };
+      };
+      expect(bodyA.user?.email).toBe("joins-parity@example.test");
+      expect(bodyB.user?.email).toBe("joins-parity@example.test");
+      expect(bodyB.user?.role).toBe(bodyA.user?.role);
+      expect(bodyB.session?.token).toBe(bodyA.session?.token);
+
+      // Cross-host organization/list with SQL JOINs enabled
+      const orgsA = await s.a.request("/organization/list", {
+        headers: { cookie },
+      });
+      const orgsB = await s.b.request("/organization/list", {
+        headers: { cookie },
+      });
+      expect(orgsA.status).toBe(200);
+      expect(orgsB.status).toBe(200);
+      const slugsA = (
+        (await orgsA.json()) as Array<{ slug: string }>
+      )
+        .map((o) => o.slug)
+        .sort();
+      const slugsB = (
+        (await orgsB.json()) as Array<{ slug: string }>
+      )
+        .map((o) => o.slug)
+        .sort();
+      expect(slugsA).toEqual(["joined-org-1", "joined-org-2"]);
+      expect(slugsB).toEqual(["joined-org-1", "joined-org-2"]);
+
+      // Cross-host organization/list-members with SQL JOINs enabled
+      const membersA = await s.a.request(
+        `/organization/list-members?organizationId=${encodeURIComponent(org1.id)}`,
+        { headers: { cookie } },
+      );
+      const membersB = await s.b.request(
+        `/organization/list-members?organizationId=${encodeURIComponent(org1.id)}`,
+        { headers: { cookie } },
+      );
+      expect(membersA.status).toBe(200);
+      expect(membersB.status).toBe(200);
+      const memBodyA = (await membersA.json()) as {
+        total: number;
+        members: Array<{ user?: { email?: string } }>;
+      };
+      const memBodyB = (await membersB.json()) as {
+        total: number;
+        members: Array<{ user?: { email?: string } }>;
+      };
+      expect(memBodyA.total).toBe(1);
+      expect(memBodyB.total).toBe(1);
+      expect(memBodyA.members[0]?.user?.email).toBe("joins-parity@example.test");
+      expect(memBodyB.members[0]?.user?.email).toBe("joins-parity@example.test");
+    });
   });
 });

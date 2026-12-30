@@ -2345,6 +2345,155 @@ pub fn has_returned_additional(config: Config, model: str) -> bool {
     }
 }
 
+pub fn has_any_additional(config: Config, model: str) -> bool {
+    match resolved_model(config, model) {
+        .Some(resolved) => {
+            for field in resolved.fields {
+                if !field.core {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Qualified SQL expression for one canonical field on an aliased table,
+/// casting IDs and foreign keys to text so serial/UUID values decode as strings.
+pub fn aliased_column_expr(
+    config: Config,
+    model: str,
+    canonical: str,
+    table_alias: str,
+) -> str {
+    let is_sqlite: bool = config.authority.kind is AuthorityKind.Sqlite
+    match model_field(config, model, canonical.clone()) {
+        .Some(field) => {
+            let col: str = "${table_alias}.${quote_ident(field.column.clone())}"
+            if field.is_id || field.references_id {
+                if is_sqlite {
+                    "CAST(${col} AS TEXT)".clone()
+                } else {
+                    "${col}::text".clone()
+                }
+            } else {
+                col
+            }
+        },
+        .None => "${table_alias}.${quote_ident(canonical)}".clone(),
+    }
+}
+
+/// Physical column list qualified by `table_alias` and aliased to each
+/// column's physical name for inline `row_to_json` projections in JOIN queries.
+pub fn physical_select_list_aliased(
+    config: Config,
+    model: str,
+    table_alias: str,
+    only_additional: bool,
+    only_returned: bool,
+) -> str {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return "".clone(),
+    };
+    let out: str = ""
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < resolved.fields.len() {
+        let field: ResolvedField = resolved.fields[i].clone()
+        if only_additional && field.core {
+            i += 1u64
+            continue
+        }
+        if !only_returned || field.returned {
+            if count > 0u64 {
+                out.push(", ")
+            }
+            let qcol: str = quote_ident(field.column.clone())
+            out.push("${table_alias}.${qcol} AS ${qcol}")
+            count += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Dialect-aware inline JSON projection expression for an aliased table in a
+/// JOIN query (`(SELECT row_to_json(d)::text FROM (SELECT ...) d)` on
+/// PostgreSQL vs `json_object(...)` on SQLite). Returns `Option.None` when no
+/// fields match the requested filter.
+pub fn sql_aliased_row_json_expr(
+    config: Config,
+    model: str,
+    table_alias: str,
+    only_additional: bool,
+    only_returned: bool,
+    null_guard_col: Option<str>,
+) -> Option<str> needs { sql.Db } {
+    let resolved: ResolvedModel = match resolved_model(config.clone(), model.clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    };
+    let expr: str = if db_is_sqlite() {
+        let args: str = ""
+        let count: u64 = 0u64
+        for field in resolved.fields {
+            if only_additional && field.core {
+                continue
+            }
+            if only_returned && !field.returned {
+                continue
+            }
+            if count > 0u64 {
+                args.push(", ")
+            }
+            args.push(sql_single_quote(field.column.clone()))
+            args.push(", ")
+            let qcol: str = "${table_alias}.${quote_ident(field.column.clone())}"
+            if field.is_id
+                || (field.field_type is FieldType.Uuid)
+                || (field.field_type is FieldType.BigInt)
+            {
+                args.push("CAST(${qcol} AS TEXT)")
+            } else if field.field_type is FieldType.Boolean {
+                args.push("CASE WHEN ${qcol} IS NULL THEN NULL WHEN ${qcol} != 0 THEN json('true') ELSE json('false') END")
+            } else if (field.field_type is FieldType.Json)
+                || (field.field_type is FieldType.StringArray)
+                || (field.field_type is FieldType.NumberArray)
+            {
+                args.push("CASE WHEN ${qcol} IS NULL THEN NULL ELSE json(${qcol}) END")
+            } else {
+                args.push(qcol)
+            }
+            count += 1u64
+        }
+        if count == 0u64 {
+            return .None
+        }
+        "json_object(${args})".clone()
+    } else {
+        let cols: str = physical_select_list_aliased(
+            config,
+            model,
+            table_alias.clone(),
+            only_additional,
+            only_returned,
+        )
+        if cols.is_empty() {
+            return .None
+        }
+        "(SELECT row_to_json(d)::text FROM (SELECT ${cols}) d)".clone()
+    };
+    match null_guard_col {
+        .Some(guard) => Option.Some(
+            "CASE WHEN ${table_alias}.${quote_ident(guard)} IS NULL THEN NULL ELSE ${expr} END".clone(),
+        ),
+        .None => Option.Some(expr),
+    }
+}
+
 /// Canonical column list aliased for fixed row decoding, with identifiers and
 /// references cast to text so serial values always decode as strings.
 pub fn canonical_select_list(config: Config, model: str) -> str {

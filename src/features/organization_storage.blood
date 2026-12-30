@@ -23,6 +23,16 @@ pub struct MemberRow {
 pub struct MemberView {
     pub row: MemberRow,
     pub json: str,
+    pub user_json: Option<str> = .None,
+}
+
+@derive(sql.Row)
+priv struct JoinedMemberUserRow {
+    @sql.Row(column: "member_json") pub member_json: str,
+    @sql.Row(column: "user_id") pub user_id: Option<str>,
+    @sql.Row(column: "user_name") pub user_name: Option<str>,
+    @sql.Row(column: "user_email") pub user_email: Option<str>,
+    @sql.Row(column: "user_image") pub user_image: Option<str>,
 }
 
 @derive(sql.Row, Eq)
@@ -369,6 +379,100 @@ pub fn org_list_member_views(
     out
 }
 
+/// Single-query `member LEFT JOIN user` projection used when
+/// `config.database_joins` is enabled so `/organization/list-members` avoids a
+/// separate user batch lookup.
+pub fn org_list_member_views_joined(
+    config: Config,
+    organization_id: str,
+) -> Vec<MemberView> needs { sql.Db } fails { AuthError } {
+    let member_table: str = qualified_table(config.clone(), "member".clone())
+    let user_table: str = qualified_table(config.clone(), "user".clone())
+    let org_col_name: str = org_col(config.clone(), "member".clone(), "organizationId".clone(), "organizationId".clone())
+    let member_user_col: str = org_col(config.clone(), "member".clone(), "userId".clone(), "userId".clone())
+    let user_id_col: str = org_col(config.clone(), "user".clone(), "id".clone(), "id".clone())
+    let org_bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "organizationId".clone(), organization_id.clone())?
+    let member_json_expr: str = match sql_aliased_row_json_expr(
+        config.clone(),
+        "member".clone(),
+        "m".clone(),
+        false,
+        false,
+        .None,
+    ) {
+        .Some(expr) => expr,
+        .None => fail org_storage_error(),
+    }
+    let u_id: str = aliased_column_expr(config.clone(), "user".clone(), "id".clone(), "u".clone())
+    let u_name: str = aliased_column_expr(config.clone(), "user".clone(), "name".clone(), "u".clone())
+    let u_email: str = aliased_column_expr(config.clone(), "user".clone(), "email".clone(), "u".clone())
+    let u_img: str = aliased_column_expr(config.clone(), "user".clone(), "image".clone(), "u".clone())
+    let statement: str =
+        "SELECT ${member_json_expr} AS member_json, ${u_id} AS user_id, ${u_name} AS user_name, ${u_email} AS user_email, ${u_img} AS user_image FROM ${member_table} m LEFT JOIN ${user_table} u ON m.${quote_ident(member_user_col)} = u.${quote_ident(user_id_col)} WHERE m.${quote_ident(org_col_name)} = ?"
+    let result: Result<Vec<JoinedMemberUserRow>, sql.Error> = try {
+        Result.Ok(sql.query_as<JoinedMemberUserRow>(statement, [org_bind])?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let raw_rows: Vec<JoinedMemberUserRow> = match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail org_storage_error(),
+    };
+    let out: Vec<MemberView> = Vec.new<MemberView>()
+    for raw in raw_rows {
+        let json_text: str = match org_output_json(config.clone(), "member".clone(), raw.member_json.clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let parsed: std.json.Value = match org_parse_json(json_text.clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let id: str = match org_json_str(parsed.clone(), "id".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let org_id: str = match org_json_str(parsed.clone(), "organizationId".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let user_id: str = match org_json_str(parsed.clone(), "userId".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let role: str = match org_json_str(parsed.clone(), "role".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let created_at: str = match org_json_str(parsed.clone(), "createdAt".clone()) {
+            .Some(value) => value,
+            .None => fail org_storage_error(),
+        };
+        let user_json: Option<str> = match raw.user_id {
+            .Some(uid) => {
+                let image_json: str = match raw.user_image {
+                    .Some(img) => json_quote(img),
+                    .None => "null".clone(),
+                }
+                .Some("{\"id\":${json_quote(uid)},\"name\":${json_quote(raw.user_name ?? "".clone())},\"email\":${json_quote(raw.user_email ?? "".clone())},\"image\":${image_json}}".clone())
+            },
+            .None => .None,
+        }
+        out.push(MemberView {
+            row: MemberRow {
+                id: id,
+                organization_id: org_id,
+                user_id: user_id,
+                role: role,
+                created_at: created_at,
+            },
+            json: json_text,
+            user_json: user_json,
+        })
+    }
+    out
+}
+
 /// Batch user lookup for member list projections.
 pub fn org_find_users_by_ids(
     config: Config,
@@ -428,6 +532,61 @@ pub fn org_list_organizations_for_user(
         .Ok(rows) => rows,
         .Err(_) => fail org_storage_error(),
     }
+}
+
+/// Single-query `member INNER JOIN organization` returning projected public
+/// organization JSON rows when `config.database_joins` is enabled (eliminates
+/// per-organization `org_organization_output` N+1 reads).
+pub fn org_list_organizations_json_joined_for_user(
+    config: Config,
+    user_id: str,
+) -> Vec<str> needs { sql.Db } fails { AuthError } {
+    let org_table_name: str = qualified_table(config.clone(), "organization".clone())
+    let member_table_name: str = qualified_table(config.clone(), "member".clone())
+    let member_user_col: str = org_col(config.clone(), "member".clone(), "userId".clone(), "userId".clone())
+    let member_org_col: str = org_col(config.clone(), "member".clone(), "organizationId".clone(), "organizationId".clone())
+    let org_id_col: str = org_col(config.clone(), "organization".clone(), "id".clone(), "id".clone())
+    let user_bind: sql.Val = bind_field_text(config.clone(), "member".clone(), "userId".clone(), user_id.clone())?
+    let statement: str = if db_is_sqlite() {
+        let obj_expr: str = match sql_aliased_row_json_expr(
+            config.clone(),
+            "organization".clone(),
+            "o".clone(),
+            false,
+            false,
+            .None,
+        ) {
+            .Some(expr) => expr,
+            .None => fail org_storage_error(),
+        }
+        "SELECT DISTINCT ${obj_expr} AS row_json FROM ${member_table_name} m INNER JOIN ${org_table_name} o ON m.${quote_ident(member_org_col)} = o.${quote_ident(org_id_col)} WHERE m.${quote_ident(member_user_col)} = ?".clone()
+    } else {
+        let cols: str = physical_select_list_aliased(
+            config.clone(),
+            "organization".clone(),
+            "o".clone(),
+            false,
+            false,
+        )
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT DISTINCT ON (o.${quote_ident(org_id_col)}) ${cols} FROM ${member_table_name} m INNER JOIN ${org_table_name} o ON m.${quote_ident(member_org_col)} = o.${quote_ident(org_id_col)} WHERE m.${quote_ident(member_user_col)} = ? ORDER BY o.${quote_ident(org_id_col)}) t".clone()
+    }
+    let result: Result<Vec<RowJson>, sql.Error> = try {
+        Result.Ok(sql.query_as<RowJson>(statement, [user_bind])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let raw_rows: Vec<RowJson> = match result {
+        .Ok(rows) => rows,
+        .Err(_) => fail org_storage_error(),
+    }
+    let items: Vec<str> = Vec.new<str>()
+    for raw in raw_rows {
+        match org_output_json(config.clone(), "organization".clone(), raw.row_json.clone()) {
+            .Some(value) => items.push(value),
+            .None => fail org_storage_error(),
+        }
+    }
+    items
 }
 
 pub fn org_count_members(

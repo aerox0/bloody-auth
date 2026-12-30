@@ -177,6 +177,7 @@ type HostPolicyOptions = {
   disabledPaths: string[];
   skipTrailingSlashes: boolean;
   defaultFindManyLimit: number;
+  databaseJoins: boolean;
   crossSubDomainAdditionalCookies: string[];
   databaseCasing: "camel" | "snake";
   baseUrlAllowedHosts: string[];
@@ -228,6 +229,7 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     disabledPaths: [],
     skipTrailingSlashes: false,
     defaultFindManyLimit: 100,
+    databaseJoins: false,
     crossSubDomainAdditionalCookies: [],
     databaseCasing: "camel",
     baseUrlAllowedHosts: [],
@@ -472,7 +474,7 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
       const database = requireRecord(advanced.database, "options.advanced.database");
       rejectUnknownKeys(
         database,
-        ["generateId", "defaultFindManyLimit"],
+        ["generateId", "defaultFindManyLimit", "joins"],
         "options.advanced.database",
       );
       if (database.defaultFindManyLimit !== undefined) {
@@ -480,6 +482,14 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
           database.defaultFindManyLimit,
           "options.advanced.database.defaultFindManyLimit",
         );
+      }
+      if (database.joins !== undefined) {
+        if (typeof database.joins !== "boolean") {
+          throw new Error(
+            "options.advanced.database.joins must be a boolean",
+          );
+        }
+        result.databaseJoins = database.joins;
       }
     }
     if (advanced.disableOriginCheck !== undefined) {
@@ -3857,6 +3867,7 @@ function hostConfigToml(
     `disabled_paths = ${JSON.stringify(policy.disabledPaths)}`,
     `skip_trailing_slashes = ${policy.skipTrailingSlashes ? "true" : "false"}`,
     `default_find_many_limit = ${policy.defaultFindManyLimit}`,
+    `database_joins = ${policy.databaseJoins ? "true" : "false"}`,
     `cross_sub_domain_additional_cookies = ${JSON.stringify(policy.crossSubDomainAdditionalCookies)}`,
     `database_casing = ${tomlString(policy.databaseCasing)}`,
     `base_url_allowed_hosts = ${JSON.stringify(policy.baseUrlAllowedHosts)}`,

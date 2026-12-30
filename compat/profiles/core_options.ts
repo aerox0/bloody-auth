@@ -92,6 +92,34 @@ export const defaultFindManyLimitProfile: Profile = coreOptionProfile(
   },
 );
 
+export const databaseJoinsProfile: Profile = coreOptionProfile(
+  "core-opt-database-joins",
+  {
+    session: {
+      expiresIn: 60 * 60 * 24 * 7,
+      updateAge: 60 * 60 * 24,
+      cookieCache: {
+        enabled: true,
+        maxAge: 300,
+        strategy: "compact",
+      },
+    },
+    advanced: {
+      disableOriginCheck: false,
+      disableCSRFCheck: false,
+      database: {
+        generateId: "text",
+        joins: true,
+      },
+    },
+  },
+  {
+    organization: { allowUserToCreateOrganization: true },
+    admin: {},
+    twoFactor: { skipVerificationOnEnable: false },
+  },
+);
+
 export const crossSubDomainAdditionalProfile: Profile = coreOptionProfile(
   "core-opt-cross-subdomain-additional",
   {
