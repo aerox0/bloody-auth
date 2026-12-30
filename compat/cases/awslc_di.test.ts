@@ -73,7 +73,7 @@ describe("Blood 0.0.28 pluggable crypto.Crypto / tls.Tls DI (AWS-LC swap)", () =
       await Promise.all([
         readFile(resolve(repoRoot, "workspace.blood"), "utf8"),
         readFile(resolve(repoRoot, "package.lock"), "utf8"),
-        readFile(resolve(repoRoot, "src/package.blood"), "utf8"),
+        readFile(resolve(repoRoot, "package.blood"), "utf8"),
         readFile(resolve(repoRoot, "server_runtime/package.blood"), "utf8"),
         readFile(resolve(repoRoot, "server/package.blood"), "utf8"),
       ]);

@@ -108,9 +108,9 @@ Built-in Blood routes resolve sessions authoritatively against PostgreSQL (`disa
 ### Commands
 
 ```sh
-# 1. Blood typecheck and native unit tests
-BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=1 blood check
-BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=1 blood test
+# 1. Blood typecheck and native unit tests (set BLOOD_NO_VERDICT_CACHE=1 to force a cold run)
+BLOOD_JOBS=1 blood check
+BLOOD_JOBS=1 blood test
 
 # 2. Compatibility harness lint and strict TypeScript check
 cd compat

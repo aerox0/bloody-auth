@@ -162,7 +162,6 @@ Always rehearse rollouts, additive upgrades, key rotations, and traffic reversal
 
 ```sh
 export PATH="/root/.cache/kd-swift/usr/bin:/root/.blood/bin:$PATH"
-export BLOOD_NO_VERDICT_CACHE=1
 export BLOOD_JOBS=1
 export PLAYWRIGHT_BROWSERS_PATH=/root/.cache/bloody-auth-playwright-1.64.1
 export PLAYWRIGHT_SKIP_BROWSER_GC=1
