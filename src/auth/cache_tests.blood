@@ -1212,3 +1212,129 @@ test "cimd_cache_bounded_lru_categories" {
         assert CacheSigner.cimd_cache_get("cimd:entry:a".clone()).is_none()
     }
 }
+
+
+test "session_cache_stateless_refresh_cache_modes" {
+    // CacheTestDb fails if any SQL query is issued — proving refreshCache runs
+    // completely statelessly on GET /get-session without hitting the database!
+    let base: Config = cache_test_config(.Compact)
+    let token: str = "token-1"
+    let signed_token: str = sign_cookie(token.clone(), base.cookies.secret.clone())
+    let data: str = cache_test_data_json(CACHE_TEST_NOW_MS, "1".clone())
+    // max_age = 300s => default Enabled updateAge = 60s (20%).
+    // Encode cache expiring at CACHE_TEST_NOW_MS + 30_000ms (within 60s threshold).
+    let near_expiry_ms: i64 = CACHE_TEST_NOW_MS + 30_000i64
+    let far_expiry_ms: i64 = CACHE_TEST_NOW_MS + 200_000i64
+
+    provide {
+        bloody_auth.EmailServices.None,
+        bloody_auth.OAuthProviderService.None,
+        bloody_auth.SsoDnsService.Empty,
+        bloody_auth.OAuthContext.None,
+        bloody_auth.OrganizationServices.None,
+        bloody_auth.VerificationHooks.None,
+        bloody_auth.VerificationCleanup.Default,
+        bloody_auth.SecondaryStorage.None,
+        CacheTestDb,
+        CacheSigner.Default,
+        CacheTestClock(CACHE_TEST_NOW_MS * 1_000_000i64),
+        CacheTestRandom,
+    } {
+        let seed_call: Call = cache_test_call(base.clone(), .None)
+        let near_val: str = encode_session_cache_value(
+            seed_call.clone(),
+            base.clone(),
+            data.clone(),
+            300i64,
+            near_expiry_ms,
+        )?
+        let far_val: str = encode_session_cache_value(
+            seed_call,
+            base.clone(),
+            data,
+            300i64,
+            far_expiry_ms,
+        )?
+        let near_cookie: str = "better-auth.session_token=${signed_token}; better-auth.session_data=${encode_cookie_value(near_val)}"
+        let far_cookie: str = "better-auth.session_token=${signed_token}; better-auth.session_data=${encode_cookie_value(far_val)}"
+
+        // 1. Disabled: returns cached session with zero Set-Cookie refresh headers.
+        let r_disabled: Reply = get_session(cache_test_call(base.clone(), .Some(near_cookie.clone())))
+        assert r_disabled.status == 200u16
+        assert (std.bytes.to_str(r_disabled.body.view_of()) ?? "").contains("cache@example.test".clone())
+        let mut_disabled_set_cookies: u64 = 0u64
+        for h in r_disabled.headers.clone() {
+            if h.name == "Set-Cookie" {
+                mut_disabled_set_cookies += 1u64
+            }
+        }
+        assert mut_disabled_set_cookies == 0u64
+
+        // 2. Enabled (default 20% = 60s): far from expiry -> no Set-Cookie; near expiry -> refreshes both cookies!
+        let enabled_cfg: Config = Config {
+            session_cache: SessionCacheSettings {
+                refresh_cache: .Enabled,
+                ..base.session_cache.clone()
+            },
+            ..base.clone()
+        }
+        let r_far: Reply = get_session(cache_test_call(enabled_cfg.clone(), .Some(far_cookie.clone())))
+        assert r_far.status == 200u16
+        let mut_far_set_cookies: u64 = 0u64
+        for h in r_far.headers.clone() {
+            if h.name == "Set-Cookie" {
+                mut_far_set_cookies += 1u64
+            }
+        }
+        assert mut_far_set_cookies == 0u64
+
+        let r_near: Reply = get_session(cache_test_call(enabled_cfg.clone(), .Some(near_cookie.clone())))
+        assert r_near.status == 200u16
+        let mut_has_data: bool = false
+        let mut_has_token: bool = false
+        for h in r_near.headers.clone() {
+            if h.name == "Set-Cookie" && h.value.starts_with("better-auth.session_data=".clone()) {
+                mut_has_data = true
+            }
+            if h.name == "Set-Cookie" && h.value.starts_with("better-auth.session_token=".clone()) {
+                mut_has_token = true
+            }
+        }
+        assert mut_has_data
+        assert mut_has_token
+
+        // 3. Custom { update_age_seconds: 250 }: refreshes even when 200s remain!
+        let custom_cfg: Config = Config {
+            session_cache: SessionCacheSettings {
+                refresh_cache: .Custom { update_age_seconds: 250u64 },
+                ..base.session_cache.clone()
+            },
+            ..base.clone()
+        }
+        let r_custom: Reply = get_session(cache_test_call(custom_cfg.clone(), .Some(far_cookie)))
+        assert r_custom.status == 200u16
+        let mut_custom_set_cookies: u64 = 0u64
+        for h in r_custom.headers.clone() {
+            if h.name == "Set-Cookie" {
+                mut_custom_set_cookies += 1u64
+            }
+        }
+        assert mut_custom_set_cookies >= 2u64
+
+        // 4. disableRefresh=true suppresses stateless refresh.
+        let mut_no_refresh_call: Call = cache_test_call(enabled_cfg, .Some(near_cookie))
+        mut_no_refresh_call = Call {
+            query: "disableRefresh=true".clone(),
+            ..mut_no_refresh_call
+        }
+        let r_skip: Reply = get_session(mut_no_refresh_call)
+        assert r_skip.status == 200u16
+        let mut_skip_set_cookies: u64 = 0u64
+        for h in r_skip.headers.clone() {
+            if h.name == "Set-Cookie" {
+                mut_skip_set_cookies += 1u64
+            }
+        }
+        assert mut_skip_set_cookies == 0u64
+    }
+}

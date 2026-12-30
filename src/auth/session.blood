@@ -426,13 +426,13 @@ pub fn get_session(call: Call) -> Reply needs {
     let dont_remember: bool = request_has_dont_remember(call.clone(), settings.clone())
     match cache_payload.clone() {
         .Some(cache) => {
+            let expected_version: str = if config.session_cache.version.is_empty() {
+                "1".clone()
+            } else {
+                config.session_cache.version.clone()
+            }
             let should_expire: bool = cache.session_token != token
             if !should_expire {
-                let expected_version: str = if config.session_cache.version.is_empty() {
-                    "1".clone()
-                } else {
-                    config.session_cache.version.clone()
-                }
                 let cookie_version: str = if cache.version.is_empty() {
                     "1".clone()
                 } else {
@@ -440,9 +440,9 @@ pub fn get_session(call: Call) -> Reply needs {
                 }
                 should_expire = cookie_version != expected_version
             }
+            let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+            let now_ms: i64 = now_ts.ns / 1_000_000i64
             if !should_expire {
-                let now_ts: std.time.Timestamp = std.sys.Clock.wall()
-                let now_ms: i64 = now_ts.ns / 1_000_000i64
                 should_expire = cache.expires_at_ms < now_ms
                     || cache.session_expires_at_ms < now_ms
             }
@@ -454,6 +454,92 @@ pub fn get_session(call: Call) -> Reply needs {
                     settings.session_data_attributes.clone(),
                 )
             } else {
+                let refresh_update_age_ms_opt: Option<i64> = match config.session_cache.refresh_cache {
+                    .Disabled => Option.None,
+                    .Enabled => {
+                        let secs: u64 =
+                            std.u64.saturating_mul(config.session_cache.max_age_seconds, 20u64) / 100u64
+                        Option.Some(secs.to_i64() * 1000i64)
+                    },
+                    .Custom { update_age_seconds } => {
+                        Option.Some(update_age_seconds.to_i64() * 1000i64)
+                    },
+                }
+                match refresh_update_age_ms_opt {
+                    .Some(update_age_ms) => {
+                        let time_until_expiry: i64 = cache.expires_at_ms - now_ms
+                        let skip_refresh: bool = config.disable_session_refresh
+                            || query_param_truthy(call.query.clone(), "disableRefresh".clone())
+                            || (config.defer_session_refresh && !is_post)
+                        if time_until_expiry < update_age_ms && !skip_refresh {
+                            let refreshed_data_opt: Option<str> = cache_session_data_json(
+                                cache.session_json.clone(),
+                                cache.user_json.clone(),
+                                now_ms,
+                                expected_version.clone(),
+                            )
+                            let refreshed_data: str = match refreshed_data_opt {
+                                .Some(val) => val,
+                                .None => "".clone(),
+                            }
+                            let parsed_cached_user: Option<std.json.Value> = try {
+                                Option.Some(std.json.Value.parse(cache.user_json.clone())?)
+                            } catch {
+                                _ => Option.None,
+                            }
+                            let cached_uid: str = match parsed_cached_user {
+                                .Some(obj) => match obj {
+                                    .Object { keys, values } => {
+                                        let mut_found: str = "".clone()
+                                        let mut_k: u64 = 0u64
+                                        while mut_k < keys.len() && mut_k < values.len() {
+                                            if keys[mut_k] == "id" {
+                                                match values[mut_k].clone() {
+                                                    .Str { value } => mut_found = value,
+                                                    _ => (),
+                                                }
+                                                break
+                                            }
+                                            mut_k += 1u64
+                                        }
+                                        mut_found
+                                    },
+                                    _ => "".clone(),
+                                },
+                                .None => "".clone(),
+                            }
+                            if !refreshed_data.is_empty() {
+                                let refresh_cache_res: Result<Vec<Header>, AuthError> = try {
+                                    Result.Ok(set_session_cache_headers_json(
+                                        call.clone(),
+                                        config.clone(),
+                                        cached_uid,
+                                        refreshed_data,
+                                        now_ms,
+                                        dont_remember,
+                                        headers.clone(),
+                                    )?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                match refresh_cache_res {
+                                    .Ok(cache_hdrs) => {
+                                        for ch in cache_hdrs {
+                                            headers.push(ch.clone())
+                                        }
+                                        let tok_hdrs: Vec<Header> =
+                                            session_headers(token.clone(), settings.clone(), !dont_remember)
+                                        for th in tok_hdrs {
+                                            headers.push(th.clone())
+                                        }
+                                    },
+                                    .Err(_) => (),
+                                }
+                            }
+                        }
+                    },
+                    .None => (),
+                }
                 let body: str =
                     "{\"session\":${cache.session_json},\"user\":${cache.user_json}}"
                 return append_headers(session_json_reply(200u16, body), headers)
