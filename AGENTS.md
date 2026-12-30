@@ -89,6 +89,6 @@ When modifying `package.blood`, `workspace.blood`, or public library exports:
 
 ## 5. Pull Request & Documentation Discipline
 
+- **Mandatory AI agent self-reporting:** Any AI agent creating, updating, or contributing to a pull request **MUST explicitly report itself** (tool/agent name and model) in the PR description, along with what it changed and the verification commands run, as required by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - Keep `README.md`, `examples/`, `docs/compatibility.md`, `docs/security.md`, `docs/operations.md`, and `compat/contracts/coverage-matrix.json` accurate and in sync with the implementation.
-- Follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): every pull request **must disclose any AI tools/models used** and summarize the verification commands that were run.
 - Keep commits and PRs focused, clean, and free of temporary files, build artifacts, or secrets.
