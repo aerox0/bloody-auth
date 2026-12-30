@@ -1,0 +1,287 @@
+namespace bloody_auth
+
+/// True when the active `sql.Db` connection targets SQLite (`pkg/sql/sqlite`).
+pub fn db_is_sqlite() -> bool needs { sql.Db } {
+    sql.Db.dialect() is sql.Dialect.Sqlite
+}
+
+/// True when the active `sql.Db` connection targets PostgreSQL or SQLite.
+pub fn db_dialect_supported(dialect: sql.Dialect) -> bool {
+    dialect is sql.Dialect.Postgres || dialect is sql.Dialect.Sqlite
+}
+
+/// Dialect-aware table reference: unqualified `"table"` on SQLite (or public
+/// PostgreSQL), `"schema"."table"` on non-public PostgreSQL schemas.
+pub fn dialect_table_ref(
+    schema_name: str,
+    table: str,
+    dialect: sql.Dialect,
+) -> str {
+    if dialect is sql.Dialect.Sqlite
+        || schema_name.is_empty()
+        || schema_name == "public"
+    {
+        quote_ident(table)
+    } else {
+        "${quote_ident(schema_name)}.${quote_ident(table)}"
+    }
+}
+
+/// Parameter placeholder for timestamp comparisons/assignments.
+/// PostgreSQL casts RFC3339 text to `timestamptz`; SQLite compares normalized
+/// UTC ISO-8601 strings directly.
+pub fn sql_ts_param() -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        "?".clone()
+    } else {
+        "CAST(? AS timestamptz)".clone()
+    }
+}
+
+/// Parameter placeholder for JSON/JSONB columns.
+pub fn sql_json_param() -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        "?".clone()
+    } else {
+        "CAST(? AS jsonb)".clone()
+    }
+}
+
+/// Dialect-aware row lock suffix (`FOR UPDATE` on PostgreSQL; empty on SQLite
+/// where `TxMode.Immediate` already serializes writers).
+pub fn sql_for_update() -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        "".clone()
+    } else {
+        " FOR UPDATE".clone()
+    }
+}
+
+/// Cast one SQL column/expression to text using PostgreSQL `::text` (preserving
+/// exact SQL in Postgres tests) or standard `CAST(... AS TEXT)` on SQLite.
+pub fn sql_as_text(expr: str) -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        "CAST(${expr} AS TEXT)".clone()
+    } else {
+        "${expr}::text".clone()
+    }
+}
+
+/// Integer literal `1` typed as 64-bit integer for `sql.Row` presence probes.
+pub fn sql_one_bigint() -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        "1".clone()
+    } else {
+        "1::bigint".clone()
+    }
+}
+
+/// `COUNT(*)` typed as 64-bit integer for `sql.Row` count probes.
+pub fn sql_count_bigint() -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        "COUNT(*)".clone()
+    } else {
+        "COUNT(*)::bigint".clone()
+    }
+}
+
+/// `COUNT(*)` cast to text for legacy text-count probes.
+pub fn sql_count_text() -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        "CAST(COUNT(*) AS TEXT)".clone()
+    } else {
+        "COUNT(*)::text".clone()
+    }
+}
+
+/// `RETURNING <id_col>::text AS "id"` on PostgreSQL or `RETURNING CAST(<id_col> AS TEXT) AS "id"` on SQLite.
+pub fn sql_returning_id(id_col: str) -> str needs { sql.Db } {
+    "RETURNING ${sql_as_text(quote_ident(id_col))} AS \"id\"".clone()
+}
+
+/// Dialect-aware single-column `SELECT` returning a JSON object `{ "<key>": <col> }`
+/// as `row_json` (matching PostgreSQL `SELECT row_to_json(t)::text AS row_json FROM ... t`).
+pub fn sql_select_single_json_row(
+    key: str,
+    col: str,
+    from_clause: str,
+) -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        "SELECT json_object(${sql_single_quote(key)}, ${quote_ident(col)}) AS row_json ${from_clause}".clone()
+    } else {
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${quote_ident(col)} AS ${quote_ident(key)} ${from_clause}) t".clone()
+    }
+}
+
+/// Dialect-aware model row JSON projection (`SELECT row_to_json(t)::text AS row_json`
+/// on PostgreSQL vs `SELECT json_object(...) AS row_json` on SQLite).
+pub fn sql_model_json_select_expr(
+    config: Config,
+    model: str,
+    extra_fields_only: bool,
+) -> str needs { sql.Db } {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return "json_object()".clone(),
+    }
+    let out: str = "json_object("
+    let first: bool = true
+    for field in resolved.fields {
+        if extra_fields_only && field.core {
+            continue
+        }
+        if !first {
+            out.push(", ")
+        }
+        out.push(sql_single_quote(field.column.clone()))
+        out.push(", ")
+        let qcol: str = quote_ident(field.column.clone())
+        if field.is_id
+            || (field.field_type is FieldType.Uuid)
+            || (field.field_type is FieldType.BigInt)
+        {
+            out.push("CAST(${qcol} AS TEXT)")
+        } else if field.field_type is FieldType.Boolean {
+            out.push("CASE WHEN ${qcol} IS NULL THEN NULL WHEN ${qcol} != 0 THEN json('true') ELSE json('false') END")
+        } else if (field.field_type is FieldType.Json)
+            || (field.field_type is FieldType.StringArray)
+            || (field.field_type is FieldType.NumberArray)
+        {
+            out.push("CASE WHEN ${qcol} IS NULL THEN NULL ELSE json(${qcol}) END")
+        } else {
+            out.push(qcol)
+        }
+        first = false
+    }
+    out.push(")")
+    out
+}
+
+/// Dialect-aware `SELECT ... AS row_json` over a model table's physical columns.
+pub fn sql_select_model_json_rows(
+    config: Config,
+    model: str,
+    columns: str,
+    from_where_clause: str,
+) -> str needs { sql.Db } {
+    if db_is_sqlite() {
+        let obj_expr: str = sql_model_json_select_expr(config, model, false)
+        "SELECT ${obj_expr} AS row_json ${from_where_clause}".clone()
+    } else {
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} ${from_where_clause}) t".clone()
+    }
+}
+
+/// Map a canonical logical column type (from `Schema` / `ColumnSpec`) to the
+/// physical column type DDL for `dialect`.
+pub fn render_column_type(logical_type: str, dialect: sql.Dialect) -> str {
+    if dialect is sql.Dialect.Sqlite {
+        if logical_type == "integer"
+            || logical_type == "bigint"
+            || logical_type == "boolean"
+        {
+            "INTEGER".clone()
+        } else {
+            "TEXT".clone()
+        }
+    } else {
+        logical_type.clone()
+    }
+}
+
+/// Check whether an inspected SQLite column type (`PRAGMA table_info`) matches
+/// the expected logical column type (supporting both Bloody Auth DDL and Better
+/// Auth Kysely SQLite DDL such as `text`, `integer`, `date`, `boolean`, etc.).
+pub fn sqlite_column_type_matches(expected_logical: str, actual_raw: str) -> bool {
+    let upper: str = dialect_ascii_upper(actual_raw.trim())
+    if expected_logical == "integer"
+        || expected_logical == "bigint"
+        || expected_logical == "boolean"
+    {
+        upper == "INTEGER"
+            || upper == "INT"
+            || upper == "BIGINT"
+            || upper == "BOOLEAN"
+            || upper == "BOOL"
+            || upper == "NUMERIC"
+    } else if expected_logical == "timestamp with time zone" {
+        upper == "TEXT"
+            || upper == "DATE"
+            || upper == "DATETIME"
+            || upper == "TIMESTAMP"
+            || upper == "INTEGER"
+    } else {
+        upper == "TEXT"
+            || upper == "VARCHAR"
+            || upper.starts_with("VARCHAR(".clone())
+            || upper == "BLOB"
+            || upper == "JSON"
+            || upper == "JSONB"
+            || upper == ""
+    }
+}
+
+/// Render a SQL single-quoted string literal (escaping embedded `'`).
+pub fn sql_single_quote(text: str) -> str {
+    let out: str = "'"
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b == 39u8 {
+            out.push("''")
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out.push("'")
+    out
+}
+
+priv fn dialect_ascii_upper(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let upper: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        std.text.push_byte(mut out, upper)
+        i += 1u64
+    }
+    out
+}
+
+/// Generate a random RFC 4122 version 4 UUID string in pure Blood (used for
+/// `IdGeneration.Uuid` inserts on SQLite where `gen_random_uuid()` does not exist).
+pub fn new_uuid_v4() -> str needs { std.sys.Random } fails { AuthError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        _ => fail AuthError.new(.Internal, 500u16, "random_unavailable", "random bytes unavailable"),
+    }
+    if bytes.len() < 16u64 {
+        fail AuthError.new(.Internal, 500u16, "random_unavailable", "random bytes unavailable")
+    }
+    let b6: u8 = (bytes[6u64] & 0x0fu8) | 0x40u8
+    let b8: u8 = (bytes[8u64] & 0x3fu8) | 0x80u8
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push("-")
+        }
+        let byte: u8 = if i == 6u64 {
+            b6
+        } else if i == 8u64 {
+            b8
+        } else {
+            bytes[i]
+        }
+        let hi: u64 = ((byte >> 4u8) & 15u8).to_u64()
+        let lo: u64 = (byte & 15u8).to_u64()
+        std.text.push_byte(mut out, digits.byte(hi))
+        std.text.push_byte(mut out, digits.byte(lo))
+        i += 1u64
+    }
+    out
+}

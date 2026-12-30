@@ -158,6 +158,49 @@ pub struct ActualSchema {
     pub indexes: Vec<ActualIndex>,
 }
 
+@derive(sql.Row)
+priv struct SqliteTableRow {
+    table_name: str,
+}
+
+priv fn sqlite_val_i64(val: sql.Val) -> i64 {
+    match val {
+        .Int(n) => n,
+        .Bool(b) => if b { 1i64 } else { 0i64 },
+        _ => 0i64,
+    }
+}
+
+priv fn sqlite_val_str(val: sql.Val) -> str {
+    match val {
+        .Text(s) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+priv fn sqlite_val_opt_str(val: sql.Val) -> Option<str> {
+    match val {
+        .Text(s) => Option.Some(s.clone()),
+        .Int(n) => Option.Some(std.text.show(n)),
+        .Real(r) => Option.Some(std.text.show(r)),
+        .Bool(b) => Option.Some(if b { "1".clone() } else { "0".clone() }),
+        .Null => Option.None,
+        _ => Option.None,
+    }
+}
+
+priv fn sqlite_pragma_rows(pragma_sql: str) -> sql.Rows needs { sql.Db } fails { AuthError } {
+    let out: sql.BatchOut = try {
+        sql.Db.run(.Auto, .Query, pragma_sql, [], 0u64)?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+    match out {
+        .Rows { rows } => rows,
+        .Exec { .. } => fail schema_unavailable(),
+    }
+}
+
 priv fn schema_unavailable() -> AuthError {
     AuthError.new(
         .Unavailable,
@@ -872,23 +915,38 @@ priv fn expected_tables(config: Config) -> Vec<TableSpec> {
     tables
 }
 
-/// Build the expected physical schema for `config`. This is read-only and
-/// verifies that the provided `sql.Db` is PostgreSQL.
-pub fn schema(config: Config) -> Schema needs { sql.Db } fails { AuthError } {
+/// Build the logical expected schema for `config` without requiring an active
+/// database connection. Used both by `schema(config)` and by offline DDL
+/// generation (`render_schema_sql`, `bloody_auth_schema generate`).
+pub fn schema_for_config(config: Config) -> Schema fails { AuthError } {
     validate_config(config)?
-    if !(sql.Db.dialect() is sql.Dialect.Postgres) {
-        fail AuthError.new(
-            .Unsupported,
-            503u16,
-            "unsupported_authority",
-            "only explicit PostgreSQL authority is supported",
-        )
-    }
     Schema {
         schema_name: config.schema_name.clone(),
         id_generation: config.id_generation,
         tables: expected_tables(config),
     }
+}
+
+/// Build the expected physical schema for `config`. This is read-only and
+/// verifies that the provided `sql.Db` matches `config.authority.kind`
+/// (PostgreSQL or SQLite).
+pub fn schema(config: Config) -> Schema needs { sql.Db } fails { AuthError } {
+    let expected: Schema = schema_for_config(config.clone())?
+    let dialect: sql.Dialect = sql.Db.dialect()
+    let matches: bool = match config.authority.kind {
+        .Postgres => dialect is sql.Dialect.Postgres,
+        .Sqlite => dialect is sql.Dialect.Sqlite,
+        _ => false,
+    }
+    if !matches {
+        fail AuthError.new(
+            .Unsupported,
+            503u16,
+            "unsupported_authority",
+            "database dialect does not match configured authority",
+        )
+    }
+    expected
 }
 
 priv fn is_ascii(text: str) -> bool {
@@ -922,7 +980,12 @@ priv fn normalize_default(raw: Option<str>) -> str {
         .None => "".clone(),
         .Some(value) => {
             let lower: str = ascii_lower(value.trim())
-            if lower == "now()" || lower == "current_timestamp" {
+            if lower == "now()"
+                || lower == "current_timestamp"
+                || lower == "(current_timestamp)"
+                || lower == "datetime('now')"
+                || lower == "(datetime('now'))"
+            {
                 "current_timestamp".clone()
             } else if lower.starts_with("pg_catalog.") {
                 lower[11u64..lower.len].clone()
@@ -930,6 +993,21 @@ priv fn normalize_default(raw: Option<str>) -> str {
                 lower
             }
         },
+    }
+}
+
+priv fn sqlite_fk_action(raw: str) -> str {
+    let lower: str = ascii_lower(raw.trim())
+    if lower == "cascade" {
+        "cascade".clone()
+    } else if lower == "set null" {
+        "set_null".clone()
+    } else if lower == "restrict" {
+        "restrict".clone()
+    } else if lower == "set default" {
+        "set_default".clone()
+    } else {
+        "no_action".clone()
     }
 }
 
@@ -1175,6 +1253,7 @@ priv fn compare_schema(
     primary_keys: [ActualPrimaryKey],
     foreign_keys: [ActualForeignKey],
     indexes: [ActualIndex],
+    is_sqlite: bool,
 ) -> Vec<str> {
     let drift: Vec<str> = Vec.new<str>()
     for table in expected.tables {
@@ -1191,7 +1270,12 @@ priv fn compare_schema(
             match find_column(columns, table.name, spec.name) {
                 .None => drift.push("${key}: missing column"),
                 .Some(actual) => {
-                    if actual.data_type != spec.data_type {
+                    let type_ok: bool = if is_sqlite {
+                        sqlite_column_type_matches(spec.data_type.clone(), actual.data_type.clone())
+                    } else {
+                        actual.data_type == spec.data_type
+                    }
+                    if !type_ok {
                         drift.push(
                             "${key}: expected type ${spec.data_type}, found ${actual.data_type}",
                         )
@@ -1202,7 +1286,9 @@ priv fn compare_schema(
                             "${key}: expected ${nullability_expectation(spec.nullable)}",
                         )
                     }
-                    if spec.has_default {
+                    let skip_uuid_default: bool =
+                        is_sqlite && spec.has_default && spec.default_expr == "gen_random_uuid()"
+                    if spec.has_default && !skip_uuid_default {
                         if !actual.has_default
                             || actual.default_expr != spec.default_expr
                         {
@@ -1210,7 +1296,7 @@ priv fn compare_schema(
                                 "${key}: expected default ${spec.default_expr}",
                             )
                         }
-                    } else if actual.has_default {
+                    } else if actual.has_default && !skip_uuid_default {
                         if !static_add_default_matches(
                             spec.clone(),
                             actual.default_expr.clone(),
@@ -1346,16 +1432,183 @@ priv fn compare_schema(
     drift
 }
 
-/// Read the physical PostgreSQL schema objects in `expected.schema_name`
-/// without running DDL. Callers that need one snapshot should wrap this in a
-/// read-only transaction (as `inspect_schema` and `preview` do).
+priv fn sqlite_actual_schema(expected: Schema) -> ActualSchema needs { sql.Db } fails { AuthError } {
+    let table_rows: Vec<SqliteTableRow> = try {
+        sql.query_as<SqliteTableRow>(
+            "SELECT name AS table_name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            [],
+        )?
+    } catch {
+        _ => fail schema_unavailable(),
+    }
+    let table_names: Vec<str> = Vec.with_capacity<str>(table_rows.len())
+    let columns: Vec<ActualColumn> = Vec.new<ActualColumn>()
+    let primary_keys: Vec<ActualPrimaryKey> = Vec.new<ActualPrimaryKey>()
+    let foreign_keys: Vec<ActualForeignKey> = Vec.new<ActualForeignKey>()
+    let indexes: Vec<ActualIndex> = Vec.new<ActualIndex>()
+
+    for trow in table_rows {
+        let tname: str = trow.table_name.clone()
+        table_names.push(tname.clone())
+        let qtable: str = quote_ident(tname.clone())
+        // PRAGMA table_info columns: [0:cid, 1:name, 2:type, 3:notnull, 4:dflt_value, 5:pk]
+        let col_rows: sql.Rows = sqlite_pragma_rows("PRAGMA table_info(${qtable})")?
+
+        let pk_count: u64 = 0u64
+        for rec in col_rows.items {
+            if rec.vals.len() >= 6u64 && sqlite_val_i64(rec.vals[5u64].clone()) > 0i64 {
+                pk_count += 1u64
+            }
+        }
+        let pk_cols: Vec<str> = Vec.new<str>()
+        let pk_pos: i64 = 1i64
+        while pk_cols.len() < pk_count {
+            let found_pos: bool = false
+            for rec in col_rows.items {
+                if rec.vals.len() >= 6u64 && sqlite_val_i64(rec.vals[5u64].clone()) == pk_pos {
+                    pk_cols.push(sqlite_val_str(rec.vals[1u64].clone()))
+                    found_pos = true
+                }
+            }
+            if !found_pos {
+                break
+            }
+            pk_pos += 1i64
+        }
+        if pk_cols.len() > 0u64 {
+            primary_keys.push(ActualPrimaryKey {
+                table: tname.clone(),
+                name: "${tname}_pkey",
+                columns: pk_cols.clone(),
+            })
+        }
+
+        for rec in col_rows.items {
+            if rec.vals.len() < 6u64 {
+                continue
+            }
+            let cname: str = sqlite_val_str(rec.vals[1u64].clone())
+            let ctype: str = sqlite_val_str(rec.vals[2u64].clone())
+            let cnotnull: i64 = sqlite_val_i64(rec.vals[3u64].clone())
+            let cdflt: Option<str> = sqlite_val_opt_str(rec.vals[4u64].clone())
+            let cpk: i64 = sqlite_val_i64(rec.vals[5u64].clone())
+            let lower_type: str = ascii_lower(ctype.trim())
+            let is_integer_pk: bool = pk_count == 1u64
+                && cpk == 1i64
+                && (lower_type == "integer" || lower_type == "int")
+            let identity: IdentityKind = if is_integer_pk {
+                .ByDefault
+            } else {
+                .None
+            }
+            let is_not_null: bool = cnotnull != 0i64 || is_integer_pk
+            columns.push(ActualColumn {
+                table: tname.clone(),
+                name: cname,
+                data_type: ctype,
+                not_null: is_not_null,
+                identity: identity,
+                has_default: cdflt is Option.Some { .. },
+                default_expr: normalize_default(cdflt),
+            })
+        }
+
+        // PRAGMA foreign_key_list columns: [0:id, 1:seq, 2:table, 3:from, 4:to, 5:on_update, 6:on_delete, 7:match]
+        let fk_rows: sql.Rows = sqlite_pragma_rows("PRAGMA foreign_key_list(${qtable})")?
+        let fi: u64 = 0u64
+        while fi < fk_rows.items.len() {
+            let first_rec: sql.Record = fk_rows.items[fi].clone()
+            if first_rec.vals.len() < 7u64 {
+                fi += 1u64
+                continue
+            }
+            let fk_id: i64 = sqlite_val_i64(first_rec.vals[0u64].clone())
+            let ref_table: str = sqlite_val_str(first_rec.vals[2u64].clone())
+            let on_update: str = sqlite_fk_action(sqlite_val_str(first_rec.vals[5u64].clone()))
+            let on_delete: str = sqlite_fk_action(sqlite_val_str(first_rec.vals[6u64].clone()))
+            let cols: Vec<str> = Vec.new<str>()
+            let ref_cols: Vec<str> = Vec.new<str>()
+            while fi < fk_rows.items.len()
+                && fk_rows.items[fi].vals.len() >= 7u64
+                && sqlite_val_i64(fk_rows.items[fi].vals[0u64].clone()) == fk_id
+            {
+                cols.push(sqlite_val_str(fk_rows.items[fi].vals[3u64].clone()))
+                match sqlite_val_opt_str(fk_rows.items[fi].vals[4u64].clone()) {
+                    .Some(to_name) => ref_cols.push(to_name),
+                    .None => ref_cols.push("id".clone()),
+                }
+                fi += 1u64
+            }
+            foreign_keys.push(ActualForeignKey {
+                table: tname.clone(),
+                name: "${tname}_fk_${std.text.show(fk_id)}",
+                columns: cols,
+                ref_table: ref_table,
+                ref_columns: ref_cols,
+                on_delete: on_delete,
+                on_update: on_update,
+            })
+        }
+
+        // PRAGMA index_list columns: [0:seq, 1:name, 2:unique, 3:origin, 4:partial]
+        let idx_list: sql.Rows = sqlite_pragma_rows("PRAGMA index_list(${qtable})")?
+        for irec in idx_list.items {
+            if irec.vals.len() < 5u64 {
+                continue
+            }
+            let idx_name: str = sqlite_val_str(irec.vals[1u64].clone())
+            let idx_unique: bool = sqlite_val_i64(irec.vals[2u64].clone()) != 0i64
+            let idx_origin: str = sqlite_val_str(irec.vals[3u64].clone())
+            let idx_partial: bool = sqlite_val_i64(irec.vals[4u64].clone()) != 0i64
+            let qidx: str = quote_ident(idx_name.clone())
+            // PRAGMA index_info columns: [0:seqno, 1:cid, 2:name]
+            let info_rows: sql.Rows = sqlite_pragma_rows("PRAGMA index_info(${qidx})")?
+            let idx_cols: Vec<str> = Vec.new<str>()
+            for info in info_rows.items {
+                if info.vals.len() < 3u64 {
+                    continue
+                }
+                match sqlite_val_opt_str(info.vals[2u64].clone()) {
+                    .Some(cname) => idx_cols.push(cname),
+                    .None => idx_cols.push("<expression>".clone()),
+                }
+            }
+            indexes.push(ActualIndex {
+                table: tname.clone(),
+                name: idx_name,
+                columns: idx_cols,
+                unique: idx_unique,
+                primary: idx_origin == "pk",
+                valid: true,
+                partial: idx_partial,
+                method: "btree".clone(),
+            })
+        }
+    }
+
+    ActualSchema {
+        schema_name: expected.schema_name.clone(),
+        tables: table_names,
+        columns: columns,
+        primary_keys: primary_keys,
+        foreign_keys: foreign_keys,
+        indexes: indexes,
+    }
+}
+
+/// Read the physical PostgreSQL or SQLite schema objects without running DDL.
+/// Callers that need one snapshot should wrap this in a read-only transaction
+/// (as `inspect_schema` and `preview` do).
 pub fn actual_schema(expected: Schema) -> ActualSchema needs { sql.Db } fails { AuthError } {
+    if sql.Db.dialect() is sql.Dialect.Sqlite {
+        return sqlite_actual_schema(expected)?
+    }
     if !(sql.Db.dialect() is sql.Dialect.Postgres) {
         fail AuthError.new(
             .Unsupported,
             503u16,
             "unsupported_authority",
-            "only explicit PostgreSQL authority is supported",
+            "only PostgreSQL and SQLite authorities are supported",
         )
     }
     let table_rows: Vec<TableRow> = try {
@@ -1506,6 +1759,7 @@ pub fn inspect_schema(expected: Schema) -> SchemaReport needs { sql.Db } fails {
                     actual.primary_keys.view_of(),
                     actual.foreign_keys.view_of(),
                     actual.indexes.view_of(),
+                    db_is_sqlite(),
                 )
                 let drift: Vec<str> = Vec.new<str>()
                 for detail in details {

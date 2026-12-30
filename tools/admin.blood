@@ -196,12 +196,22 @@ priv fn load_and_validate(
             return Result.Err(1u8)
         },
     }
-    match pool_config_for(settings.clone()) {
-        .Ok(_) => (),
-        .Err(err) => {
-            print_host_error(err)
-            return Result.Err(1u8)
-        },
+    if settings.config.authority.kind is bloody_auth.AuthorityKind.Sqlite {
+        match bloody_auth_settings.parse_sqlite_path(settings.database_url.clone()) {
+            .Ok(_) => (),
+            .Err(err) => {
+                print_host_error(err)
+                return Result.Err(1u8)
+            },
+        }
+    } else {
+        match pool_config_for(settings.clone()) {
+            .Ok(_) => (),
+            .Err(err) => {
+                print_host_error(err)
+                return Result.Err(1u8)
+            },
+        }
     }
     if settings.config.secondary_storage.enabled
         && settings.config.secondary_storage.kind == "redis"
@@ -594,28 +604,65 @@ priv fn run_create_admin(path: str) -> u8 needs {
             return 1u8
         },
     }
-    let pool_cfg: sql.pg.PoolConfig = match pool_config_for(settings.clone()) {
-        .Ok(value) => value,
-        .Err(err) => {
-            print_host_error(err)
-            return 1u8
-        },
-    }
-    let outcome: Result<CreatedAdminSummary, AdminCliError> = try {
-        provide {
-            sql.pg.Open(pool_cfg),
-            bloody_auth.IdentityHooks.None,
-            bloody_auth.PasswordKdfBudget.Limited(
-                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
-            ),
-        } {
-            run_create_admin_in_db(settings.config.clone(), payload)
+    let outcome: Result<CreatedAdminSummary, AdminCliError> = if settings.config.authority.kind is bloody_auth.AuthorityKind.Sqlite {
+        let sqlite_target: Option<str> = match bloody_auth_settings.parse_sqlite_path(settings.database_url.clone()) {
+            .Ok(value) => value,
+            .Err(err) => {
+                print_host_error(err)
+                return 1u8
+            },
         }
-    } catch {
-        _ => Result.Err(cli_error(
-            "database_error",
-            "database operation failed",
-        )),
+        try {
+            match sqlite_target {
+                .Some(db_path) => provide {
+                    sql.sqlite.Open(db_path, .{}),
+                    bloody_auth.IdentityHooks.None,
+                    bloody_auth.PasswordKdfBudget.Limited(
+                        bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                    ),
+                } {
+                    run_create_admin_in_db(settings.config.clone(), payload)
+                },
+                .None => provide {
+                    sql.sqlite.Memory,
+                    bloody_auth.IdentityHooks.None,
+                    bloody_auth.PasswordKdfBudget.Limited(
+                        bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                    ),
+                } {
+                    run_create_admin_in_db(settings.config.clone(), payload)
+                },
+            }
+        } catch {
+            _ => Result.Err(cli_error(
+                "database_error",
+                "database operation failed",
+            )),
+        }
+    } else {
+        let pool_cfg: sql.pg.PoolConfig = match pool_config_for(settings.clone()) {
+            .Ok(value) => value,
+            .Err(err) => {
+                print_host_error(err)
+                return 1u8
+            },
+        }
+        try {
+            provide {
+                sql.pg.Open(pool_cfg),
+                bloody_auth.IdentityHooks.None,
+                bloody_auth.PasswordKdfBudget.Limited(
+                    bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                ),
+            } {
+                run_create_admin_in_db(settings.config.clone(), payload)
+            }
+        } catch {
+            _ => Result.Err(cli_error(
+                "database_error",
+                "database operation failed",
+            )),
+        }
     }
     match outcome {
         .Ok(summary) => {

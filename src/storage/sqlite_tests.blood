@@ -1,0 +1,383 @@
+namespace bloody_auth
+
+// End-to-end pure-Blood SQLite unit tests running against real `sql.sqlite.Memory`
+// (pkg/bsqlite, zero FFI) plus offline schema/migration generation tests.
+
+priv fn sqlite_test_config(id_gen: IdGeneration) -> Config {
+    let secret: str = "sqlite-test-secret-0123456789abcdef0123456789"
+    Config {
+        authority: Authority.sqlite(),
+        origin: "http://127.0.0.1:4100".clone(),
+        base_path: "/api/auth".clone(),
+        id_generation: id_gen,
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret,
+            ..CookieSettings.default()
+        },
+        limits: Limits {
+            rate_limit_enabled: false,
+            ..Limits.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn sqlite_dispatch_json(
+    auth: Auth,
+    method: str,
+    path: str,
+    body_json: str,
+    cookie_header: Option<str>,
+) -> http.Response needs {
+    DispatchHooks,
+    CustomOperations,
+    sql.Db,
+    IdentityHooks,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    RateLimitMemory,
+    PasswordKdfBudget,
+    CacheSigner,
+    EmailServices,
+    OAuthProviderService,
+    SsoDnsService,
+    OAuthContext,
+    OrganizationServices,
+    http.Client,
+    SecondaryStorage,
+} {
+    let raw: str = "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1:4100\r\nOrigin: http://127.0.0.1:4100\r\n"
+    if !body_json.is_empty() {
+        raw.push("Content-Type: application/json\r\nContent-Length: ${std.text.show(body_json.len)}\r\n")
+    }
+    match cookie_header {
+        .Some(c) => raw.push("Cookie: ${c}\r\n"),
+        .None => (),
+    }
+    raw.push("\r\n")
+    raw.push(body_json)
+    let req: http.Request = test_request(raw)
+    dispatch_handle(auth, req)
+}
+
+priv fn sqlite_extract_cookie_pair(resp: http.Response, name_prefix: str) -> str {
+    let lines: Vec<str> = resp.headers.split("\r\n")
+    for line in lines {
+        let lower: str = ascii_lower(line.clone())
+        if lower.starts_with("set-cookie:".clone()) {
+            let val: str = line[11u64..line.len].trim().clone()
+            if val.starts_with(name_prefix.clone()) {
+                let parts: Vec<str> = val.split(";")
+                if parts.len() > 0u64 {
+                    return parts[0u64].clone()
+                }
+            }
+        }
+    }
+    "".clone()
+}
+
+test "sqlite_memory_apply_inspect_and_full_auth_lifecycle" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        DispatchHooks.None,
+        CustomOperations.None,
+        RateLimitMemory.Default,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Live(.None),
+        OAuthContext.None,
+        OrganizationServices.None,
+        SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+    } {
+        let cfg: Config = sqlite_test_config(.Text)
+        let expected: Schema = schema(cfg.clone())?
+        let before: SchemaReport = inspect_schema(expected.clone())?
+        assert !before.accepted
+
+        let planned: Vec<str> = preview(expected.clone())?
+        assert planned.len() >= 4u64
+        // Apply creates tables and indexes cleanly; second preview is empty.
+        apply(expected.clone())?
+        let after: SchemaReport = inspect_schema(expected.clone())?
+        assert after.accepted
+        assert after.drift.is_empty()
+
+        let second_plan: Vec<str> = preview(expected.clone())?
+        assert second_plan.is_empty()
+
+        // Run live sign-up -> get-session -> sign-out -> sign-in against bsqlite.
+        let auth: Auth = configure(cfg)?
+        let signup: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/sign-up/email".clone(),
+            "{\"name\":\"SQLite User\",\"email\":\"sqlite@example.com\",\"password\":\"StrongPass123!\"}".clone(),
+            .None,
+        )
+        assert signup.status == 200u16
+        let cookie: str = sqlite_extract_cookie_pair(signup, "better-auth.session_token=".clone())
+        assert !cookie.is_empty()
+
+        let sess: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "GET".clone(),
+            "/api/auth/get-session".clone(),
+            "".clone(),
+            .Some(cookie.clone()),
+        )
+        assert sess.status == 200u16
+        let sess_body: str = test_response_text(sess)
+        assert sess_body.contains("sqlite@example.com".clone())
+
+        let signout: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/sign-out".clone(),
+            "{}".clone(),
+            .Some(cookie.clone()),
+        )
+        assert signout.status == 200u16
+
+        let after_out: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "GET".clone(),
+            "/api/auth/get-session".clone(),
+            "".clone(),
+            .Some(cookie),
+        )
+        assert after_out.status == 200u16
+        let after_out_body: str = test_response_text(after_out)
+        assert after_out_body == "null"
+
+        let signin: http.Response = sqlite_dispatch_json(
+            auth,
+            "POST".clone(),
+            "/api/auth/sign-in/email".clone(),
+            "{\"email\":\"sqlite@example.com\",\"password\":\"StrongPass123!\"}".clone(),
+            .None,
+        )
+        assert signin.status == 200u16
+    }
+}
+
+test "sqlite_memory_uuid_and_serial_id_generation_and_additive_migration" {
+    // 1. UUID ID generation on SQLite (generated in Blood via new_uuid_v4).
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        DispatchHooks.None,
+        CustomOperations.None,
+        RateLimitMemory.Default,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Live(.None),
+        OAuthContext.None,
+        OrganizationServices.None,
+        SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+    } {
+        let cfg: Config = sqlite_test_config(.Uuid)
+        let expected: Schema = schema(cfg.clone())?
+        apply(expected.clone())?
+        let report: SchemaReport = inspect_schema(expected)?
+        assert report.accepted
+
+        let auth: Auth = configure(cfg)?
+        let signup: http.Response = sqlite_dispatch_json(
+            auth,
+            "POST".clone(),
+            "/api/auth/sign-up/email".clone(),
+            "{\"name\":\"UUID User\",\"email\":\"uuid@example.com\",\"password\":\"StrongPass123!\"}".clone(),
+            .None,
+        )
+        assert signup.status == 200u16
+        let body: str = test_response_text(signup)
+        assert body.contains("uuid@example.com".clone())
+    }
+
+    // 2. Serial ID generation + additive table/column upgrade on populated SQLite DB.
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        DispatchHooks.None,
+        CustomOperations.None,
+        RateLimitMemory.Default,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Live(.None),
+        OAuthContext.None,
+        OrganizationServices.None,
+        SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+    } {
+        let base_cfg: Config = sqlite_test_config(.Serial)
+        let base_schema: Schema = schema(base_cfg.clone())?
+        apply(base_schema.clone())?
+        assert inspect_schema(base_schema)?.accepted
+
+        let auth: Auth = configure(base_cfg.clone())?
+        let signup: http.Response = sqlite_dispatch_json(
+            auth,
+            "POST".clone(),
+            "/api/auth/sign-up/email".clone(),
+            "{\"name\":\"Serial User\",\"email\":\"serial@example.com\",\"password\":\"StrongPass123!\"}".clone(),
+            .None,
+        )
+        assert signup.status == 200u16
+
+        // Additive upgrade: enable organization plugin + add nullable additional field.
+        let models: Vec<ModelConfig> = default_model_configs()
+        let i: u64 = 0u64
+        while i < models.len() {
+            if models[i].model == "user" {
+                models[i] = ModelConfig {
+                    model: "user".clone(),
+                    table: "user".clone(),
+                    fields: Vec.new<FieldMapping>(),
+                    additional_fields: [
+                        AdditionalField {
+                            name: "tier".clone(),
+                            column: "tier".clone(),
+                            field_type: .String,
+                            required: false,
+                            has_default: true,
+                            default_json: "\"starter\"".clone(),
+                            input: true,
+                            returned: true,
+                            unique: false,
+                            index: false,
+                        },
+                    ],
+                }
+            }
+            i += 1u64
+        }
+        let upgraded_cfg: Config = apply_organization_models(Config {
+            models: models,
+            features: Features {
+                organization: true,
+                ..base_cfg.features
+            },
+            organization: OrganizationSettings {
+                enabled: true,
+                ..OrganizationSettings.default()
+            },
+            ..base_cfg
+        })
+        let upgraded_schema: Schema = schema(upgraded_cfg.clone())?
+        let upgrade_plan: Vec<str> = preview(upgraded_schema.clone())?
+        assert upgrade_plan.len() >= 4u64
+        apply(upgraded_schema.clone())?
+        assert inspect_schema(upgraded_schema)?.accepted
+
+        let upgraded_auth: Auth = configure(upgraded_cfg)?
+        let signin: http.Response = sqlite_dispatch_json(
+            upgraded_auth,
+            "POST".clone(),
+            "/api/auth/sign-in/email".clone(),
+            "{\"email\":\"serial@example.com\",\"password\":\"StrongPass123!\"}".clone(),
+            .None,
+        )
+        assert signin.status == 200u16
+    }
+}
+
+test "offline_schema_generate_sql_and_blood_migration_executes_on_sqlite" {
+    let cfg: Config = sqlite_test_config(.Text)
+    let expected: Schema = schema_for_config(cfg.clone())?
+    let pg_stmts: Vec<str> = render_schema_sql(expected.clone(), .Postgres)?
+    let sq_stmts: Vec<str> = render_schema_sql(expected.clone(), .Sqlite)?
+    assert pg_stmts.len() == sq_stmts.len()
+    assert pg_stmts.len() >= 4u64
+
+    let pg_all: str = ""
+    for s in pg_stmts {
+        pg_all.push("${s};\n")
+    }
+    let sq_all: str = ""
+    for s in sq_stmts {
+        sq_all.push("${s};\n")
+    }
+    assert pg_all.contains("timestamp with time zone".clone())
+    assert !sq_all.contains("timestamp with time zone".clone())
+    assert sq_all.contains("TEXT".clone())
+
+    let blood_code: str = render_schema_blood_migration(
+        expected.clone(),
+        .Sqlite,
+        "init_auth".clone(),
+    )?
+    assert blood_code.contains("pub fn bloody_auth_migration() -> sql.Migration".clone())
+    assert blood_code.contains("version: 1i64".clone())
+    assert blood_code.contains("\"init_auth\"".clone())
+
+    // Execute generated SQLite DDL via standard `sql.migrate` and verify `inspect_schema`.
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let applied: u64 = sql.migrate([
+            sql.Migration {
+                version: 1i64,
+                name: "init_auth".clone(),
+                up: sq_all,
+            },
+        ])?
+        assert applied == 1u64
+        let report: SchemaReport = inspect_schema(expected)?
+        assert report.accepted
+    }
+
+    // Mismatched authority (Postgres config against SQLite DB) fails closed.
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let pg_cfg: Config = Config {
+            authority: Authority.postgres(),
+            ..cfg
+        }
+        let outcome: Result<Schema, AuthError> = try {
+            Result.Ok(schema(pg_cfg)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match outcome {
+            .Err(err) => assert err.code == "unsupported_authority",
+            .Ok(_) => assert false,
+        }
+    }
+}

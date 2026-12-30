@@ -135,7 +135,10 @@ pub fn qualified_table(config: Config, model: str) -> str {
         .Some(value) => value.table.clone(),
         .None => model.clone(),
     }
-    if config.schema_name.is_empty() || config.schema_name == "public" {
+    if config.authority.kind is AuthorityKind.Sqlite
+        || config.schema_name.is_empty()
+        || config.schema_name == "public"
+    {
         quote_ident(table)
     } else {
         "${quote_ident(config.schema_name.clone())}.${quote_ident(table)}"
@@ -2345,6 +2348,7 @@ pub fn has_returned_additional(config: Config, model: str) -> bool {
 /// Canonical column list aliased for fixed row decoding, with identifiers and
 /// references cast to text so serial values always decode as strings.
 pub fn canonical_select_list(config: Config, model: str) -> str {
+    let is_sqlite: bool = config.authority.kind is AuthorityKind.Sqlite
     let resolved: ResolvedModel = match resolved_model(config, model) {
         .Some(value) => value,
         .None => return "".clone(),
@@ -2358,7 +2362,11 @@ pub fn canonical_select_list(config: Config, model: str) -> str {
         let field: ResolvedField = resolved.fields[i].clone()
         let col: str = quote_ident(field.column.clone())
         if field.is_id || field.references_id {
-            out.push("${col}::text AS ${quote_ident(field.canonical.clone())}")
+            if is_sqlite {
+                out.push("CAST(${col} AS TEXT) AS ${quote_ident(field.canonical.clone())}")
+            } else {
+                out.push("${col}::text AS ${quote_ident(field.canonical.clone())}")
+            }
         } else {
             out.push("${col} AS ${quote_ident(field.canonical.clone())}")
         }
@@ -2598,7 +2606,7 @@ pub fn max_configured_id_suffix(
         .Some(column) => column,
         .None => "id".clone(),
     }
-    let statement: str = "SELECT ${quote_ident(id_col)}::text AS \"id\" FROM ${table}"
+    let statement: str = "SELECT ${sql_as_text(quote_ident(id_col))} AS \"id\" FROM ${table}"
     let result: Result<Vec<IdRow>, sql.Error> = try {
         Result.Ok(sql.query_as<IdRow>(statement, [])?)
     } catch {
@@ -2638,6 +2646,44 @@ pub fn max_configured_id_suffix(
     if found { Option.Some(maximum) } else { Option.None }
 }
 
+priv fn sqlite_json_object_args(
+    config: Config,
+    model: str,
+    only_returned: bool,
+) -> str {
+    let resolved: ResolvedModel = match resolved_model(config, model) {
+        .Some(value) => value,
+        .None => return "".clone(),
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < resolved.fields.len() {
+        let field: ResolvedField = resolved.fields[i].clone()
+        if !field.core && (!only_returned || field.returned) {
+            if count > 0u64 {
+                out.push(", ")
+            }
+            out.push(sql_single_quote(field.column.clone()))
+            out.push(", ")
+            let qcol: str = quote_ident(field.column.clone())
+            if field.field_type is FieldType.Boolean {
+                out.push("CASE WHEN ${qcol} IS NULL THEN NULL WHEN ${qcol} != 0 THEN json('true') ELSE json('false') END")
+            } else if (field.field_type is FieldType.Json)
+                || (field.field_type is FieldType.StringArray)
+                || (field.field_type is FieldType.NumberArray)
+            {
+                out.push("CASE WHEN ${qcol} IS NULL THEN NULL ELSE json(${qcol}) END")
+            } else {
+                out.push(qcol)
+            }
+            count += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
 /// Fetch public additional columns for one row, returning physical JSON.
 /// Returns None without querying when the model has no public additional field.
 pub fn fetch_public_additional_row(
@@ -2657,8 +2703,13 @@ pub fn fetch_public_additional_row(
         .Some(column) => column,
         .None => fail field_projection_error(),
     };
-    let table: str = qualified_table(config, model)
-    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1) t"
+    let table: str = qualified_table(config.clone(), model.clone())
+    let statement: str = if db_is_sqlite() {
+        let args: str = sqlite_json_object_args(config, model, true)
+        "SELECT json_object(${args}) AS row_json FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1"
+    } else {
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1) t"
+    }
     let result: Result<Option<RowJson>, sql.Error> = try {
         Result.Ok(sql.query_opt<RowJson>(statement, [where_value.clone()])?)
     } catch {
@@ -2713,8 +2764,13 @@ pub fn fetch_all_additional_row(
         .Some(column) => column,
         .None => fail field_projection_error(),
     };
-    let table: str = qualified_table(config, model)
-    let statement: str = "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1) t"
+    let table: str = qualified_table(config.clone(), model.clone())
+    let statement: str = if db_is_sqlite() {
+        let args: str = sqlite_json_object_args(config, model, false)
+        "SELECT json_object(${args}) AS row_json FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1"
+    } else {
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT ${columns} FROM ${table} WHERE ${quote_ident(where_column)} = ? LIMIT 1) t"
+    }
     let result: Result<Option<RowJson>, sql.Error> = try {
         Result.Ok(sql.query_opt<RowJson>(statement, [where_value.clone()])?)
     } catch {
