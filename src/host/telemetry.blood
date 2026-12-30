@@ -1,0 +1,295 @@
+namespace bloody_auth
+
+// Non-experimental Better Auth v1.7.31 Telemetry (`options.telemetry`:
+// `enabled`, `debug`) modeled as a pure-Blood `AuthTelemetry` DI service.
+//
+// Privacy & security invariants:
+// - Disabled by default (`enabled = false`); also honors `BETTER_AUTH_TELEMETRY`
+//   and `DO_NOT_TRACK`.
+// - `anonymous_id` is a one-way SHA-256 base64 hash of `base_url + app_name`,
+//   never containing raw URLs, credentials, emails, or secrets.
+// - `telemetry_build_init_payload_json` emits only boolean feature flags,
+//   runtime name (`"blood"`), and database dialect (`"postgres"` / `"sqlite"`).
+// - Endpoints must be valid HTTPS URLs (no userinfo, no control characters,
+//   bounded <= 512 bytes) unless `allow_insecure_endpoint = true` in test mode.
+// - `debug = true` logs redacted telemetry via `AuthLogger` without sending
+//   network requests, matching upstream `packages/telemetry/src/index.ts`.
+// - Network failures are caught and logged; telemetry never fails auth traffic.
+
+pub const TELEMETRY_MAX_ENDPOINT_BYTES: u64 = 512u64
+pub const TELEMETRY_TIMEOUT_MS: u64 = 5_000u64
+pub const TELEMETRY_MAX_RESPONSE_BYTES: u64 = 4_096u64
+
+@derive(Eq)
+pub struct TelemetrySettings {
+    pub enabled: bool = false,
+    pub debug: bool = false,
+    pub endpoint: str = "",
+    pub skip_test_check: bool = false,
+    pub allow_insecure_endpoint: bool = false,
+}
+
+pub fn TelemetrySettings.default() -> TelemetrySettings {
+    TelemetrySettings {
+        enabled: false,
+        debug: false,
+        endpoint: "".clone(),
+        skip_test_check: false,
+        allow_insecure_endpoint: false,
+    }
+}
+
+@derive(Eq)
+pub struct TelemetryEvent {
+    pub event_type: str,
+    pub anonymous_id: str,
+    pub payload_json: str,
+}
+
+pub fn telemetry_endpoint_valid(endpoint: str, allow_insecure: bool) -> bool {
+    if endpoint.is_empty() {
+        return true
+    }
+    if endpoint.len > TELEMETRY_MAX_ENDPOINT_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < endpoint.len {
+        let b: u8 = endpoint.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(endpoint.clone())?
+    } catch {
+        _ => return false,
+    }
+    if parsed.scheme != "https" && !(allow_insecure && parsed.scheme == "http") {
+        return false
+    }
+    if parsed.host.is_empty() {
+        return false
+    }
+    if !parsed.userinfo.is_empty() {
+        return false
+    }
+    true
+}
+
+pub fn telemetry_is_active(
+    settings: TelemetrySettings,
+    env_enabled: Option<bool>,
+    do_not_track: bool,
+    is_test_env: bool,
+) -> bool {
+    if do_not_track {
+        return false
+    }
+    let enabled: bool = match env_enabled {
+        .Some(flag) => flag || settings.enabled,
+        .None => settings.enabled,
+    }
+    if !enabled {
+        return false
+    }
+    if is_test_env && !settings.skip_test_check {
+        return false
+    }
+    true
+}
+
+/// Deterministic anonymous project identifier matching upstream `getProjectId`:
+/// one-way SHA-256 base64 hash of `base_url + app_name` (never exposing raw URL).
+pub fn telemetry_project_id(base_url: str, app_name: str) -> str {
+    let seed: str = if !base_url.is_empty() && !app_name.is_empty() {
+        "${base_url}${app_name}".clone()
+    } else if !base_url.is_empty() {
+        base_url
+    } else if !app_name.is_empty() {
+        app_name
+    } else {
+        "bloody-auth".clone()
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(seed)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest[0u64..32u64], std.enc.Base64.Standard)
+}
+
+priv fn telemetry_bool_json(v: bool) -> str {
+    if v { "true".clone() } else { "false".clone() }
+}
+
+/// Build the zero-PII `init` telemetry payload matching Better Auth v1.7.31's
+/// `getTelemetryAuthConfig` shape (boolean feature flags + runtime + database
+/// dialect only — zero secrets, URLs, emails, or user identifiers).
+pub fn telemetry_build_init_payload_json(config: Config) -> str {
+    let db_name: str = match config.authority.kind {
+        .Postgres => "postgres".clone(),
+        .Sqlite => "sqlite".clone(),
+        .SecondaryStore => "secondary".clone(),
+        .Unknown => "unknown".clone(),
+    }
+    let strategy_name: str = match config.session_cache.strategy {
+        .Compact => "compact".clone(),
+        .Jwt => "jwt".clone(),
+        .Jwe => "jwe".clone(),
+    }
+    let out: str = "{\"runtime\":{\"name\":\"blood\"},\"database\":{\"name\":\"".clone()
+    out.push(db_name)
+    out.push("\"},\"config\":{\"emailAndPassword\":")
+    out.push(telemetry_bool_json(config.features.email_and_password))
+    out.push(",\"emailVerification\":")
+    out.push(telemetry_bool_json(config.features.email_verification))
+    out.push(",\"sessionCache\":")
+    out.push(telemetry_bool_json(config.features.session_cache))
+    out.push(",\"cookieCacheStrategy\":\"")
+    out.push(strategy_name)
+    out.push("\",\"secondaryStorage\":")
+    out.push(telemetry_bool_json(config.secondary_storage.enabled))
+    out.push(",\"rateLimit\":")
+    out.push(telemetry_bool_json(config.limits.rate_limit_enabled))
+    out.push(",\"twoFactor\":")
+    out.push(telemetry_bool_json(config.features.two_factor))
+    out.push(",\"organization\":")
+    out.push(telemetry_bool_json(config.features.organization))
+    out.push(",\"admin\":")
+    out.push(telemetry_bool_json(config.features.admin))
+    out.push(",\"passkey\":")
+    out.push(telemetry_bool_json(config.features.passkey))
+    out.push(",\"apiKey\":")
+    out.push(telemetry_bool_json(config.features.api_key))
+    out.push(",\"jwt\":")
+    out.push(telemetry_bool_json(config.features.jwt))
+    out.push(",\"siwe\":")
+    out.push(telemetry_bool_json(config.features.siwe))
+    out.push(",\"deviceAuthorization\":")
+    out.push(telemetry_bool_json(config.features.device_authorization))
+    out.push(",\"oauthProvider\":")
+    out.push(telemetry_bool_json(config.features.oauth_provider))
+    out.push(",\"sso\":")
+    out.push(telemetry_bool_json(config.features.sso))
+    out.push(",\"scim\":")
+    out.push(telemetry_bool_json(config.features.scim))
+    out.push(",\"stripe\":")
+    out.push(telemetry_bool_json(config.features.stripe))
+    out.push(",\"openApi\":")
+    out.push(telemetry_bool_json(config.features.open_api))
+    out.push(",\"i18n\":")
+    out.push(telemetry_bool_json(config.features.i18n))
+    out.push(",\"expo\":")
+    out.push(telemetry_bool_json(config.features.expo))
+    out.push(",\"electron\":")
+    out.push(telemetry_bool_json(config.features.electron))
+    out.push("}}")
+    out
+}
+
+pub fn telemetry_envelope_json(event: TelemetryEvent) -> str {
+    let type_esc: str = std.json.encode(std.json.Value.Str { value: event.event_type.clone() })
+    let id_esc: str = std.json.encode(std.json.Value.Str { value: event.anonymous_id.clone() })
+    "{\"type\":${type_esc},\"anonymousId\":${id_esc},\"payload\":${event.payload_json}}".clone()
+}
+
+pub service AuthTelemetry {
+    fn is_enabled() -> bool
+    fn publish(event_type: str, payload_json: str) -> bool
+}
+
+pub layer AuthTelemetry.None: AuthTelemetry {
+    fn is_enabled() -> bool {
+        false
+    }
+
+    fn publish(_event_type: str, _payload_json: str) -> bool {
+        false
+    }
+}
+
+pub layer AuthTelemetry.Memory(
+    settings: TelemetrySettings,
+    anonymous_id: str,
+    sink: std.sync.Shared<std.sync.Mutex<Vec<TelemetryEvent>>>,
+): AuthTelemetry needs { AuthLogger } {
+    fn is_enabled() -> bool {
+        settings.enabled
+    }
+
+    fn publish(event_type: str, payload_json: str) -> bool {
+        if !settings.enabled {
+            return false
+        }
+        let clean_type: str = redact_log_text(event_type)
+        let clean_payload: str = redact_log_text(payload_json)
+        let ev: TelemetryEvent = TelemetryEvent {
+            event_type: clean_type.clone(),
+            anonymous_id: anonymous_id.clone(),
+            payload_json: clean_payload.clone(),
+        }
+        if settings.debug {
+            auth_log(.Info, "telemetry".clone(), "telemetry event ${clean_type}: ${clean_payload}".clone())
+        }
+        std.sync.Shared.with_mutex<Vec<TelemetryEvent>, ()>(
+            sink,
+            |mut rows: Vec<TelemetryEvent>| -> () {
+                rows.push(ev.clone())
+            },
+        )
+        true
+    }
+}
+
+pub layer AuthTelemetry.Live(
+    settings: TelemetrySettings,
+    anonymous_id: str,
+): AuthTelemetry needs { AuthLogger, http.Client } {
+    fn is_enabled() -> bool {
+        settings.enabled
+    }
+
+    fn publish(event_type: str, payload_json: str) -> bool {
+        if !settings.enabled {
+            return false
+        }
+        let clean_type: str = redact_log_text(event_type)
+        let clean_payload: str = redact_log_text(payload_json)
+        let ev: TelemetryEvent = TelemetryEvent {
+            event_type: clean_type.clone(),
+            anonymous_id: anonymous_id.clone(),
+            payload_json: clean_payload.clone(),
+        }
+        if settings.debug {
+            auth_log(.Info, "telemetry".clone(), "telemetry event ${clean_type}: ${clean_payload}".clone())
+            return true
+        }
+        if settings.endpoint.is_empty()
+            || !telemetry_endpoint_valid(settings.endpoint.clone(), settings.allow_insecure_endpoint)
+        {
+            return false
+        }
+        let body: str = telemetry_envelope_json(ev)
+        let timeout: http.ClientTimeout = http.ClientTimeout {
+            connect_ms: TELEMETRY_TIMEOUT_MS,
+            headers_ms: TELEMETRY_TIMEOUT_MS,
+            total_ms: TELEMETRY_TIMEOUT_MS,
+            idle_ms: TELEMETRY_TIMEOUT_MS,
+        }
+        let request: http.ClientRequest = http.ClientRequest.post(settings.endpoint.clone())
+            .with_json_body(body)
+            .with_timeout(timeout)
+            .with_max_response_bytes(TELEMETRY_MAX_RESPONSE_BYTES)
+        let outcome: Result<http.ClientResponse, http.ClientError> = try {
+            Result.Ok(http.Client.execute(request)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match outcome {
+            .Ok(resp) => resp.status >= 200u16 && resp.status < 300u16,
+            .Err(_) => {
+                auth_log(.Error, "telemetry".clone(), "telemetry delivery failed for ${clean_type}".clone())
+                false
+            },
+        }
+    }
+}

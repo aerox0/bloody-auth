@@ -744,6 +744,109 @@ priv fn parse_background_tasks(auth: toml.Value) -> bloody_auth.BackgroundTaskSe
     }
 }
 
+priv fn parse_bool_env_opt(name: str) -> Option<bool> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .None => Option.None,
+        .Some(raw) => {
+            let trimmed: str = raw.trim().lower()
+            if trimmed == "1" || trimmed == "true" || trimmed == "yes" {
+                Option.Some(true)
+            } else if trimmed == "0" || trimmed == "false" || trimmed == "no" {
+                Option.Some(false)
+            } else {
+                Option.None
+            }
+        },
+    }
+}
+
+priv fn parse_telemetry(auth: toml.Value) -> bloody_auth.TelemetrySettings needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.TelemetrySettings = bloody_auth.TelemetrySettings.default()
+    let mut_enabled: bool = defaults.enabled
+    let mut_debug: bool = defaults.debug
+    let mut_endpoint: str = defaults.endpoint.clone()
+    let mut_skip_test_check: bool = defaults.skip_test_check
+    let mut_allow_insecure: bool = defaults.allow_insecure_endpoint
+    match auth.get("telemetry") {
+        .None => (),
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "debug".clone(),
+                "endpoint".clone(),
+                "endpoint_env".clone(),
+                "skip_test_check".clone(),
+                "allow_insecure_endpoint".clone(),
+            ], "auth.telemetry")?
+            mut_enabled = opt_bool(table.clone(), "enabled", defaults.enabled)?
+            mut_debug = opt_bool(table.clone(), "debug", defaults.debug)?
+            mut_skip_test_check = opt_bool(table.clone(), "skip_test_check", defaults.skip_test_check)?
+            mut_allow_insecure = opt_bool(table.clone(), "allow_insecure_endpoint", defaults.allow_insecure_endpoint)?
+            let direct_ep: str = opt_str(table.clone(), "endpoint", "".clone())?
+            let ep_env: str = opt_str(table, "endpoint_env", "".clone())?
+            if !direct_ep.is_empty() && !ep_env.is_empty() {
+                fail invalid_config("auth.telemetry cannot specify both endpoint and endpoint_env")
+            }
+            if !direct_ep.is_empty() {
+                mut_endpoint = direct_ep
+            } else if !ep_env.is_empty() {
+                match std.sys.Env.var(ep_env) {
+                    .Some(val) => {
+                        mut_endpoint = val.trim()
+                    },
+                    .None => (),
+                }
+            }
+        },
+    }
+    if mut_endpoint.is_empty() {
+        match std.sys.Env.var("BETTER_AUTH_TELEMETRY_ENDPOINT".clone()) {
+            .Some(val) => {
+                let t: str = val.trim()
+                if !t.is_empty() {
+                    mut_endpoint = t
+                }
+            },
+            .None => (),
+        }
+    }
+    let env_debug: bool = match parse_bool_env_opt("BETTER_AUTH_TELEMETRY_DEBUG".clone()) {
+        .Some(v) => v,
+        .None => false,
+    }
+    let dnt: bool = match parse_bool_env_opt("DO_NOT_TRACK".clone()) {
+        .Some(v) => v,
+        .None => false,
+    }
+    let env_enabled: Option<bool> = parse_bool_env_opt("BETTER_AUTH_TELEMETRY".clone())
+    let is_test_env: bool = match std.sys.Env.var("NODE_ENV".clone()) {
+        .Some(v) => v.trim().lower() == "test",
+        .None => false,
+    }
+    let effective_enabled: bool = bloody_auth.telemetry_is_active(
+        bloody_auth.TelemetrySettings {
+            enabled: mut_enabled,
+            debug: mut_debug || env_debug,
+            endpoint: mut_endpoint.clone(),
+            skip_test_check: mut_skip_test_check,
+            allow_insecure_endpoint: mut_allow_insecure,
+        },
+        env_enabled,
+        dnt,
+        is_test_env,
+    )
+    if !bloody_auth.telemetry_endpoint_valid(mut_endpoint.clone(), mut_allow_insecure) {
+        fail invalid_config("auth.telemetry.endpoint must be a valid HTTPS URL without credentials")
+    }
+    bloody_auth.TelemetrySettings {
+        enabled: effective_enabled,
+        debug: mut_debug || env_debug,
+        endpoint: mut_endpoint,
+        skip_test_check: mut_skip_test_check,
+        allow_insecure_endpoint: mut_allow_insecure,
+    }
+}
+
 @derive(Eq)
 priv struct ParsedSecondaryStorage {
     pub settings: bloody_auth.SecondaryStorageSettings,
@@ -9057,6 +9160,7 @@ pub fn load_settings(
         "secondary_storage".clone(),
         "logger".clone(),
         "background_tasks".clone(),
+        "telemetry".clone(),
         "cookies".clone(),
         "account".clone(),
         "user".clone(),
@@ -9503,6 +9607,7 @@ pub fn load_settings(
         secondary_storage: parsed_secondary_storage.settings,
         logger: parse_logger(auth.clone())?,
         background_tasks: parse_background_tasks(auth.clone())?,
+        telemetry: parse_telemetry(auth.clone())?,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)
