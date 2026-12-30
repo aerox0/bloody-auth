@@ -156,7 +156,7 @@ function nonNegativeInteger(value: unknown, label: string): number {
 
 type HostPolicyOptions = {
   rateLimitEnabled: boolean;
-  rateLimitStorage: "memory" | "database";
+  rateLimitStorage: "memory" | "database" | "secondary-storage";
   rateLimitWindow: number;
   rateLimitMax: number;
   rateLimitRules: Array<{
@@ -354,10 +354,16 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
       result.rateLimitEnabled = rateLimit.enabled;
     }
     if (rateLimit.storage !== undefined) {
-      if (rateLimit.storage === "memory" || rateLimit.storage === "database") {
+      if (
+        rateLimit.storage === "memory" ||
+        rateLimit.storage === "database" ||
+        rateLimit.storage === "secondary-storage"
+      ) {
         result.rateLimitStorage = rateLimit.storage;
       } else {
-        throw new Error("options.rateLimit.storage must be memory or database");
+        throw new Error(
+          "options.rateLimit.storage must be memory, database, or secondary-storage",
+        );
       }
     }
     if (rateLimit.window !== undefined) {
@@ -706,6 +712,8 @@ type HostSessionOptions = {
   freshAge: number;
   deferSessionRefresh: boolean;
   disableSessionRefresh: boolean;
+  storeSessionInDatabase: boolean;
+  preserveSessionInDatabase: boolean;
   cookieCacheEnabled: boolean;
   cookieCacheStrategy: "compact" | "jwt" | "jwe";
   cookieCacheMaxAge: number;
@@ -721,6 +729,8 @@ function hostSessionOptions(profile: Profile): HostSessionOptions {
     freshAge: 86400,
     deferSessionRefresh: false,
     disableSessionRefresh: false,
+    storeSessionInDatabase: false,
+    preserveSessionInDatabase: false,
     cookieCacheEnabled: false,
     cookieCacheStrategy: "compact",
     cookieCacheMaxAge: 300,
@@ -739,6 +749,8 @@ function hostSessionOptions(profile: Profile): HostSessionOptions {
       "freshAge",
       "deferSessionRefresh",
       "disableSessionRefresh",
+      "storeSessionInDatabase",
+      "preserveSessionInDatabase",
       "cookieCache",
       "modelName",
       "fields",
@@ -775,6 +787,22 @@ function hostSessionOptions(profile: Profile): HostSessionOptions {
       throw new Error("options.session.disableSessionRefresh must be a boolean");
     }
     result.disableSessionRefresh = options.disableSessionRefresh;
+  }
+  if (options.storeSessionInDatabase !== undefined) {
+    if (typeof options.storeSessionInDatabase !== "boolean") {
+      throw new Error(
+        "options.session.storeSessionInDatabase must be a boolean",
+      );
+    }
+    result.storeSessionInDatabase = options.storeSessionInDatabase;
+  }
+  if (options.preserveSessionInDatabase !== undefined) {
+    if (typeof options.preserveSessionInDatabase !== "boolean") {
+      throw new Error(
+        "options.session.preserveSessionInDatabase must be a boolean",
+      );
+    }
+    result.preserveSessionInDatabase = options.preserveSessionInDatabase;
   }
   if (options.cookieCache !== undefined) {
     const cookieCache = requireRecord(
@@ -3809,6 +3837,8 @@ function hostConfigToml(
     `session_fresh_age = ${sessionOptions.freshAge}`,
     `session_defer_refresh = ${sessionOptions.deferSessionRefresh ? "true" : "false"}`,
     `session_disable_refresh = ${sessionOptions.disableSessionRefresh ? "true" : "false"}`,
+    `session_store_in_database = ${sessionOptions.storeSessionInDatabase ? "true" : "false"}`,
+    `session_preserve_in_database = ${sessionOptions.preserveSessionInDatabase ? "true" : "false"}`,
     "max_body_bytes = 1048576",
     "max_header_bytes = 8192",
     `rate_limit_enabled = ${policy.rateLimitEnabled ? "true" : "false"}`,
@@ -3833,6 +3863,16 @@ function hostConfigToml(
     `base_url_fallback = ${tomlString(policy.baseUrlFallback)}`,
     `base_url_protocol = ${tomlString(policy.baseUrlProtocol)}`,
     ...ruleLines,
+    ...(profile.secondaryStorage !== undefined
+      ? [
+          "",
+          "[auth.secondary_storage]",
+          "enabled = true",
+          `kind = ${tomlString(profile.secondaryStorage.kind)}`,
+          'url_env = "REDIS_URL"',
+          `key_prefix = ${tomlString(profile.secondaryStorage.keyPrefix ?? "better-auth:")}`,
+        ]
+      : []),
     ...(idOptions.generator
       ? [
           "",
@@ -6643,6 +6683,9 @@ export async function startBlood(
     NODE_ENV: profile.nodeEnv ?? "test",
     BETTER_AUTH_URL: profile.origin,
     DATABASE_URL: url,
+    ...(profile.secondaryStorage !== undefined
+      ? { REDIS_URL: profile.secondaryStorage.url }
+      : {}),
   };
   if (
     profile.oauthProxy !== undefined &&

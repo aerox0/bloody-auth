@@ -200,7 +200,7 @@ priv fn query_param_truthy(query: str, name: str) -> bool {
 priv fn try_find_session(
     config: Config,
     token: str,
-) -> Result<Option<Session>, AuthError> needs { sql.Db } {
+) -> Result<Option<Session>, AuthError> needs { sql.Db, SecondaryStorage } {
     try {
         Result.Ok(find_session_by_token_with_config(config, token)?)
     } catch {
@@ -225,7 +225,7 @@ priv fn try_refresh_session(
     new_expires_at: str,
     updated_at: str,
     now: str,
-) -> Result<Option<Session>, AuthError> needs { sql.Db } {
+) -> Result<Option<Session>, AuthError> needs { sql.Db, std.sys.Clock, SecondaryStorage } {
     try {
         Result.Ok(refresh_session_by_token_with_config(
             config,
@@ -242,7 +242,7 @@ priv fn try_refresh_session(
 priv fn try_delete_session(
     config: Config,
     token: str,
-) -> Result<(), AuthError> needs { sql.Db, std.sys.Clock, CacheSigner } {
+) -> Result<(), AuthError> needs { sql.Db, std.sys.Clock, CacheSigner, SecondaryStorage } {
     try {
         let plans: Vec<OAuthLogoutPlan> =
             delete_session_by_token_with_config(config.clone(), token)?
@@ -256,10 +256,19 @@ priv fn try_delete_session(
 pub fn session_json_text(
     config: Config,
     session: Session,
-) -> str needs { sql.Db } fails { AuthError } {
+) -> str needs { sql.Db, SecondaryStorage } fails { AuthError } {
     let core: str = std.json.encode(session_json(session.clone()))
     if !has_returned_additional(config.clone(), "session".clone()) {
         return core
+    }
+    if secondary_storage_active(config.clone())
+        && !config.secondary_storage.store_session_in_database
+    {
+        let extra: str = match secondary_find_session_json(session.token.clone())? {
+            .Some(raw) => project_canonical_additional_output(raw, "session".clone(), config)?,
+            .None => "{}".clone(),
+        }
+        return merge_json_objects(core, extra)?
     }
     let id_bind: sql.Val = bind_field_text(
         config.clone(),
@@ -284,7 +293,7 @@ priv fn session_reply_body(
     session: Session,
     user: User,
     needs_refresh: Option<bool>,
-) -> str needs { sql.Db } fails { AuthError } {
+) -> str needs { sql.Db, SecondaryStorage } fails { AuthError } {
     if !has_returned_additional(config.clone(), "session".clone())
         && !has_returned_additional(config.clone(), "user".clone())
     {
@@ -313,7 +322,7 @@ priv fn session_ok_reply(
     config: Config,
     session: Session,
     user: User,
-) -> Reply needs { sql.Db } {
+) -> Reply needs { sql.Db, SecondaryStorage } {
     let body_result: Result<str, AuthError> = try {
         Result.Ok(session_reply_body(config, session, user, .None)?)
     } catch {
@@ -335,6 +344,7 @@ pub fn get_session(call: Call) -> Reply needs {
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    SecondaryStorage,
 } {
     match call.emulated_session.clone() {
         .Some(context) => return session_json_reply(
@@ -708,7 +718,7 @@ priv fn session_from_principal(
     config: Config,
     principal: Principal,
     now_ms: i64,
-) -> Session needs { sql.Db, std.sys.Clock } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
     let session_opt: Option<Session> =
         find_session_by_id_with_config(config, principal.session_id.clone())?
     let session: Session = match session_opt {
@@ -752,7 +762,7 @@ priv fn session_from_cookie(
     call: Call,
     settings: CookieSettings,
     now_ms: i64,
-) -> Session needs { sql.Db, std.sys.Clock } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
     let token: str = match session_token_from_cookie(call.clone(), settings) {
         .Some(value) => value,
         .None => fail session_unauthorized_error(),
@@ -1010,6 +1020,7 @@ priv fn resolve_session_context_inner(
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    SecondaryStorage,
 } {
     match call.emulated_session.clone() {
         .Some(context) => return (Option.Some(context), Vec.new<Header>()),
@@ -1124,6 +1135,7 @@ pub fn resolve_session_context(
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    SecondaryStorage,
 } {
     resolve_session_context_inner(call, policy, false)
 }
@@ -1137,6 +1149,7 @@ pub fn optional_session_context_no_refresh(
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    SecondaryStorage,
 } {
     resolve_session_context_inner(call, .Session, true)
 }
@@ -1150,6 +1163,7 @@ pub fn require_session_context(
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    SecondaryStorage,
 } {
     let resolved: (Option<SessionContext>, Vec<Header>) =
         resolve_session_context(call.clone(), policy)
@@ -1191,6 +1205,7 @@ pub fn optional_session_context(call: Call) -> (Option<SessionContext>, Vec<Head
     std.sys.Clock,
     std.sys.Random,
     CacheSigner,
+    SecondaryStorage,
 } {
     resolve_session_context(call, .Session)
 }
@@ -1203,7 +1218,7 @@ pub fn optional_session_context(call: Call) -> (Option<SessionContext>, Vec<Head
 pub fn require_session(
     call: Call,
     policy: Policy,
-) -> Session needs { sql.Db, std.sys.Clock } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
     match call.emulated_session.clone() {
         .Some(context) => return context.session,
         .None => (),

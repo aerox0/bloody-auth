@@ -392,6 +392,7 @@ pub fn save_verification_with_config(
     VerificationHooks,
     std.sys.Clock,
     std.sys.Random,
+    SecondaryStorage,
 } fails { AuthError } {
     if row.identifier.trim().is_empty() || row.expires_at.trim().is_empty() {
         fail verification_invalid_input()
@@ -415,6 +416,8 @@ pub fn save_verification_with_config(
         updated_at: updated_at,
         ..row.clone()
     }
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    let store_in_db: bool = !secondary_on || config.verification.store_in_database
     let explicit_id: Option<str> = match config.id_generation {
         .Text => {
             if base_row.id.trim().is_empty() {
@@ -425,7 +428,11 @@ pub fn save_verification_with_config(
         },
         .Uuid | .Serial => {
             if base_row.id.trim().is_empty() {
-                Option.None
+                if !store_in_db {
+                    Option.Some(new_text_id()?)
+                } else {
+                    Option.None
+                }
             } else {
                 Option.Some(base_row.id.clone())
             }
@@ -445,36 +452,83 @@ pub fn save_verification_with_config(
         },
         ..base_row
     }
-    let attempt: Result<Option<Verification>, AuthError> = try {
-        let saved: Option<Verification> =
-            sql.tx(|mut tx: sql.Tx| -> Option<Verification> {
-                match VerificationHooks.create_before(row_for_insert.clone()) {
-                    .Veto => Option.None,
-                    .Continue => {
-                        let inserted: Verification = provide { sql.InTx(tx.id()) } {
-                            insert_verification_in_tx(
-                                config.clone(),
-                                row_for_insert.clone(),
-                                explicit_id.clone(),
-                            )?
-                        }
-                        Option.Some(inserted)
-                    },
+    let saved: Option<Verification> = if !store_in_db {
+        match VerificationHooks.create_before(row_for_insert.clone()) {
+            .Veto => Option.None,
+            .Continue => {
+                let now_ms: i64 = verification_now_ms()
+                let exp_ms: i64 = match verification_timestamp_ms(row_for_insert.expires_at.clone()) {
+                    .Some(v) => v,
+                    .None => 0i64,
                 }
-            })?
-        Result.Ok(saved)
-    } catch {
-        AuthError { cause, status, code, message } => Result.Err(AuthError {
-            cause: cause,
-            status: status,
-            code: code,
-            message: message,
-        }),
-        err => map_caught_storage_error<Option<Verification>>(err, .Verification),
-    }
-    let saved: Option<Verification> = match attempt {
-        .Ok(value) => value,
-        .Err(err) => fail err,
+                let ttl: u64 = secondary_ttl_seconds(exp_ms, now_ms)
+                if ttl > 0u64 {
+                    let key: str = secondary_verification_key(row_for_insert.identifier.clone())
+                    let encoded: str = secondary_encode_verification(row_for_insert.clone())
+                    let _ = try {
+                        SecondaryStorage.set(key, encoded, .Some(ttl))?
+                    } catch {
+                        _ => fail secondary_storage_auth_error(),
+                    }
+                }
+                Option.Some(row_for_insert)
+            },
+        }
+    } else {
+        let attempt: Result<Option<Verification>, AuthError> = try {
+            let inserted_opt: Option<Verification> =
+                sql.tx(|mut tx: sql.Tx| -> Option<Verification> {
+                    match VerificationHooks.create_before(row_for_insert.clone()) {
+                        .Veto => Option.None,
+                        .Continue => {
+                            let inserted: Verification = provide { sql.InTx(tx.id()) } {
+                                insert_verification_in_tx(
+                                    config.clone(),
+                                    row_for_insert.clone(),
+                                    explicit_id.clone(),
+                                )?
+                            }
+                            Option.Some(inserted)
+                        },
+                    }
+                })?
+            Result.Ok(inserted_opt)
+        } catch {
+            AuthError { cause, status, code, message } => Result.Err(AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            }),
+            err => map_caught_storage_error<Option<Verification>>(err, .Verification),
+        }
+        let inserted_opt: Option<Verification> = match attempt {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+        if secondary_on {
+            match inserted_opt.clone() {
+                .Some(stored) => {
+                    let now_ms: i64 = verification_now_ms()
+                    let exp_ms: i64 = match verification_timestamp_ms(stored.expires_at.clone()) {
+                        .Some(v) => v,
+                        .None => 0i64,
+                    }
+                    let ttl: u64 = secondary_ttl_seconds(exp_ms, now_ms)
+                    if ttl > 0u64 {
+                        let key: str = secondary_verification_key(stored.identifier.clone())
+                        let encoded: str = secondary_encode_verification(stored)
+                        let _ = try {
+                            SecondaryStorage.set(key, encoded, .Some(ttl))?
+                        } catch {
+                            _ => fail secondary_storage_auth_error(),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        inserted_opt
     }
     match saved.clone() {
         .Some(stored) => {
@@ -499,6 +553,7 @@ pub fn save_verification(row: Verification) -> Option<Verification> needs {
     VerificationHooks,
     std.sys.Clock,
     std.sys.Random,
+    SecondaryStorage,
 } fails { AuthError } {
     save_verification_with_config(Config.default(), row)?
 }
@@ -798,11 +853,45 @@ pub fn find_verification_with_config(
     VerificationHooks,
     VerificationCleanup,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     let storage: ResolvedVerificationStorage =
         resolve_verification_storage(config.clone(), identifier.clone())
     let stored_identifier: str =
         process_verification_identifier(config.clone(), identifier.clone())
+    if secondary_storage_active(config.clone()) {
+        let cached: Option<str> = try {
+            SecondaryStorage.get(secondary_verification_key(stored_identifier.clone()))?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+        match cached {
+            .Some(raw) => match secondary_parse_verification(raw) {
+                .Some(row) => return .Some(row),
+                .None => (),
+            },
+            .None => (),
+        }
+        if !(storage.mode is VerificationIdentifierMode.Plain)
+            && stored_identifier != identifier
+        {
+            let plain_cached: Option<str> = try {
+                SecondaryStorage.get(secondary_verification_key(identifier.clone()))?
+            } catch {
+                _ => fail secondary_storage_auth_error(),
+            }
+            match plain_cached {
+                .Some(raw) => match secondary_parse_verification(raw) {
+                    .Some(row) => return .Some(row),
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+        if !config.verification.store_in_database {
+            return .None
+        }
+    }
     let found: Option<Verification> =
         select_latest_verification(config.clone(), stored_identifier.clone())?
     if found.is_none() && !(storage.mode is VerificationIdentifierMode.Plain) {
@@ -948,6 +1037,7 @@ pub fn find_verification(identifier: str) -> Option<Verification> needs {
     VerificationHooks,
     VerificationCleanup,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     find_verification_with_config(Config.default(), identifier)?
 }
@@ -1277,6 +1367,7 @@ pub fn consume_verification_with_config(
     sql.Db,
     VerificationHooks,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     let storage: ResolvedVerificationStorage =
         resolve_verification_storage(config.clone(), identifier.clone())
@@ -1289,17 +1380,65 @@ pub fn consume_verification_with_config(
     {
         candidates.push(identifier.clone())
     }
+    let secondary_on: bool = secondary_storage_active(config.clone())
     let consumed: Option<Verification> = Option.None
-    let i: u64 = 0u64
-    while i < candidates.len() {
-        match consume_verification_candidate(config.clone(), candidates[i].clone())? {
-            .Some(row) => {
-                consumed = Option.Some(row)
-                break
-            },
-            .None => (),
+    if secondary_on && !config.verification.store_in_database {
+        let i: u64 = 0u64
+        while i < candidates.len() {
+            let key: str = secondary_verification_key(candidates[i].clone())
+            let raw: Option<str> = try {
+                SecondaryStorage.get_and_delete(key)?
+            } catch {
+                _ => fail secondary_storage_auth_error(),
+            }
+            match raw {
+                .Some(text) => match secondary_parse_verification(text) {
+                    .Some(row) => {
+                        consumed = Option.Some(row)
+                        let j: u64 = 0u64
+                        while j < candidates.len() {
+                            if j != i {
+                                let _ = try {
+                                    SecondaryStorage.delete(
+                                        secondary_verification_key(candidates[j].clone()),
+                                    )?
+                                } catch {
+                                    _ => fail secondary_storage_auth_error(),
+                                }
+                            }
+                            j += 1u64
+                        }
+                        break
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+            i += 1u64
         }
-        i += 1u64
+    } else {
+        let i: u64 = 0u64
+        while i < candidates.len() {
+            match consume_verification_candidate(config.clone(), candidates[i].clone())? {
+                .Some(row) => {
+                    consumed = Option.Some(row)
+                    break
+                },
+                .None => (),
+            }
+            i += 1u64
+        }
+        if consumed is Option.Some { .. } && secondary_on {
+            let j: u64 = 0u64
+            while j < candidates.len() {
+                let _ = try {
+                    SecondaryStorage.delete(secondary_verification_key(candidates[j].clone()))?
+                } catch {
+                    _ => fail secondary_storage_auth_error(),
+                }
+                j += 1u64
+            }
+        }
     }
     match consumed {
         .None => Option.None,
@@ -1331,6 +1470,7 @@ pub fn claim_verification_with_config_result(
     sql.Db,
     VerificationHooks,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     let storage: ResolvedVerificationStorage =
         resolve_verification_storage(config.clone(), identifier.clone())
@@ -1343,8 +1483,45 @@ pub fn claim_verification_with_config_result(
     {
         candidates.push(identifier.clone())
     }
-    let consumed: Option<Verification> =
-        claim_verification_by_candidates(config.clone(), candidates)?
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    let consumed: Option<Verification> = if secondary_on && !config.verification.store_in_database {
+        let found: Option<Verification> = Option.None
+        let i: u64 = 0u64
+        while i < candidates.len() {
+            let raw: Option<str> = try {
+                SecondaryStorage.get_and_delete(secondary_verification_key(candidates[i].clone()))?
+            } catch {
+                _ => fail secondary_storage_auth_error(),
+            }
+            match raw {
+                .Some(text) => match secondary_parse_verification(text) {
+                    .Some(row) => {
+                        found = Option.Some(row)
+                        break
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+            i += 1u64
+        }
+        found
+    } else {
+        let claimed: Option<Verification> =
+            claim_verification_by_candidates(config.clone(), candidates.clone())?
+        if claimed is Option.Some { .. } && secondary_on {
+            let j: u64 = 0u64
+            while j < candidates.len() {
+                let _ = try {
+                    SecondaryStorage.delete(secondary_verification_key(candidates[j].clone()))?
+                } catch {
+                    _ => fail secondary_storage_auth_error(),
+                }
+                j += 1u64
+            }
+        }
+        claimed
+    }
     match consumed {
         .None => VerificationClaim {
             row: Option.None,
@@ -1375,6 +1552,7 @@ pub fn claim_verification_with_config(
     sql.Db,
     VerificationHooks,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     let claim: VerificationClaim =
         claim_verification_with_config_result(config, identifier)?
@@ -1390,6 +1568,7 @@ pub fn consume_verification(identifier: str) -> Option<Verification> needs {
     sql.Db,
     VerificationHooks,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     consume_verification_with_config(Config.default(), identifier)?
 }
@@ -1434,9 +1613,38 @@ pub fn consume_state_verification_with_config(
     sql.Db,
     VerificationHooks,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     let stored_identifier: str =
         process_verification_identifier(config.clone(), identifier.clone())
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    if secondary_on && !config.verification.store_in_database {
+        let raw: Option<str> = try {
+            SecondaryStorage.get_and_delete(secondary_verification_key(stored_identifier))?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+        return match raw {
+            .Some(text) => match secondary_parse_verification(text) {
+                .Some(row) => {
+                    VerificationHooks.delete_after(VerificationEffect {
+                        hook: "verification.delete.after".clone(),
+                        row: row,
+                    })
+                    true
+                },
+                .None => true,
+            },
+            .None => false,
+        }
+    }
+    if secondary_on {
+        let _ = try {
+            SecondaryStorage.delete(secondary_verification_key(stored_identifier.clone()))?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+    }
     let attempt: Result<(bool, Vec<Verification>), AuthError> = try {
         let outcome: (bool, Vec<Verification>) =
             sql.tx(|mut tx: sql.Tx| -> (bool, Vec<Verification>) {
@@ -1521,6 +1729,7 @@ pub fn delete_verification_by_identifier_with_config(
     sql.Db,
     VerificationHooks,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     consume_state_verification_with_config(config, identifier)?
 }
@@ -1539,6 +1748,7 @@ pub fn restore_verification_with_config(
     VerificationCleanup,
     std.sys.Clock,
     std.sys.Random,
+    SecondaryStorage,
 } fails { AuthError } {
     let processed: str =
         process_verification_identifier(config.clone(), row.identifier.clone())

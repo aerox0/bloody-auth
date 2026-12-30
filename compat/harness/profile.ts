@@ -1355,6 +1355,12 @@ export type ProfileDynamicBaseURLConfig = {
   protocol?: "auto" | "http" | "https";
 };
 
+export type ProfileSecondaryStorageConfig = {
+  kind: "redis";
+  url: string;
+  keyPrefix?: string;
+};
+
 export type Profile = {
   id: string;
   proxyHost?: "127.0.0.1" | "localhost";
@@ -1363,6 +1369,7 @@ export type Profile = {
   schema: string;
   databaseCasing?: "camel" | "snake";
   dynamicBaseURL?: ProfileDynamicBaseURLConfig;
+  secondaryStorage?: ProfileSecondaryStorageConfig;
   keys: SyntheticKeys;
   options: ProfileOptions;
   delivery?: ProfileDeliveryConfig;
@@ -1433,6 +1440,7 @@ const PROFILE_KEYS = new Set([
   "schema",
   "databaseCasing",
   "dynamicBaseURL",
+  "secondaryStorage",
   "keys",
   "options",
   "delivery",
@@ -1484,6 +1492,7 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "schema",
   "databaseCasing",
   "dynamicBaseURL",
+  "secondaryStorage",
   "keys",
   "options",
   "delivery",
@@ -12867,6 +12876,17 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
               : {}),
             ...(profile.dynamicBaseURL.protocol !== undefined
               ? { protocol: profile.dynamicBaseURL.protocol }
+              : {}),
+          },
+        }
+      : {}),
+    ...(profile.secondaryStorage !== undefined
+      ? {
+          secondaryStorage: {
+            kind: profile.secondaryStorage.kind,
+            url: profile.secondaryStorage.url,
+            ...(profile.secondaryStorage.keyPrefix !== undefined
+              ? { keyPrefix: profile.secondaryStorage.keyPrefix }
               : {}),
           },
         }

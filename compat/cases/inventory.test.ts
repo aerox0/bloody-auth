@@ -384,7 +384,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(442);
+    expect(coveredNonCore).toHaveLength(451);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -632,8 +632,8 @@ describe("versioned contract inventory", () => {
     expect(
       x.rows.filter((row) => row.mode === "security-test").every((row) => row.status === "covered"),
     ).toBe(true);
-    expect(x.rows.filter((row) => row.status === "covered")).toHaveLength(475);
-    expect(x.rows.filter((row) => row.status === "withheld")).toHaveLength(369);
+    expect(x.rows.filter((row) => row.status === "covered")).toHaveLength(484);
+    expect(x.rows.filter((row) => row.status === "withheld")).toHaveLength(360);
     expect(x.rows.filter((row) => row.status === "uncovered")).toHaveLength(0);
   });
 
@@ -1222,8 +1222,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(475);
-    expect(matrix.summary.withheldRows).toBe(369);
+    expect(matrix.summary.coveredRows).toBe(484);
+    expect(matrix.summary.withheldRows).toBe(360);
     expect(matrix.summary.uncoveredRows).toBe(0);
     expect(
       matrix.summary.coveredRows +

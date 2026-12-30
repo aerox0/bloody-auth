@@ -54,6 +54,7 @@ pub struct Settings {
     pub ready_port: u16,
     pub pool: PoolSettings,
     pub database_url: str,
+    pub secondary_storage_url: Option<str> = .None,
     pub delivery: bloody_auth.DeliveryRuntime,
     pub oauth: bloody_auth.OAuthRuntime,
 }
@@ -630,8 +631,67 @@ priv fn parse_rate_limit_storage(text: str) -> bloody_auth.RateLimitStorage fail
         .Memory
     } else if text == "database" {
         .Database
+    } else if text == "secondary-storage" {
+        .SecondaryStorage
     } else {
         fail invalid_config("unknown rate_limit_storage")
+    }
+}
+
+@derive(Eq)
+priv struct ParsedSecondaryStorage {
+    pub settings: bloody_auth.SecondaryStorageSettings,
+    pub url: Option<str>,
+}
+
+priv fn parse_secondary_storage(
+    auth: toml.Value,
+    store_session_in_database: bool,
+    preserve_session_in_database: bool,
+) -> ParsedSecondaryStorage needs { std.sys.Env } fails { HostError } {
+    let defaults: bloody_auth.SecondaryStorageSettings =
+        bloody_auth.SecondaryStorageSettings.default()
+    match auth.get("secondary_storage") {
+        .None => ParsedSecondaryStorage {
+            settings: bloody_auth.SecondaryStorageSettings {
+                store_session_in_database: store_session_in_database,
+                preserve_session_in_database: preserve_session_in_database,
+                ..defaults
+            },
+            url: .None,
+        },
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "enabled".clone(),
+                "kind".clone(),
+                "url_env".clone(),
+                "key_prefix".clone(),
+            ], "auth.secondary_storage")?
+            let enabled: bool = opt_bool(table.clone(), "enabled", false)?
+            let kind: str = opt_str(table.clone(), "kind", "redis".clone())?
+            let url_env: str = opt_str(table.clone(), "url_env", "REDIS_URL".clone())?
+            let key_prefix: str = opt_str(
+                table,
+                "key_prefix",
+                bloody_auth.DEFAULT_SECONDARY_STORAGE_KEY_PREFIX.clone(),
+            )?
+            let url: Option<str> = if enabled && kind == "redis" {
+                let resolved: str = resolve_env_required(url_env, "missing_secondary_storage_url")?
+                .Some(resolved)
+            } else {
+                .None
+            }
+            ParsedSecondaryStorage {
+                settings: bloody_auth.SecondaryStorageSettings {
+                    enabled: enabled,
+                    kind: kind,
+                    key_prefix: key_prefix,
+                    store_session_in_database: store_session_in_database,
+                    preserve_session_in_database: preserve_session_in_database,
+                },
+                url: url,
+            }
+        },
     }
 }
 
@@ -8879,7 +8939,10 @@ pub fn load_settings(
         "session_fresh_age".clone(),
         "session_defer_refresh".clone(),
         "session_disable_refresh".clone(),
+        "session_store_in_database".clone(),
+        "session_preserve_in_database".clone(),
         "session_cache".clone(),
+        "secondary_storage".clone(),
         "cookies".clone(),
         "account".clone(),
         "user".clone(),
@@ -9203,7 +9266,17 @@ pub fn load_settings(
     let defer_session_refresh: bool =
         opt_bool(auth.clone(), "session_defer_refresh", false)?
     let disable_session_refresh: bool =
-        opt_bool(auth, "session_disable_refresh", false)?
+        opt_bool(auth.clone(), "session_disable_refresh", false)?
+    let session_store_in_database: bool =
+        opt_bool(auth.clone(), "session_store_in_database", false)?
+    let session_preserve_in_database: bool =
+        opt_bool(auth.clone(), "session_preserve_in_database", false)?
+    let parsed_secondary_storage: ParsedSecondaryStorage =
+        parse_secondary_storage(
+            auth,
+            session_store_in_database,
+            session_preserve_in_database,
+        )?
 
     let cookies: bloody_auth.CookieSettings = bloody_auth.CookieSettings {
         secret: keys.current.secret.clone(),
@@ -9313,6 +9386,7 @@ pub fn load_settings(
         base_url_allowed_hosts: base_url_allowed_hosts,
         base_url_fallback: base_url_fallback,
         base_url_protocol: base_url_protocol,
+        secondary_storage: parsed_secondary_storage.settings,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)
@@ -9363,6 +9437,7 @@ pub fn load_settings(
         ready_port: ready_port,
         pool: pool,
         database_url: database_url,
+        secondary_storage_url: parsed_secondary_storage.url,
         delivery: delivery_runtime,
         oauth: mut_oauth_runtime,
     }

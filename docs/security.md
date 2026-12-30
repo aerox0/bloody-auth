@@ -31,7 +31,7 @@ Every member of `workspace.blood` has a distinct deployment role and capability 
 
 ### Locked Runtime Dependencies (`package.lock`)
 
-All 11 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.28` monorepo tag at commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` with verified BLAKE3 content hashes:
+All 12 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.28` monorepo tag at commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` with verified BLAKE3 content hashes:
 
 | Locked Package | Path in `anomalyco/blood` | Pinned Ref / Commit | BLAKE3 Hash | Transitive Deps | Declared Capabilities |
 | --- | --- | --- | --- | --- | --- |
@@ -39,7 +39,8 @@ All 11 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.2
 | `html` | `pkg/html` | `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `blake3:7b441349...8d4404c` | none | none |
 | `http` | `pkg/http` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:f5ffc6d8...0bf827` | `html`, `schedule`, `tls`, `tls.io` | `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler` |
 | `pg` | `pkg/pg` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:9431fbcd...beaa37` | `crypto`, `tls`, `tls.io` | `.Clock`, `.Fs`, `.Net`, `.Random` |
-| `pool` | `pkg/pool` | `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `blake3:d694ee1b...9ee95dfc` | none | none |
+| `pool` | `pkg/pool` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:d694ee1b...9ee95dfc` | none | none |
+| `redis` | `pkg/redis` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:aa9b651f...2aba749` | `tls`, `tls.io` | `.Clock`, `.Fs`, `.Net`, `.Random` |
 | `schedule` | `pkg/schedule` | `c3b7430d145ebedb7248e0b92a86780d14c8c211` | `blake3:f100f2c5...2633b54` | none | `.Clock` |
 | `sql` | `pkg/sql` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:7efb306c...ab10f0` | none | `.Clock` |
 | `sql.pg` | `pkg/sql/pg` | `refs/tags/v0.0.28` (`c3b7430d...`) | `blake3:6650020f...e96709c5` | `crypto`, `pg`, `pool`, `sql`, `tls` | `.Clock`, `.Fs`, `.Net`, `.Random` |
@@ -55,8 +56,8 @@ All 11 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.2
 Package-level capability scopes:
 - `bloody_auth`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (direct deps: `http`, `sql`)
 - `bloody_auth_settings`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]` (direct deps: `bloody_auth`, `toml`)
-- `bloody_auth_server`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps: `bloody_auth`, `bloody_auth_settings`, `http`, `pg`, `sql`, `sql.pg`)
-- `bloody_auth_schema` / `bloody_auth_types` / `bloody_auth_admin` (`tools/package.blood`): `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps: `bloody_auth`, `bloody_auth_settings`, `pg`, `sql`, `sql.pg`)
+- `bloody_auth_server`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps via `bloody_auth_server_runtime`: `bloody_auth`, `bloody_auth_settings`, `http`, `pg`, `pool`, `redis`, `sql`, `sql.pg`)
+- `bloody_auth_schema` / `bloody_auth_types` / `bloody_auth_admin` (`tools/package.blood`): `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps: `bloody_auth`, `bloody_auth_settings`, `pg`, `redis`, `sql`, `sql.pg`)
 
 ---
 
@@ -87,7 +88,8 @@ Package-level capability scopes:
 - **Session & cookie protection:** HMAC-SHA-256 signed cookies, versioned `KeyRing` support (`BETTER_AUTH_SECRETS`), `A256CBC-HS512` JWE, `XChaCha20-Poly1305` sealed envelopes, and purpose-scoped OAuth/verification state.
 - **JOSE / OIDC / WebAuthn / SIWE / SAML:** Pure-Blood `EdDSA` (Ed25519), `ES256` (P-256), `ES512` (P-521), `PS256` (RSA-PSS), `RS256` (RSA PKCS#1 v1.5), WebAuthn attestation verification (unsupported vendor trust-anchor formats `tpm`/`android-key`/`android-safetynet`/`apple` fail closed), EIP-191/secp256k1 low-s recovery, and SAML XMLDSig/XML Encryption.
 - **Webhook raw-byte verification:** Stripe webhooks verify HMAC signatures strictly over raw wire bytes with timestamp tolerance before any JSON mutation or DB write.
-- **TLS & outbound verification:** Outbound HTTPS (`pg`/`sql.pg`, OAuth/OIDC/JWKS/CIMD/CAPTCHA/HIBP/delivery webhooks) uses Blood's `tls` / `tls.io` with certificate and hostname validation; private-IP SSRF protections fail closed unless explicitly overridden in test-only profiles.
+- **TLS & outbound verification:** Outbound HTTPS (`pg`/`sql.pg`, `redis` over `rediss://`, OAuth/OIDC/JWKS/CIMD/CAPTCHA/HIBP/delivery webhooks) uses Blood's `tls` / `tls.io` with certificate and hostname validation; private-IP SSRF protections fail closed unless explicitly overridden in test-only profiles.
+- **Secondary Storage DI (`SecondaryStorage` + pure-Blood `pkg/redis`):** Optional secondary storage (`src/storage/secondary.blood`) is modeled as a Blood DI service (`SecondaryStorage.None`, `SecondaryStorage.Memory`, or `bloody_auth_server_runtime.RedisSecondaryStorage` backed by pooled pure-Blood `pkg/redis`). `REDIS_URL` is resolved strictly from environment variables (`[auth.secondary_storage] url_env = "REDIS_URL"`), validated without leaking URLs or credentials, and uses ambient `tls.Tls` so `rediss://` automatically inherits AWS-LC TLS swaps.
 - **Pluggable `crypto.Crypto` and `tls.Tls` DI (Blood `0.0.28`):** Neither `bloody_auth` (`src/`) nor `bloody_auth_server_runtime` (`server_runtime/`) hardcodes `crypto.Unaudited` or `tls.Unaudited`—both thread `needs { crypto.Crypto, tls.Tls }` to the outermost entrypoint. Downstream developers can replace the unaudited stdlib providers with Blood's statically linked AWS-LC packages (`crypto.awslc` + `tls.awslc`) at `main()` with zero edits to `bloody-auth`:
   ```blood
   namespace my_auth_server
