@@ -228,9 +228,9 @@ await authClient.signUp.email({
 const { data: session } = await authClient.getSession();
 ```
 
-### 4. Optional AWS-LC Cryptography & TLS Swap
+### 4. Production Wiring: AWS-LC Swap, KDF Budget & Service Overrides
 
-Because `bloody_auth` threads `needs { crypto.Crypto, tls.Tls }` without hardcoding `crypto.Unaudited`/`tls.Unaudited`, downstream apps can opt into Blood's statically linked AWS-LC providers at `main()` with zero changes to `bloody_auth`:
+Because `bloody_auth` threads `needs { crypto.Crypto, tls.Tls }` without hardcoding `crypto.Unaudited`/`tls.Unaudited`, downstream apps can opt into Blood's statically linked AWS-LC providers at `main()` and override only the auth services they customize (such as email delivery or Redis secondary storage) in one inner `provide`:
 
 ```blood
 provide {
@@ -240,9 +240,23 @@ provide {
     crypto.awslc.Live,
     tls.awslc.Sys,
     tls.awslc.Live,
-    // ...
+    sql.pg.Pooled(pg_pool),
+    http.DnsLookup,
+    http.ClientFetch(http.ClientFetchConfig {
+        allow_http: false,
+        allow_private_ips: false,
+    }),
+    bloody_auth.DefaultsWithKdfBudget(4u64 * bloody_auth.PASSWORD_DERIVATION_MEMORY_BYTES),
 } {
-    // HTTP TLS 1.3 and PostgreSQL TLS 1.3 + SCRAM-SHA-256 now run on AWS-LC
+    // Override only the services you customize; all other defaults stay active
+    provide {
+        MySmtpEmailServices,
+        MyRedisSecondaryStorage(redis_pool),
+    } {
+        // HTTP TLS 1.3 and PostgreSQL TLS 1.3 + SCRAM-SHA-256 run on AWS-LC
+        let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+        // ...
+    }
 }
 ```
 
