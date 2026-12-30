@@ -116,12 +116,13 @@ pub const HIBP_DEFAULT_MESSAGE: str =
 pub const HIBP_SERVICE_UNAVAILABLE_MESSAGE: str =
     "Failed to check password. Please try again later."
 
-/// Explicit authority for durable authentication state. Only PostgreSQL is
-/// supported by the first fixture; secondary stores and unknown authorities
-/// are rejected before serving traffic.
+/// Explicit authority for durable authentication state. PostgreSQL and
+/// pure-Blood SQLite (`pkg/sql/sqlite`) are supported; secondary-only stores
+/// and unknown authorities are rejected before serving traffic.
 @derive(Copy, Eq)
 pub enum AuthorityKind {
     Postgres,
+    Sqlite,
     SecondaryStore,
     Unknown,
 }
@@ -135,6 +136,13 @@ pub struct Authority {
 pub fn Authority.postgres() -> Authority {
     Authority {
         kind: .Postgres,
+        secondary_store: .None,
+    }
+}
+
+pub fn Authority.sqlite() -> Authority {
+    Authority {
+        kind: .Sqlite,
         secondary_store: .None,
     }
 }
@@ -289,9 +297,11 @@ pub enum SessionCacheStrategy {
     Jwe,
 }
 
-/// Configured `cookieCache.refreshCache` value. PostgreSQL is always a
-/// stateful authority, so upstream disables stateless cache refresh at runtime
-/// with a warning; the parsed value is retained for validation/mapping only.
+/// Configured `cookieCache.refreshCache` mode matching Better Auth
+/// `session.cookieCache.refreshCache` (`false`, `true`, or `{ updateAge }`).
+/// When enabled, `GET /get-session` statelessly re-signs `session_data` and
+/// `session_token` cookies once `timeUntilExpiry < updateAge` while sensitive
+/// `Policy.Stored` routes continue to require authoritative database checks.
 @derive(Copy, Eq)
 pub enum SessionCacheRefresh {
     Disabled,
@@ -1513,6 +1523,7 @@ pub struct PasskeySettings {
     pub challenge_cookie_name: str,
     pub registration: PasskeyRegistrationSettings,
     pub authentication: PasskeyAuthenticationSettings,
+    pub attestation_trust_anchors: Vec<str> = Vec.new<str>(),
 }
 
 pub fn PasskeySettings.default() -> PasskeySettings {
@@ -4831,6 +4842,8 @@ pub struct Config {
     pub base_url_fallback: str = "",
     pub base_url_protocol: str = "",
     pub secondary_storage: SecondaryStorageSettings = SecondaryStorageSettings.default(),
+    pub logger: LoggerSettings = LoggerSettings.default(),
+    pub background_tasks: BackgroundTaskSettings = BackgroundTaskSettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -4979,7 +4992,7 @@ priv fn unsupported_authority() -> AuthError {
         .Unsupported,
         503u16,
         "unsupported_authority",
-        "only explicit PostgreSQL authority is supported",
+        "only PostgreSQL and SQLite authorities are supported",
     )
 }
 
@@ -9681,9 +9694,8 @@ priv fn validate_api_key_configuration(configuration: ApiKeyConfiguration) -> ()
             fail invalid_config()
         },
     }
-    if !(configuration.storage is ApiKeyStorageMode.Database)
-        || configuration.fallback_to_database
-        || configuration.defer_updates
+    if configuration.fallback_to_database
+        && !(configuration.storage is ApiKeyStorageMode.SecondaryStorage)
     {
         fail invalid_config()
     }
@@ -9728,6 +9740,11 @@ priv fn validate_api_key(config: Config) -> () fails { AuthError } {
                 seen_ids.push(id)
             },
             .None => (),
+        }
+        if (configuration.storage is ApiKeyStorageMode.SecondaryStorage)
+            && !config.secondary_storage.enabled
+        {
+            fail invalid_config()
         }
         validate_api_key_configuration(configuration)?
     }
@@ -11274,7 +11291,8 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     if config.cookies.secret != config.keys.current.secret {
         fail invalid_config()
     }
-    if !(config.authority.kind is AuthorityKind.Postgres)
+    if (!(config.authority.kind is AuthorityKind.Postgres)
+        && !(config.authority.kind is AuthorityKind.Sqlite))
         || config.authority.secondary_store is Option.Some { .. }
     {
         fail unsupported_authority()
@@ -11285,6 +11303,11 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     }
     validate_limits(config.limits)?
     validate_secondary_storage(config.clone())?
+    if config.background_tasks.max_pending == 0u64
+        || config.background_tasks.max_pending > MAX_BACKGROUND_MAX_PENDING
+    {
+        fail invalid_config()
+    }
     validate_request_policy(config.clone())?
     validate_verification(config.clone())?
     validate_verification_hooks(config.verification_hooks.clone())?

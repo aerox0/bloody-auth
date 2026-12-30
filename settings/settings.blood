@@ -293,12 +293,56 @@ priv fn parse_port(value: u64, label: str) -> u16 fails { HostError } {
 priv fn parse_authority(text: str) -> bloody_auth.Authority fails { HostError } {
     if text == "postgres" {
         bloody_auth.Authority.postgres()
+    } else if text == "sqlite" {
+        bloody_auth.Authority.sqlite()
     } else {
         fail HostError.new(
             "unsupported_authority",
-            "only explicit PostgreSQL authority is supported",
+            "only PostgreSQL and SQLite authorities are supported",
         )
     }
+}
+
+/// Parse a SQLite database URL (`:memory:`, `sqlite://:memory:`, `sqlite::memory:`,
+/// `sqlite:///abs/path.db`, `sqlite://rel/path.db`, or `file:/path.db`).
+/// Returns `Ok(None)` for `:memory:` and `Ok(Some(path))` for file-backed SQLite.
+pub fn parse_sqlite_path(url: str) -> Result<Option<str>, HostError> {
+    let trimmed: str = url.trim()
+    if trimmed.is_empty() {
+        return Result.Err(HostError.new("invalid_database_url", "invalid database URL"))
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len {
+        let b: u8 = trimmed.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return Result.Err(HostError.new("invalid_database_url", "invalid database URL"))
+        }
+        i += 1u64
+    }
+    if trimmed == ":memory:"
+        || trimmed == "sqlite://:memory:"
+        || trimmed == "sqlite::memory:"
+    {
+        return Result.Ok(Option.None)
+    }
+    let path: str = if trimmed.starts_with("sqlite://".clone()) {
+        trimmed[9u64..trimmed.len].clone()
+    } else if trimmed.starts_with("sqlite:".clone()) {
+        trimmed[7u64..trimmed.len].clone()
+    } else if trimmed.starts_with("file:".clone()) {
+        trimmed[5u64..trimmed.len].clone()
+    } else if trimmed.contains("://".clone()) {
+        return Result.Err(HostError.new("invalid_database_url", "invalid database URL"))
+    } else {
+        trimmed.clone()
+    }
+    if path.is_empty() {
+        return Result.Err(HostError.new("invalid_database_url", "invalid database URL"))
+    }
+    if path == ":memory:" {
+        return Result.Ok(Option.None)
+    }
+    Result.Ok(Option.Some(path))
 }
 
 priv fn parse_id_generation(text: str) -> bloody_auth.IdGeneration fails { HostError } {
@@ -635,6 +679,68 @@ priv fn parse_rate_limit_storage(text: str) -> bloody_auth.RateLimitStorage fail
         .SecondaryStorage
     } else {
         fail invalid_config("unknown rate_limit_storage")
+    }
+}
+
+priv fn parse_logger(auth: toml.Value) -> bloody_auth.LoggerSettings fails { HostError } {
+    let defaults: bloody_auth.LoggerSettings = bloody_auth.LoggerSettings.default()
+    match auth.get("logger") {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "disabled".clone(),
+                "level".clone(),
+                "disable_colors".clone(),
+            ], "auth.logger")?
+            let disabled: bool = opt_bool(table.clone(), "disabled", defaults.disabled)?
+            let disable_colors: bool = opt_bool(table.clone(), "disable_colors", defaults.disable_colors)?
+            let level_str: str = opt_str(table, "level", "warn".clone())?
+            let level: bloody_auth.LogLevel = if level_str == "debug" {
+                .Debug
+            } else if level_str == "info" {
+                .Info
+            } else if level_str == "warn" {
+                .Warn
+            } else if level_str == "error" {
+                .Error
+            } else {
+                fail invalid_config("auth.logger.level must be debug, info, warn, or error")
+            }
+            bloody_auth.LoggerSettings {
+                disabled: disabled,
+                level: level,
+                disable_colors: disable_colors,
+            }
+        },
+    }
+}
+
+priv fn parse_background_tasks(auth: toml.Value) -> bloody_auth.BackgroundTaskSettings fails { HostError } {
+    let defaults: bloody_auth.BackgroundTaskSettings = bloody_auth.BackgroundTaskSettings.default()
+    match auth.get("background_tasks") {
+        .None => defaults,
+        .Some(table) => {
+            check_keys(table.clone(), [
+                "mode".clone(),
+                "max_pending".clone(),
+            ], "auth.background_tasks")?
+            let mode_str: str = opt_str(table.clone(), "mode", "inline".clone())?
+            let mode: bloody_auth.BackgroundTaskMode = if mode_str == "inline" {
+                .Inline
+            } else if mode_str == "scoped" {
+                .Scoped
+            } else {
+                fail invalid_config("auth.background_tasks.mode must be inline or scoped")
+            }
+            let max_pending: u64 = opt_u64(table, "max_pending", defaults.max_pending)?
+            if max_pending == 0u64 || max_pending > bloody_auth.MAX_BACKGROUND_MAX_PENDING {
+                fail invalid_config("auth.background_tasks.max_pending out of bounds")
+            }
+            bloody_auth.BackgroundTaskSettings {
+                mode: mode,
+                max_pending: max_pending,
+            }
+        },
     }
 }
 
@@ -5609,6 +5715,7 @@ priv fn parse_passkey(
                 "resolve_user_json".clone(),
                 "after_verification_json".clone(),
                 "authentication_after_verification_fail".clone(),
+                "attestation_trust_anchors".clone(),
             ], "auth.passkey")?
             let has_origin: bool = table.get("origin") is Option.Some { .. }
             let has_origins: bool = table.get("origins") is Option.Some { .. }
@@ -5709,6 +5816,11 @@ priv fn parse_passkey(
                     table.clone(),
                     "cookie_name",
                     defaults.challenge_cookie_name.clone(),
+                )?,
+                attestation_trust_anchors: opt_str_array(
+                    table.clone(),
+                    "attestation_trust_anchors",
+                    Vec.new<str>(),
                 )?,
                 registration: bloody_auth.PasskeyRegistrationSettings {
                     supported_algorithm_ids: parse_passkey_algorithm_ids(table.clone())?,
@@ -8943,6 +9055,8 @@ pub fn load_settings(
         "session_preserve_in_database".clone(),
         "session_cache".clone(),
         "secondary_storage".clone(),
+        "logger".clone(),
+        "background_tasks".clone(),
         "cookies".clone(),
         "account".clone(),
         "user".clone(),
@@ -9387,6 +9501,8 @@ pub fn load_settings(
         base_url_fallback: base_url_fallback,
         base_url_protocol: base_url_protocol,
         secondary_storage: parsed_secondary_storage.settings,
+        logger: parse_logger(auth.clone())?,
+        background_tasks: parse_background_tasks(auth.clone())?,
     }
     let config: bloody_auth.Config =
         bloody_auth.Config.with_session_expires_in(base_config, session_expires_in)

@@ -365,7 +365,7 @@ priv fn insert_verification_in_tx(
         .None => {
             let id_col: str = verification_col(config.clone(), "id".clone(), "id".clone())
             let returning_sql: str =
-                "${statement} RETURNING ${quote_ident(id_col)}::text AS \"id\""
+                "${statement} RETURNING ${sql_as_text(quote_ident(id_col))} AS \"id\""
             let result: Result<Option<IdRow>, sql.Error> = try {
                 Result.Ok(sql.returning_opt<IdRow>(returning_sql, params.view_of())?)
             } catch {
@@ -426,7 +426,18 @@ pub fn save_verification_with_config(
                 Option.Some(base_row.id.clone())
             }
         },
-        .Uuid | .Serial => {
+        .Uuid => {
+            if base_row.id.trim().is_empty() {
+                if !store_in_db || db_is_sqlite() {
+                    Option.Some(new_uuid_id()?)
+                } else {
+                    Option.None
+                }
+            } else {
+                Option.Some(base_row.id.clone())
+            }
+        },
+        .Serial => {
             if base_row.id.trim().is_empty() {
                 if !store_in_db {
                     Option.Some(new_text_id()?)
@@ -613,11 +624,11 @@ priv fn select_expired_verifications(
             )?
             params.push(bind)
             params.push(sql.text(now_iso.clone()))
-            statement = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(expires_col)} < CAST(? AS timestamptz) ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
+            statement = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(expires_col)} < ${sql_ts_param()} ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
         },
         .None => {
             params.push(sql.text(now_iso.clone()))
-            statement = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(expires_col)} < CAST(? AS timestamptz) ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
+            statement = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(expires_col)} < ${sql_ts_param()} ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
         },
     }
     let result: Result<Vec<Verification>, sql.Error> = try {
@@ -653,11 +664,11 @@ priv fn delete_verifications_by_scope(
             )?
             params.push(bind)
             params.push(sql.text(now_iso.clone()))
-            statement = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(expires_col)} < CAST(? AS timestamptz)"
+            statement = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(expires_col)} < ${sql_ts_param()}"
         },
         .None => {
             params.push(sql.text(now_iso.clone()))
-            statement = "DELETE FROM ${table} WHERE ${quote_ident(expires_col)} < CAST(? AS timestamptz)"
+            statement = "DELETE FROM ${table} WHERE ${quote_ident(expires_col)} < ${sql_ts_param()}"
         },
     }
     let result: Result<i64, sql.Error> = try {
@@ -702,7 +713,8 @@ priv fn select_verification_rows_upto(
         "id".clone(),
         id.clone(),
     )?
-    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND (${quote_ident(created_col)} < CAST(? AS timestamptz) OR (${quote_ident(created_col)} = CAST(? AS timestamptz) AND ${quote_ident(id_col)} <= ?)) ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
+    let ts_param: str = sql_ts_param()
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND (${quote_ident(created_col)} < ${ts_param.clone()} OR (${quote_ident(created_col)} = ${ts_param} AND ${quote_ident(id_col)} <= ?)) ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC"
     let result: Result<Vec<Verification>, sql.Error> = try {
         Result.Ok(sql.query_as<Verification>(
             statement,
@@ -746,7 +758,8 @@ priv fn delete_verifications_by_identifier_upto(
         "id".clone(),
         id.clone(),
     )?
-    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND (${quote_ident(created_col)} < CAST(? AS timestamptz) OR (${quote_ident(created_col)} = CAST(? AS timestamptz) AND ${quote_ident(id_col)} <= ?))"
+    let ts_param: str = sql_ts_param()
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND (${quote_ident(created_col)} < ${ts_param.clone()} OR (${quote_ident(created_col)} = ${ts_param} AND ${quote_ident(id_col)} <= ?))"
     let result: Result<i64, sql.Error> = try {
         Result.Ok(sql.exec(
             statement,
@@ -1065,7 +1078,8 @@ priv fn delete_stale_verification_siblings(
         "id".clone(),
         latest.id.clone(),
     )?
-    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(id_col)} <> ? AND (${quote_ident(created_col)} < CAST(? AS timestamptz) OR (${quote_ident(created_col)} = CAST(? AS timestamptz) AND ${quote_ident(id_col)} < ?))"
+    let ts_param: str = sql_ts_param()
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(identifier_col)} = ? AND ${quote_ident(id_col)} <> ? AND (${quote_ident(created_col)} < ${ts_param.clone()} OR (${quote_ident(created_col)} = ${ts_param} AND ${quote_ident(id_col)} < ?))"
     let result: Result<i64, sql.Error> = try {
         Result.Ok(sql.exec(
             statement,
@@ -1283,13 +1297,15 @@ pub fn reserve_verification_with_config(
                 provide { sql.InTx(tx.id()) } {
                     let lock_key: str =
                         "bloody_auth_verification_reservation:${config.schema_name}:${stored_identifier}"
-                    let _: VerificationLockRow = sql.query_one<VerificationLockRow>(
-                        "SELECT true AS ok FROM (SELECT pg_advisory_xact_lock(hashtext(?)::bigint)) AS lock",
-                        [sql.text(lock_key)],
-                    )?
+                    if !db_is_sqlite() {
+                        let _: VerificationLockRow = sql.query_one<VerificationLockRow>(
+                            "SELECT true AS ok FROM (SELECT pg_advisory_xact_lock(hashtext(?)::bigint)) AS lock",
+                            [sql.text(lock_key)],
+                        )?
+                    }
                     let existing: Option<VerificationProbeRow> =
                         sql.query_opt<VerificationProbeRow>(
-                            "SELECT 1::bigint AS present FROM ${table} WHERE ${quote_ident(identifier_col)} = ? LIMIT 1",
+                            "SELECT ${sql_one_bigint()} AS present FROM ${table} WHERE ${quote_ident(identifier_col)} = ? LIMIT 1",
                             [sql.text(stored_identifier.clone())],
                         )?
                     if existing is Option.Some { .. } {
@@ -1590,7 +1606,7 @@ priv fn select_verification_rows_for_update(
         "identifier".clone(),
         stored_identifier.clone(),
     )?
-    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC FOR UPDATE"
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(identifier_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC${sql_for_update()}"
     let result: Result<Vec<Verification>, sql.Error> = try {
         Result.Ok(sql.query_as<Verification>(statement, [bind])?)
     } catch {

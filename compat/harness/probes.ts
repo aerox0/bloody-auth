@@ -14,7 +14,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -343,7 +343,9 @@ async function buildProbe(
         stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,
-          BLOOD_JOBS: process.env.BLOOD_JOBS ?? "1",
+          BLOOD_JOBS:
+            process.env.BLOOD_JOBS ??
+            String(Math.min(4, Math.max(2, availableParallelism()))),
           BLOOD_NO_VERDICT_CACHE:
             process.env.BLOOD_NO_VERDICT_CACHE ?? "1",
         },
@@ -528,6 +530,7 @@ const AWSLC_CONSUMER_WORKSPACE = `Workspace {
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
 `;
@@ -649,7 +652,9 @@ async function runBloodSubprocess(
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
-        BLOOD_JOBS: process.env.BLOOD_JOBS ?? "1",
+        BLOOD_JOBS:
+          process.env.BLOOD_JOBS ??
+          String(Math.min(4, Math.max(2, availableParallelism()))),
         BLOOD_NO_VERDICT_CACHE: process.env.BLOOD_NO_VERDICT_CACHE ?? "1",
       },
     });

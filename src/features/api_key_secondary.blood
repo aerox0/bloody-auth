@@ -1,0 +1,652 @@
+namespace bloody_auth
+
+// Secondary-storage adapter for the `api-key` plugin matching pinned Better Auth
+// v1.7.31 `packages/api-key/src/adapter.ts`:
+//   - `api-key:<hashedKey>`
+//   - `api-key:by-id:<id>`
+//   - `api-key:by-ref:<referenceId>` (JSON array of ApiKey records)
+// Supports pure secondary-storage mode (`storage: "secondary-storage"`),
+// dual write-through + read-through cache (`fallbackToDatabase: true`), and
+// deferred usage writes (`deferUpdates: true`).
+
+pub fn api_key_uses_database(config: Config) -> bool {
+    if !config.features.api_key {
+        return false
+    }
+    if config.api_key.configurations.is_empty() {
+        return true
+    }
+    for cfg in config.api_key.configurations.clone() {
+        if (cfg.storage is ApiKeyStorageMode.Database) || cfg.fallback_to_database {
+            return true
+        }
+    }
+    false
+}
+
+pub fn api_key_any_secondary(config: Config) -> bool needs { SecondaryStorage } {
+    if !config.features.api_key || !secondary_storage_active(config.clone()) {
+        return false
+    }
+    for cfg in config.api_key.configurations.clone() {
+        if cfg.storage is ApiKeyStorageMode.SecondaryStorage {
+            return true
+        }
+    }
+    false
+}
+
+pub fn api_key_row_config(config: Config, config_id: str) -> ApiKeyConfiguration {
+    match api_key_resolve_configuration(config, Option.Some(config_id.clone())) {
+        .Ok(cfg) => cfg,
+        .Err(_) => ApiKeyConfiguration.default(),
+    }
+}
+
+priv fn api_key_sec_key_by_hash(hashed_key: str) -> str {
+    "api-key:${hashed_key}".clone()
+}
+
+priv fn api_key_sec_key_by_id(id: str) -> str {
+    "api-key:by-id:${id}".clone()
+}
+
+priv fn api_key_sec_key_by_ref(reference_id: str) -> str {
+    "api-key:by-ref:${reference_id}".clone()
+}
+
+pub fn api_key_secondary_ttl(row: ApiKeyRow) -> Option<u64> needs { std.sys.Clock } {
+    match row.expires_at.clone() {
+        .Some(expires) => {
+            let expires_ms: i64 = match api_key_timestamp_ms(expires) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+            let diff_secs: i64 = (expires_ms - now_ms) / 1000i64
+            if diff_secs > 0i64 {
+                Option.Some(diff_secs.to_u64())
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn api_key_secondary_serialize(row: ApiKeyRow) -> str {
+    let out: str = "{"
+    let mut_first: bool = true
+    mut_first = json_object_entry(mut out, mut_first, "id".clone(), json_quote(row.id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "configId".clone(), json_quote(row.config_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "name".clone(), api_key_json_opt_str(row.name.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "start".clone(), api_key_json_opt_str(row.start.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "referenceId".clone(), json_quote(row.reference_id.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "prefix".clone(), api_key_json_opt_str(row.prefix.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "key".clone(), json_quote(row.key.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "refillInterval".clone(), api_key_json_opt_i64(row.refill_interval.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "refillAmount".clone(), api_key_json_opt_i64(row.refill_amount.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "lastRefillAt".clone(), api_key_opt_date_json(row.last_refill_at.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "enabled".clone(), api_key_json_opt_bool(row.enabled.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "rateLimitEnabled".clone(), api_key_json_opt_bool(row.rate_limit_enabled.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "rateLimitTimeWindow".clone(), api_key_json_opt_i64(row.rate_limit_time_window.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "rateLimitMax".clone(), api_key_json_opt_i64(row.rate_limit_max.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "requestCount".clone(), api_key_json_opt_i64(row.request_count.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "remaining".clone(), api_key_json_opt_i64(row.remaining.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "lastRequest".clone(), api_key_opt_date_json(row.last_request.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "expiresAt".clone(), api_key_opt_date_json(row.expires_at.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "createdAt".clone(), json_quote(normalize_iso_millis(row.created_at.clone())))
+    mut_first = json_object_entry(mut out, mut_first, "updatedAt".clone(), json_quote(normalize_iso_millis(row.updated_at.clone())))
+    mut_first = json_object_entry(mut out, mut_first, "permissions".clone(), api_key_json_opt_str(row.permissions.clone()))
+    mut_first = json_object_entry(mut out, mut_first, "metadata".clone(), api_key_json_opt_str(row.metadata.clone()))
+    let _ = mut_first
+    out.push("}")
+    out
+}
+
+priv fn api_key_sec_obj_field(
+    keys: [str],
+    values: [std.json.Value],
+    name: str,
+) -> Option<std.json.Value> {
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        if keys[i] == name {
+            return Option.Some(values[i].clone())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn api_key_sec_opt_str(
+    keys: [str],
+    values: [std.json.Value],
+    name: str,
+) -> Option<str> {
+    match api_key_sec_obj_field(keys, values, name) {
+        .Some(.Str { value }) => Option.Some(value),
+        .Some(.Null) | .None => Option.None,
+        .Some(other) => Option.Some(other.encode()),
+    }
+}
+
+priv fn api_key_sec_opt_i64(
+    keys: [str],
+    values: [std.json.Value],
+    name: str,
+) -> Option<i64> {
+    match api_key_sec_obj_field(keys, values, name) {
+        .Some(val) => api_key_number_value(val),
+        .None => Option.None,
+    }
+}
+
+priv fn api_key_sec_opt_bool(
+    keys: [str],
+    values: [std.json.Value],
+    name: str,
+) -> Option<bool> {
+    match api_key_sec_obj_field(keys, values, name) {
+        .Some(.Bool { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+pub fn api_key_secondary_from_json_value(value: std.json.Value) -> Option<ApiKeyRow> {
+    match value {
+        .Object { keys, values } => {
+            let kv: [str] = keys.view_of()
+            let vv: [std.json.Value] = values.view_of()
+            let id: str = match api_key_sec_opt_str(kv, vv, "id".clone()) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let key: str = match api_key_sec_opt_str(kv, vv, "key".clone()) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let ref_id: str = match api_key_sec_opt_str(kv, vv, "referenceId".clone()) {
+                .Some(v) => v,
+                .None => match api_key_sec_opt_str(kv, vv, "userId".clone()) {
+                    .Some(v) => v,
+                    .None => return Option.None,
+                },
+            }
+            let config_id: str = api_key_sec_opt_str(kv, vv, "configId".clone()) ?? "default".clone()
+            let created_at: str = api_key_sec_opt_str(kv, vv, "createdAt".clone()) ?? "1970-01-01T00:00:00.000Z".clone()
+            let updated_at: str = api_key_sec_opt_str(kv, vv, "updatedAt".clone()) ?? created_at.clone()
+            let metadata: Option<str> = match api_key_sec_obj_field(kv, vv, "metadata".clone()) {
+                .Some(.Str { value: s }) => Option.Some(s),
+                .Some(.Null) | .None => Option.None,
+                .Some(other) => Option.Some(other.encode()),
+            }
+            let permissions: Option<str> = match api_key_sec_obj_field(kv, vv, "permissions".clone()) {
+                .Some(.Str { value: s }) => Option.Some(s),
+                .Some(.Null) | .None => Option.None,
+                .Some(other) => Option.Some(other.encode()),
+            }
+            Option.Some(ApiKeyRow {
+                id: id,
+                config_id: config_id,
+                name: api_key_sec_opt_str(kv, vv, "name".clone()),
+                start: api_key_sec_opt_str(kv, vv, "start".clone()),
+                reference_id: ref_id,
+                prefix: api_key_sec_opt_str(kv, vv, "prefix".clone()),
+                key: key,
+                refill_interval: api_key_sec_opt_i64(kv, vv, "refillInterval".clone()),
+                refill_amount: api_key_sec_opt_i64(kv, vv, "refillAmount".clone()),
+                last_refill_at: api_key_sec_opt_str(kv, vv, "lastRefillAt".clone()),
+                enabled: api_key_sec_opt_bool(kv, vv, "enabled".clone()),
+                rate_limit_enabled: api_key_sec_opt_bool(kv, vv, "rateLimitEnabled".clone()),
+                rate_limit_time_window: api_key_sec_opt_i64(kv, vv, "rateLimitTimeWindow".clone()),
+                rate_limit_max: api_key_sec_opt_i64(kv, vv, "rateLimitMax".clone()),
+                request_count: api_key_sec_opt_i64(kv, vv, "requestCount".clone()),
+                remaining: api_key_sec_opt_i64(kv, vv, "remaining".clone()),
+                last_request: api_key_sec_opt_str(kv, vv, "lastRequest".clone()),
+                expires_at: api_key_sec_opt_str(kv, vv, "expiresAt".clone()),
+                created_at: created_at,
+                updated_at: updated_at,
+                permissions: permissions,
+                metadata: metadata,
+            })
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn api_key_secondary_deserialize(text: str) -> Option<ApiKeyRow> {
+    let parsed: std.json.Value = match api_key_parse_json(text) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    api_key_secondary_from_json_value(parsed)
+}
+
+pub fn api_key_secondary_serialize_list(rows: [ApiKeyRow]) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(api_key_secondary_serialize(rows[i].clone()))
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn api_key_secondary_deserialize_list(text: str) -> Option<Vec<ApiKeyRow>> {
+    let parsed: std.json.Value = match api_key_parse_json(text) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match parsed {
+        .List { items } => {
+            let out: Vec<ApiKeyRow> = Vec.with_capacity<ApiKeyRow>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                match api_key_secondary_from_json_value(items[i].clone()) {
+                    .Some(row) => out.push(row),
+                    .None => (),
+                }
+                i += 1u64
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn api_key_sec_get(key: str) -> Option<str> needs { SecondaryStorage } fails { AuthError } {
+    try {
+        SecondaryStorage.get(key)?
+    } catch {
+        _ => fail api_key_storage_error(),
+    }
+}
+
+priv fn api_key_sec_set(
+    key: str,
+    value: str,
+    ttl: Option<u64>,
+) -> () needs { SecondaryStorage } fails { AuthError } {
+    try {
+        SecondaryStorage.set(key, value, ttl)?
+    } catch {
+        _ => fail api_key_storage_error(),
+    }
+}
+
+priv fn api_key_sec_delete(key: str) -> () needs { SecondaryStorage } fails { AuthError } {
+    try {
+        SecondaryStorage.delete(key)?
+    } catch {
+        _ => fail api_key_storage_error(),
+    }
+}
+
+pub fn api_key_secondary_find_by_key(
+    hashed_key: str,
+) -> Option<ApiKeyRow> needs { SecondaryStorage } fails { AuthError } {
+    let raw: Option<str> = api_key_sec_get(api_key_sec_key_by_hash(hashed_key))?
+    match raw {
+        .Some(text) => api_key_secondary_deserialize(text),
+        .None => Option.None,
+    }
+}
+
+pub fn api_key_secondary_find_by_id(
+    id: str,
+) -> Option<ApiKeyRow> needs { SecondaryStorage } fails { AuthError } {
+    let raw: Option<str> = api_key_sec_get(api_key_sec_key_by_id(id))?
+    match raw {
+        .Some(text) => api_key_secondary_deserialize(text),
+        .None => Option.None,
+    }
+}
+
+pub fn api_key_secondary_list_by_ref(
+    reference_id: str,
+) -> Option<Vec<ApiKeyRow>> needs { SecondaryStorage } fails { AuthError } {
+    let raw: Option<str> = api_key_sec_get(api_key_sec_key_by_ref(reference_id))?
+    match raw {
+        .Some(text) => api_key_secondary_deserialize_list(text),
+        .None => Option.None,
+    }
+}
+
+pub fn api_key_secondary_cache_ref_list(
+    reference_id: str,
+    rows: [ApiKeyRow],
+) -> () needs { SecondaryStorage } fails { AuthError } {
+    api_key_sec_set(
+        api_key_sec_key_by_ref(reference_id),
+        api_key_secondary_serialize_list(rows),
+        Option.None,
+    )?
+}
+
+pub fn api_key_secondary_put(
+    row: ApiKeyRow,
+    update_ref_list: bool,
+    invalidate_ref_list: bool,
+) -> () needs { SecondaryStorage, std.sys.Clock } fails { AuthError } {
+    let serialized: str = api_key_secondary_serialize(row.clone())
+    let ttl: Option<u64> = api_key_secondary_ttl(row.clone())
+    api_key_sec_set(api_key_sec_key_by_hash(row.key.clone()), serialized.clone(), ttl)?
+    api_key_sec_set(api_key_sec_key_by_id(row.id.clone()), serialized, ttl)?
+    if invalidate_ref_list {
+        api_key_sec_delete(api_key_sec_key_by_ref(row.reference_id.clone()))?
+    } else if update_ref_list {
+        let existing: Vec<ApiKeyRow> =
+            api_key_secondary_list_by_ref(row.reference_id.clone())? ?? Vec.new<ApiKeyRow>()
+        let updated: Vec<ApiKeyRow> = Vec.with_capacity<ApiKeyRow>(existing.len() + 1u64)
+        let mut_replaced: bool = false
+        for item in existing {
+            if item.id == row.id {
+                updated.push(row.clone())
+                mut_replaced = true
+            } else {
+                updated.push(item.clone())
+            }
+        }
+        if !mut_replaced {
+            updated.push(row.clone())
+        }
+        api_key_sec_set(
+            api_key_sec_key_by_ref(row.reference_id.clone()),
+            api_key_secondary_serialize_list(updated.view_of()),
+            Option.None,
+        )?
+    }
+}
+
+pub fn api_key_secondary_delete(
+    row: ApiKeyRow,
+    update_ref_list: bool,
+    invalidate_ref_list: bool,
+) -> () needs { SecondaryStorage } fails { AuthError } {
+    api_key_sec_delete(api_key_sec_key_by_hash(row.key.clone()))?
+    api_key_sec_delete(api_key_sec_key_by_id(row.id.clone()))?
+    if invalidate_ref_list {
+        api_key_sec_delete(api_key_sec_key_by_ref(row.reference_id.clone()))?
+    } else if update_ref_list {
+        match api_key_secondary_list_by_ref(row.reference_id.clone())? {
+            .Some(existing) => {
+                let remaining: Vec<ApiKeyRow> = Vec.new<ApiKeyRow>()
+                for item in existing {
+                    if item.id != row.id {
+                        remaining.push(item.clone())
+                    }
+                }
+                if remaining.is_empty() {
+                    api_key_sec_delete(api_key_sec_key_by_ref(row.reference_id.clone()))?
+                } else {
+                    api_key_sec_set(
+                        api_key_sec_key_by_ref(row.reference_id.clone()),
+                        api_key_secondary_serialize_list(remaining.view_of()),
+                        Option.None,
+                    )?
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn api_key_secondary_apply_patch(
+    row: ApiKeyRow,
+    update_json: str,
+) -> ApiKeyRow fails { AuthError } {
+    let parsed: std.json.Value = match api_key_parse_json(update_json) {
+        .Some(v) => v,
+        .None => fail api_key_storage_error(),
+    }
+    let (keys, values) = match parsed {
+        .Object { keys, values } => (keys, values),
+        _ => fail api_key_storage_error(),
+    }
+    let kv: [str] = keys.view_of()
+    let vv: [std.json.Value] = values.view_of()
+    let mut_out: ApiKeyRow = row.clone()
+    match api_key_sec_obj_field(kv, vv, "name".clone()) {
+        .Some(.Str { value }) => mut_out = ApiKeyRow { name: Option.Some(value), ..mut_out },
+        .Some(.Null) => mut_out = ApiKeyRow { name: Option.None, ..mut_out },
+        _ => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "enabled".clone()) {
+        .Some(.Bool { value }) => mut_out = ApiKeyRow { enabled: Option.Some(value), ..mut_out },
+        .Some(.Null) => mut_out = ApiKeyRow { enabled: Option.None, ..mut_out },
+        _ => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "remaining".clone()) {
+        .Some(.Null) => mut_out = ApiKeyRow { remaining: Option.None, ..mut_out },
+        .Some(val) => match api_key_number_value(val) {
+            .Some(n) => mut_out = ApiKeyRow { remaining: Option.Some(n), ..mut_out },
+            .None => (),
+        },
+        .None => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "refillAmount".clone()) {
+        .Some(.Null) => mut_out = ApiKeyRow { refill_amount: Option.None, ..mut_out },
+        .Some(val) => match api_key_number_value(val) {
+            .Some(n) => mut_out = ApiKeyRow { refill_amount: Option.Some(n), ..mut_out },
+            .None => (),
+        },
+        .None => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "refillInterval".clone()) {
+        .Some(.Null) => mut_out = ApiKeyRow { refill_interval: Option.None, ..mut_out },
+        .Some(val) => match api_key_number_value(val) {
+            .Some(n) => mut_out = ApiKeyRow { refill_interval: Option.Some(n), ..mut_out },
+            .None => (),
+        },
+        .None => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "lastRefillAt".clone()) {
+        .Some(.Str { value }) => mut_out = ApiKeyRow { last_refill_at: Option.Some(value), ..mut_out },
+        .Some(.Null) => mut_out = ApiKeyRow { last_refill_at: Option.None, ..mut_out },
+        _ => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "rateLimitEnabled".clone()) {
+        .Some(.Bool { value }) => mut_out = ApiKeyRow { rate_limit_enabled: Option.Some(value), ..mut_out },
+        .Some(.Null) => mut_out = ApiKeyRow { rate_limit_enabled: Option.None, ..mut_out },
+        _ => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "rateLimitTimeWindow".clone()) {
+        .Some(.Null) => mut_out = ApiKeyRow { rate_limit_time_window: Option.None, ..mut_out },
+        .Some(val) => match api_key_number_value(val) {
+            .Some(n) => mut_out = ApiKeyRow { rate_limit_time_window: Option.Some(n), ..mut_out },
+            .None => (),
+        },
+        .None => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "rateLimitMax".clone()) {
+        .Some(.Null) => mut_out = ApiKeyRow { rate_limit_max: Option.None, ..mut_out },
+        .Some(val) => match api_key_number_value(val) {
+            .Some(n) => mut_out = ApiKeyRow { rate_limit_max: Option.Some(n), ..mut_out },
+            .None => (),
+        },
+        .None => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "expiresAt".clone()) {
+        .Some(.Str { value }) => mut_out = ApiKeyRow { expires_at: Option.Some(value), ..mut_out },
+        .Some(.Null) => mut_out = ApiKeyRow { expires_at: Option.None, ..mut_out },
+        _ => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "permissions".clone()) {
+        .Some(.Str { value }) => mut_out = ApiKeyRow { permissions: Option.Some(value), ..mut_out },
+        .Some(.Null) => mut_out = ApiKeyRow { permissions: Option.None, ..mut_out },
+        _ => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "metadata".clone()) {
+        .Some(.Str { value }) => mut_out = ApiKeyRow { metadata: Option.Some(value), ..mut_out },
+        .Some(.Null) => mut_out = ApiKeyRow { metadata: Option.None, ..mut_out },
+        .Some(other) => mut_out = ApiKeyRow { metadata: Option.Some(other.encode()), ..mut_out },
+        .None => (),
+    }
+    match api_key_sec_obj_field(kv, vv, "updatedAt".clone()) {
+        .Some(.Str { value }) => mut_out = ApiKeyRow { updated_at: value, ..mut_out },
+        _ => (),
+    }
+    mut_out
+}
+
+pub fn api_key_secondary_claim_usage(
+    row: ApiKeyRow,
+    configuration: ApiKeyConfiguration,
+) -> ApiKeyClaimOutcome needs { SecondaryStorage, std.sys.Clock } fails { AuthError } {
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let now_ms: i64 = now_ts.ns / 1_000_000i64
+    let now_iso: str = format_iso_millis(now_ts)
+    let mut_working: ApiKeyRow = row.clone()
+
+    // 1. Refill + remaining decrement.
+    match mut_working.remaining.clone() {
+        .Some(rem) => {
+            let mut_refilled: bool = false
+            match mut_working.refill_interval.clone() {
+                .Some(interval) => match mut_working.refill_amount.clone() {
+                    .Some(amount) => if interval > 0i64 && amount > 0i64 {
+                        let anchor_text: str = mut_working.last_refill_at.clone() ?? mut_working.created_at.clone()
+                        let anchor_ms: i64 = api_key_timestamp_ms(anchor_text) ?? now_ms
+                        if now_ms - anchor_ms > interval {
+                            mut_working = ApiKeyRow {
+                                remaining: Option.Some(amount - 1i64),
+                                last_refill_at: Option.Some(now_iso.clone()),
+                                ..mut_working
+                            }
+                            mut_refilled = true
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+            if !mut_refilled {
+                if rem <= 0i64 {
+                    return .Err {
+                        status: 429u16,
+                        code: "USAGE_EXCEEDED".clone(),
+                        message: api_key_code_message("USAGE_EXCEEDED".clone()),
+                        try_again_in: Option.None,
+                    }
+                }
+                mut_working = ApiKeyRow {
+                    remaining: Option.Some(rem - 1i64),
+                    ..mut_working
+                }
+            }
+        },
+        .None => (),
+    }
+
+    // 2. Rate-limit check + increment.
+    let rl_enabled: bool = mut_working.rate_limit_enabled ?? configuration.rate_limit_enabled
+    if rl_enabled {
+        let window_ms: i64 = mut_working.rate_limit_time_window ?? configuration.rate_limit_time_window.to_i64()
+        let max_reqs: i64 = mut_working.rate_limit_max ?? configuration.rate_limit_max_requests.to_i64()
+        let current_count: i64 = mut_working.request_count ?? 0i64
+        match mut_working.last_request.clone() {
+            .None => {
+                mut_working = ApiKeyRow {
+                    request_count: Option.Some(1i64),
+                    last_request: Option.Some(now_iso.clone()),
+                    ..mut_working
+                }
+            },
+            .Some(last_text) => {
+                let last_ms: i64 = api_key_timestamp_ms(last_text) ?? 0i64
+                if now_ms - last_ms >= window_ms {
+                    mut_working = ApiKeyRow {
+                        request_count: Option.Some(1i64),
+                        last_request: Option.Some(now_iso.clone()),
+                        ..mut_working
+                    }
+                } else if current_count >= max_reqs {
+                    let retry_ms: i64 = window_ms - (now_ms - last_ms)
+                    let retry_val: i64 = if retry_ms > 0i64 { retry_ms } else { 1i64 }
+                    return .Err {
+                        status: 429u16,
+                        code: "RATE_LIMITED".clone(),
+                        message: api_key_code_message("RATE_LIMITED".clone()),
+                        try_again_in: Option.Some(retry_val),
+                    }
+                } else {
+                    mut_working = ApiKeyRow {
+                        request_count: Option.Some(current_count + 1i64),
+                        last_request: Option.Some(now_iso.clone()),
+                        ..mut_working
+                    }
+                }
+            },
+        }
+    } else {
+        mut_working = ApiKeyRow {
+            last_request: Option.Some(now_iso.clone()),
+            ..mut_working
+        }
+    }
+
+    mut_working = ApiKeyRow {
+        updated_at: now_iso,
+        ..mut_working
+    }
+    api_key_secondary_put(mut_working.clone(), true, false)?
+    .Ok { row: mut_working }
+}
+
+priv fn api_key_sort_key(row: ApiKeyRow, field: str) -> str {
+    if field == "name" {
+        row.name.clone() ?? "".clone()
+    } else if field == "createdAt" {
+        normalize_iso_millis(row.created_at.clone())
+    } else if field == "updatedAt" {
+        normalize_iso_millis(row.updated_at.clone())
+    } else if field == "expiresAt" {
+        match row.expires_at.clone() {
+            .Some(v) => normalize_iso_millis(v),
+            .None => "".clone(),
+        }
+    } else if field == "remaining" {
+        match row.remaining {
+            .Some(n) => std.text.show(n),
+            .None => "".clone(),
+        }
+    } else {
+        row.id.clone()
+    }
+}
+
+pub fn api_key_sort_rows(
+    rows: Vec<ApiKeyRow>,
+    sort_by: Option<str>,
+    sort_direction: str,
+) -> Vec<ApiKeyRow> {
+    let field: str = match sort_by {
+        .Some(f) => f,
+        .None => return rows.clone(),
+    }
+    let desc: bool = sort_direction == "desc"
+    let out: Vec<ApiKeyRow> = rows.clone()
+    let i: u64 = 1u64
+    while i < out.len() {
+        let cur: ApiKeyRow = out[i].clone()
+        let cur_key: str = api_key_sort_key(cur.clone(), field.clone())
+        let mut_j: u64 = i
+        while mut_j > 0u64 {
+            let prev_key: str = api_key_sort_key(out[mut_j - 1u64].clone(), field.clone())
+            let should_swap: bool = if desc { prev_key < cur_key } else { prev_key > cur_key }
+            if !should_swap {
+                break
+            }
+            out[mut_j] = out[mut_j - 1u64].clone()
+            mut_j -= 1u64
+        }
+        out[mut_j] = cur
+        i += 1u64
+    }
+    out
+}

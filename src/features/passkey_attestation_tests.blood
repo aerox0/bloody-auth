@@ -1,0 +1,521 @@
+namespace bloody_auth
+
+// Real-crypto unit tests for W3C WebAuthn vendor hardware attestation formats:
+//   - `apple` (Apple Anonymous Attestation)
+//   - `android-key` (Android Key Attestation)
+//   - `android-safetynet` (Android SafetyNet Attestation)
+//   - `tpm` (TPM 2.0 Attestation)
+// All X.509 CA + leaf chains and attestation signatures are generated and signed
+// live using pure-Blood P-256 ECDSA (`jose_generate_key_pair` / `jose_sign_es256_raw`).
+
+// ---------------------------------------------------------------------------
+// Minimal DER & CBOR builders for real-crypto test vectors
+// ---------------------------------------------------------------------------
+
+priv fn att_test_der_len(mut out: Vec<u8>, len: u64) {
+    if len < 128u64 {
+        out.push(len.to_u8())
+    } else if len < 256u64 {
+        out.push(0x81u8)
+        out.push(len.to_u8())
+    } else {
+        out.push(0x82u8)
+        out.push(((len >> 8u64) & 0xffu64).to_u8())
+        out.push((len & 0xffu64).to_u8())
+    }
+}
+
+priv fn att_test_der_tlv(tag: u8, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(content.len() + 4u64)
+    out.push(tag)
+    att_test_der_len(mut out, content.len())
+    for b in content { out.push(b) }
+    out
+}
+
+priv fn att_test_der_concat(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for p in parts {
+        for b in p { out.push(b) }
+    }
+    out
+}
+
+priv fn att_test_der_int_bytes(raw: [u8]) -> Vec<u8> {
+    let mut_start: u64 = 0u64
+    while mut_start + 1u64 < raw.len() && raw[mut_start] == 0u8 {
+        mut_start += 1u64
+    }
+    let body: Vec<u8> = Vec.new<u8>()
+    if raw[mut_start] >= 0x80u8 {
+        body.push(0u8)
+    }
+    let mut_i: u64 = mut_start
+    while mut_i < raw.len() {
+        body.push(raw[mut_i])
+        mut_i += 1u64
+    }
+    att_test_der_tlv(0x02u8, body.view_of())
+}
+
+priv fn att_test_ecdsa_raw_to_der(raw64: [u8]) -> Vec<u8> {
+    let r: Vec<u8> = att_test_der_int_bytes(raw64[0u64..32u64])
+    let s: Vec<u8> = att_test_der_int_bytes(raw64[32u64..64u64])
+    let body: Vec<u8> = att_test_der_concat([r, s].to_vec().view_of())
+    att_test_der_tlv(0x30u8, body.view_of())
+}
+
+priv fn att_test_der_oid(bytes: [u8]) -> Vec<u8> {
+    att_test_der_tlv(0x06u8, bytes)
+}
+
+priv fn att_test_der_bitstring(payload: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity<u8>(payload.len() + 1u64)
+    body.push(0u8)
+    for b in payload { body.push(b) }
+    att_test_der_tlv(0x03u8, body.view_of())
+}
+
+priv fn att_test_der_name_cn(cn: str) -> Vec<u8> {
+    // SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, UTF8String cn } } }
+    let oid: Vec<u8> = att_test_der_oid([0x55u8, 0x04u8, 0x03u8].to_vec().view_of())
+    let val: Vec<u8> = att_test_der_tlv(0x0cu8, std.bytes.of_str(cn).view_of())
+    let atv: Vec<u8> = att_test_der_tlv(0x30u8, att_test_der_concat([oid, val].to_vec().view_of()).view_of())
+    let set: Vec<u8> = att_test_der_tlv(0x31u8, atv.view_of())
+    att_test_der_tlv(0x30u8, set.view_of())
+}
+
+priv fn att_test_der_spki_p256(x: [u8], y: [u8]) -> Vec<u8> {
+    // OID 1.2.840.10045.2.1 (id-ecPublicKey) + OID 1.2.840.10045.3.1.7 (prime256v1)
+    let ec_oid: Vec<u8> = att_test_der_oid([0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8].to_vec().view_of())
+    let p256_oid: Vec<u8> = att_test_der_oid([0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8].to_vec().view_of())
+    let alg: Vec<u8> = att_test_der_tlv(0x30u8, att_test_der_concat([ec_oid, p256_oid].to_vec().view_of()).view_of())
+    let pub_bytes: Vec<u8> = Vec.with_capacity<u8>(65u64)
+    pub_bytes.push(0x04u8)
+    for b in x { pub_bytes.push(b) }
+    for b in y { pub_bytes.push(b) }
+    let bitstr: Vec<u8> = att_test_der_bitstring(pub_bytes.view_of())
+    att_test_der_tlv(0x30u8, att_test_der_concat([alg, bitstr].to_vec().view_of()).view_of())
+}
+
+priv fn att_test_der_ext(oid_bytes: [u8], extn_value: [u8]) -> Vec<u8> {
+    let oid: Vec<u8> = att_test_der_oid(oid_bytes)
+    let oct: Vec<u8> = att_test_der_tlv(0x04u8, extn_value)
+    att_test_der_tlv(0x30u8, att_test_der_concat([oid, oct].to_vec().view_of()).view_of())
+}
+
+priv fn att_test_build_cert(
+    subject_cn: str,
+    issuer_cn: str,
+    not_before_utc: str,
+    not_after_utc: str,
+    pub_x: [u8],
+    pub_y: [u8],
+    is_ca: bool,
+    extra_exts: [Vec<u8>],
+    signer_private_jwk: str,
+) -> Vec<u8> needs { std.sys.Random } {
+    // Version [0] EXPLICIT INTEGER 2 (v3)
+    let ver: Vec<u8> = att_test_der_tlv(0xa0u8, att_test_der_tlv(0x02u8, [0x02u8].to_vec().view_of()).view_of())
+    let serial: Vec<u8> = att_test_der_tlv(0x02u8, [0x01u8].to_vec().view_of())
+    // ecdsa-with-SHA256: 1.2.840.10045.4.3.2
+    let sig_alg_oid: Vec<u8> = att_test_der_oid([0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8].to_vec().view_of())
+    let sig_alg: Vec<u8> = att_test_der_tlv(0x30u8, sig_alg_oid.view_of())
+    let issuer: Vec<u8> = att_test_der_name_cn(issuer_cn)
+    let nb: Vec<u8> = att_test_der_tlv(0x17u8, std.bytes.of_str(not_before_utc).view_of())
+    let na: Vec<u8> = att_test_der_tlv(0x17u8, std.bytes.of_str(not_after_utc).view_of())
+    let validity: Vec<u8> = att_test_der_tlv(0x30u8, att_test_der_concat([nb, na].to_vec().view_of()).view_of())
+    let subject: Vec<u8> = att_test_der_name_cn(subject_cn)
+    let spki: Vec<u8> = att_test_der_spki_p256(pub_x, pub_y)
+
+    let all_exts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    // BasicConstraints (2.5.29.19)
+    let bc_val: Vec<u8> = if is_ca {
+        att_test_der_tlv(0x30u8, att_test_der_tlv(0x01u8, [0xffu8].to_vec().view_of()).view_of())
+    } else {
+        att_test_der_tlv(0x30u8, Vec.new<u8>().view_of())
+    }
+    all_exts.push(att_test_der_ext([0x55u8, 0x1du8, 0x13u8].to_vec().view_of(), bc_val.view_of()))
+    for e in extra_exts {
+        all_exts.push(e.clone())
+    }
+    let exts_seq: Vec<u8> = att_test_der_tlv(0x30u8, att_test_der_concat(all_exts.view_of()).view_of())
+    let exts_wrapped: Vec<u8> = att_test_der_tlv(0xa3u8, exts_seq.view_of())
+
+    let tbs: Vec<u8> = att_test_der_tlv(
+        0x30u8,
+        att_test_der_concat([ver, serial, sig_alg.clone(), issuer, validity, subject, spki, exts_wrapped].to_vec().view_of()).view_of(),
+    )
+    let raw_sig: Vec<u8> = jose_sign_es256_raw(signer_private_jwk, tbs.view_of()) ?? Vec.new<u8>()
+    let der_sig: Vec<u8> = att_test_ecdsa_raw_to_der(raw_sig.view_of())
+    let sig_bits: Vec<u8> = att_test_der_bitstring(der_sig.view_of())
+    att_test_der_tlv(0x30u8, att_test_der_concat([tbs, sig_alg, sig_bits].to_vec().view_of()).view_of())
+}
+
+priv fn att_test_cbor_head(mut out: Vec<u8>, major: u8, n: u64) {
+    let hi: u8 = major << 5u8
+    if n < 24u64 {
+        out.push(hi | n.to_u8())
+    } else if n < 256u64 {
+        out.push(hi | 24u8)
+        out.push(n.to_u8())
+    } else {
+        out.push(hi | 25u8)
+        out.push(((n >> 8u64) & 0xffu64).to_u8())
+        out.push((n & 0xffu64).to_u8())
+    }
+}
+
+priv fn att_test_cbor_neg_int(mut out: Vec<u8>, n: i64) {
+    att_test_cbor_head(mut out, 1u8, (-1i64 - n).to_u64())
+}
+
+priv fn att_test_cbor_bytes(mut out: Vec<u8>, b: [u8]) {
+    att_test_cbor_head(mut out, 2u8, b.len())
+    for byte in b { out.push(byte) }
+}
+
+priv fn att_test_cbor_text(mut out: Vec<u8>, s: str) {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    att_test_cbor_head(mut out, 3u8, b.len())
+    for byte in b { out.push(byte) }
+}
+
+priv fn att_test_cose_p256(x: [u8], y: [u8]) -> Vec<u8> {
+    // { 1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y }
+    let out: Vec<u8> = Vec.new<u8>()
+    att_test_cbor_head(mut out, 5u8, 5u64)
+    att_test_cbor_head(mut out, 0u8, 1u64); att_test_cbor_head(mut out, 0u8, 2u64)
+    att_test_cbor_head(mut out, 0u8, 3u64); att_test_cbor_neg_int(mut out, -7i64)
+    att_test_cbor_neg_int(mut out, -1i64); att_test_cbor_head(mut out, 0u8, 1u64)
+    att_test_cbor_neg_int(mut out, -2i64); att_test_cbor_bytes(mut out, x)
+    att_test_cbor_neg_int(mut out, -3i64); att_test_cbor_bytes(mut out, y)
+    out
+}
+
+priv fn att_test_push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn att_test_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn att_test_push_tpm2b(mut out: Vec<u8>, data: [u8]) {
+    att_test_push_u16_be(mut out, data.len().to_u16())
+    for b in data { out.push(b) }
+}
+
+priv fn att_test_att_stmt_from_cbor(raw: [u8]) -> CborValue {
+    match cbor_decode(raw) {
+        .Some(v) => v,
+        .None => CborValue.Null,
+    }
+}
+
+test "passkey_attestation_apple_android_key_safetynet_and_tpm_real_crypto" {
+    provide { std.sys.Host } {
+        let ca_kp: JoseKeyPair = jose_generate_key_pair(JOSE_ES256.clone(), .None, .None)?
+        let (ca_x, ca_y) = jose_ec_p256_xy(ca_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
+        let other_ca_kp: JoseKeyPair = jose_generate_key_pair(JOSE_ES256.clone(), .None, .None)?
+        let (oca_x, oca_y) = jose_ec_p256_xy(other_ca_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
+
+        let cred_kp: JoseKeyPair = jose_generate_key_pair(JOSE_ES256.clone(), .None, .None)?
+        let (cred_x, cred_y) = jose_ec_p256_xy(cred_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
+        let cose_key: Vec<u8> = att_test_cose_p256(cred_x.view_of(), cred_y.view_of())
+
+        let ca_cert: Vec<u8> = att_test_build_cert(
+            "Test Vendor Root CA".clone(),
+            "Test Vendor Root CA".clone(),
+            "200101000000Z".clone(),
+            "400101000000Z".clone(),
+            ca_x.view_of(),
+            ca_y.view_of(),
+            true,
+            Vec.new<Vec<u8>>().view_of(),
+            ca_kp.private_key.clone(),
+        )
+        let other_ca_cert: Vec<u8> = att_test_build_cert(
+            "Untrusted Root CA".clone(),
+            "Untrusted Root CA".clone(),
+            "200101000000Z".clone(),
+            "400101000000Z".clone(),
+            oca_x.view_of(),
+            oca_y.view_of(),
+            true,
+            Vec.new<Vec<u8>>().view_of(),
+            other_ca_kp.private_key.clone(),
+        )
+        let anchor_b64: str = std.enc.base64_str(ca_cert.view_of(), std.enc.Base64.Standard)
+        let wrong_anchor_b64: str = std.enc.base64_str(other_ca_cert.view_of(), std.enc.Base64.Standard)
+
+        let auth_data: Vec<u8> = std.bytes.of_str("synthetic-auth-data-37-bytes-padding!!")
+        let client_data_hash: Vec<u8> = pwa_sha256(std.bytes.of_str("{\"challenge\":\"abc\"}").view_of())
+        let concat_data: Vec<u8> = Vec.new<u8>()
+        for b in auth_data.clone() { concat_data.push(b) }
+        for b in client_data_hash.clone() { concat_data.push(b) }
+        let expected_nonce: Vec<u8> = pwa_sha256(concat_data.view_of())
+
+        // ---------------------------------------------------------------
+        // 1. Apple Anonymous Attestation (`apple`)
+        // ---------------------------------------------------------------
+        // OID 1.2.840.113635.100.8.2 -> 2A 86 48 86 F7 63 64 08 02
+        let apple_ext_val: Vec<u8> = att_test_der_tlv(
+            0x30u8,
+            att_test_der_tlv(0xa1u8, att_test_der_tlv(0x04u8, expected_nonce.view_of()).view_of()).view_of(),
+        )
+        let apple_ext: Vec<u8> = att_test_der_ext(
+            [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x63u8, 0x64u8, 0x08u8, 0x02u8].to_vec().view_of(),
+            apple_ext_val.view_of(),
+        )
+        let apple_leaf: Vec<u8> = att_test_build_cert(
+            "Apple Cred Leaf".clone(),
+            "Test Vendor Root CA".clone(),
+            "200101000000Z".clone(),
+            "400101000000Z".clone(),
+            cred_x.view_of(),
+            cred_y.view_of(),
+            false,
+            [apple_ext].to_vec().view_of(),
+            ca_kp.private_key.clone(),
+        )
+        let apple_cbor: Vec<u8> = Vec.new<u8>()
+        att_test_cbor_head(mut apple_cbor, 5u8, 1u64)
+        att_test_cbor_text(mut apple_cbor, "x5c".clone())
+        att_test_cbor_head(mut apple_cbor, 4u8, 2u64)
+        att_test_cbor_bytes(mut apple_cbor, apple_leaf.view_of())
+        att_test_cbor_bytes(mut apple_cbor, ca_cert.view_of())
+        let apple_stmt: CborValue = att_test_att_stmt_from_cbor(apple_cbor.view_of())
+
+        assert pwa_verify_apple_attestation(
+            apple_stmt.clone(),
+            auth_data.view_of(),
+            client_data_hash.view_of(),
+            cose_key.view_of(),
+            [anchor_b64.clone()].to_vec().view_of(),
+        )
+        // Wrong trust anchor must fail closed!
+        assert !pwa_verify_apple_attestation(
+            apple_stmt.clone(),
+            auth_data.view_of(),
+            client_data_hash.view_of(),
+            cose_key.view_of(),
+            [wrong_anchor_b64.clone()].to_vec().view_of(),
+        )
+        // Tampered clientDataHash must fail closed!
+        let bad_hash: Vec<u8> = pwa_sha256(std.bytes.of_str("tampered").view_of())
+        assert !pwa_verify_apple_attestation(
+            apple_stmt,
+            auth_data.view_of(),
+            bad_hash.view_of(),
+            cose_key.view_of(),
+            [anchor_b64.clone()].to_vec().view_of(),
+        )
+
+        // ---------------------------------------------------------------
+        // 2. Android Key Attestation (`android-key`)
+        // ---------------------------------------------------------------
+        // OID 1.3.6.1.4.1.11129.2.1.17 -> 2B 06 01 04 01 D6 79 02 01 11
+        let ak_purpose: Vec<u8> = att_test_der_tlv(
+            0xa1u8,
+            att_test_der_tlv(0x31u8, att_test_der_tlv(0x02u8, [0x02u8].to_vec().view_of()).view_of()).view_of(),
+        )
+        // High tag [702]: 0xBF 0x85 0x3E
+        let ak_origin_inner: Vec<u8> = att_test_der_tlv(0x02u8, [0x00u8].to_vec().view_of())
+        let ak_origin: Vec<u8> = Vec.new<u8>()
+        ak_origin.push(0xbfu8); ak_origin.push(0x85u8); ak_origin.push(0x3eu8)
+        att_test_der_len(mut ak_origin, ak_origin_inner.len())
+        for b in ak_origin_inner { ak_origin.push(b) }
+        let tee_list: Vec<u8> = att_test_der_tlv(0x30u8, att_test_der_concat([ak_purpose, ak_origin].to_vec().view_of()).view_of())
+        let sw_list: Vec<u8> = att_test_der_tlv(0x30u8, Vec.new<u8>().view_of())
+        let kd_body: Vec<u8> = att_test_der_concat([
+            att_test_der_tlv(0x02u8, [0x03u8].to_vec().view_of()),
+            att_test_der_tlv(0x0au8, [0x01u8].to_vec().view_of()),
+            att_test_der_tlv(0x02u8, [0x04u8].to_vec().view_of()),
+            att_test_der_tlv(0x0au8, [0x01u8].to_vec().view_of()),
+            att_test_der_tlv(0x04u8, client_data_hash.view_of()),
+            att_test_der_tlv(0x04u8, Vec.new<u8>().view_of()),
+            sw_list,
+            tee_list,
+        ].to_vec().view_of())
+        let kd_seq: Vec<u8> = att_test_der_tlv(0x30u8, kd_body.view_of())
+        let ak_ext: Vec<u8> = att_test_der_ext(
+            [0x2bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0xd6u8, 0x79u8, 0x02u8, 0x01u8, 0x11u8].to_vec().view_of(),
+            kd_seq.view_of(),
+        )
+        let ak_leaf: Vec<u8> = att_test_build_cert(
+            "Android Keystore Key".clone(),
+            "Test Vendor Root CA".clone(),
+            "200101000000Z".clone(),
+            "400101000000Z".clone(),
+            cred_x.view_of(),
+            cred_y.view_of(),
+            false,
+            [ak_ext].to_vec().view_of(),
+            ca_kp.private_key.clone(),
+        )
+        let ak_sig_raw: Vec<u8> = jose_sign_es256_raw(cred_kp.private_key.clone(), concat_data.view_of()) ?? Vec.new<u8>()
+        let ak_sig_der: Vec<u8> = att_test_ecdsa_raw_to_der(ak_sig_raw.view_of())
+        let ak_cbor: Vec<u8> = Vec.new<u8>()
+        att_test_cbor_head(mut ak_cbor, 5u8, 3u64)
+        att_test_cbor_text(mut ak_cbor, "alg".clone()); att_test_cbor_neg_int(mut ak_cbor, -7i64)
+        att_test_cbor_text(mut ak_cbor, "sig".clone()); att_test_cbor_bytes(mut ak_cbor, ak_sig_der.view_of())
+        att_test_cbor_text(mut ak_cbor, "x5c".clone())
+        att_test_cbor_head(mut ak_cbor, 4u8, 2u64)
+        att_test_cbor_bytes(mut ak_cbor, ak_leaf.view_of())
+        att_test_cbor_bytes(mut ak_cbor, ca_cert.view_of())
+        let ak_stmt: CborValue = att_test_att_stmt_from_cbor(ak_cbor.view_of())
+
+        assert pwa_verify_android_key_attestation(
+            ak_stmt.clone(),
+            auth_data.view_of(),
+            client_data_hash.view_of(),
+            cose_key.view_of(),
+            [anchor_b64.clone()].to_vec().view_of(),
+        )
+        assert !pwa_verify_android_key_attestation(
+            ak_stmt,
+            auth_data.view_of(),
+            bad_hash.view_of(),
+            cose_key.view_of(),
+            [anchor_b64.clone()].to_vec().view_of(),
+        )
+
+        // ---------------------------------------------------------------
+        // 3. Android SafetyNet Attestation (`android-safetynet`)
+        // ---------------------------------------------------------------
+        let sn_leaf: Vec<u8> = att_test_build_cert(
+            "attest.android.com".clone(),
+            "Test Vendor Root CA".clone(),
+            "200101000000Z".clone(),
+            "400101000000Z".clone(),
+            cred_x.view_of(),
+            cred_y.view_of(),
+            false,
+            Vec.new<Vec<u8>>().view_of(),
+            ca_kp.private_key.clone(),
+        )
+        let sn_leaf_b64: str = std.enc.base64_str(sn_leaf.view_of(), std.enc.Base64.Standard)
+        let sn_header_json: str = "{\"alg\":\"ES256\",\"x5c\":[\"${sn_leaf_b64}\",\"${anchor_b64}\"]}"
+        let sn_nonce_b64: str = std.enc.base64_str(expected_nonce.view_of(), std.enc.Base64.Standard)
+        let sn_payload_json: str = "{\"nonce\":\"${sn_nonce_b64}\",\"ctsProfileMatch\":true,\"basicIntegrity\":true}"
+        let sn_h_b64: str = std.enc.base64_str(std.bytes.of_str(sn_header_json).view_of(), std.enc.Base64.UrlNoPad)
+        let sn_p_b64: str = std.enc.base64_str(std.bytes.of_str(sn_payload_json).view_of(), std.enc.Base64.UrlNoPad)
+        let sn_signing_input: str = "${sn_h_b64}.${sn_p_b64}"
+        let sn_sig_raw: Vec<u8> = jose_sign_es256_raw(cred_kp.private_key.clone(), std.bytes.of_str(sn_signing_input.clone()).view_of()) ?? Vec.new<u8>()
+        let sn_sig_b64: str = std.enc.base64_str(sn_sig_raw.view_of(), std.enc.Base64.UrlNoPad)
+        let sn_jws: str = "${sn_signing_input}.${sn_sig_b64}"
+        let sn_cbor: Vec<u8> = Vec.new<u8>()
+        att_test_cbor_head(mut sn_cbor, 5u8, 2u64)
+        att_test_cbor_text(mut sn_cbor, "ver".clone()); att_test_cbor_text(mut sn_cbor, "14799021".clone())
+        att_test_cbor_text(mut sn_cbor, "response".clone()); att_test_cbor_bytes(mut sn_cbor, std.bytes.of_str(sn_jws).view_of())
+        let sn_stmt: CborValue = att_test_att_stmt_from_cbor(sn_cbor.view_of())
+
+        assert pwa_verify_android_safetynet_attestation(
+            sn_stmt.clone(),
+            auth_data.view_of(),
+            client_data_hash.view_of(),
+            [anchor_b64.clone()].to_vec().view_of(),
+        )
+        assert !pwa_verify_android_safetynet_attestation(
+            sn_stmt,
+            auth_data.view_of(),
+            bad_hash.view_of(),
+            [anchor_b64.clone()].to_vec().view_of(),
+        )
+
+        // ---------------------------------------------------------------
+        // 4. TPM 2.0 Attestation (`tpm`)
+        // ---------------------------------------------------------------
+        let aik_kp: JoseKeyPair = jose_generate_key_pair(JOSE_ES256.clone(), .None, .None)?
+        let (aik_x, aik_y) = jose_ec_p256_xy(aik_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
+        // EKU 2.5.29.37 containing tcg-kp-AIKCertificate (2.23.133.8.3 -> 67 81 05 08 03)
+        let aik_eku_oid: Vec<u8> = att_test_der_oid([0x67u8, 0x81u8, 0x05u8, 0x08u8, 0x03u8].to_vec().view_of())
+        let aik_eku_ext: Vec<u8> = att_test_der_ext(
+            [0x55u8, 0x1du8, 0x25u8].to_vec().view_of(),
+            att_test_der_tlv(0x30u8, aik_eku_oid.view_of()).view_of(),
+        )
+        let aik_leaf: Vec<u8> = att_test_build_cert(
+            "TPM AIK".clone(),
+            "Test Vendor Root CA".clone(),
+            "200101000000Z".clone(),
+            "400101000000Z".clone(),
+            aik_x.view_of(),
+            aik_y.view_of(),
+            false,
+            [aik_eku_ext].to_vec().view_of(),
+            ca_kp.private_key.clone(),
+        )
+        // Build TPMT_PUBLIC (ECC P-256) matching cred_x, cred_y
+        let pub_area: Vec<u8> = Vec.new<u8>()
+        att_test_push_u16_be(mut pub_area, 0x0023u16) // TPM_ALG_ECC
+        att_test_push_u16_be(mut pub_area, 0x000Bu16) // TPM_ALG_SHA256
+        att_test_push_u32_be(mut pub_area, 0x00060072u32) // objectAttributes
+        att_test_push_tpm2b(mut pub_area, Vec.new<u8>().view_of()) // authPolicy
+        att_test_push_u16_be(mut pub_area, 0x0010u16) // symmetric = TPM_ALG_NULL
+        att_test_push_u16_be(mut pub_area, 0x0010u16) // scheme = TPM_ALG_NULL
+        att_test_push_u16_be(mut pub_area, 0x0003u16) // TPM_ECC_NIST_P256
+        att_test_push_u16_be(mut pub_area, 0x0010u16) // kdf = TPM_ALG_NULL
+        att_test_push_tpm2b(mut pub_area, cred_x.view_of())
+        att_test_push_tpm2b(mut pub_area, cred_y.view_of())
+
+        // Build TPMS_ATTEST (certInfo)
+        let pub_hash: Vec<u8> = pwa_sha256(pub_area.view_of())
+        let att_name: Vec<u8> = Vec.new<u8>()
+        att_test_push_u16_be(mut att_name, 0x000Bu16)
+        for b in pub_hash { att_name.push(b) }
+        let cert_info: Vec<u8> = Vec.new<u8>()
+        att_test_push_u32_be(mut cert_info, 0xff544347u32) // TPM_GENERATED_VALUE
+        att_test_push_u16_be(mut cert_info, 0x8017u16)     // TPM_ST_ATTEST_CERTIFY
+        att_test_push_tpm2b(mut cert_info, [0x01u8, 0x02u8].to_vec().view_of()) // qualifiedSigner
+        att_test_push_tpm2b(mut cert_info, expected_nonce.view_of())   // extraData = SHA256(authData||clientDataHash)
+        // clockInfo (17 bytes) + firmwareVersion (8 bytes) = 25 zero bytes
+        let mut_z: u64 = 0u64
+        while mut_z < 25u64 { cert_info.push(0u8); mut_z += 1u64 }
+        att_test_push_tpm2b(mut cert_info, att_name.view_of())
+        att_test_push_tpm2b(mut cert_info, [0x03u8, 0x04u8].to_vec().view_of()) // qualifiedName
+
+        let tpm_sig_raw: Vec<u8> = jose_sign_es256_raw(aik_kp.private_key.clone(), cert_info.view_of()) ?? Vec.new<u8>()
+        let tpm_sig_der: Vec<u8> = att_test_ecdsa_raw_to_der(tpm_sig_raw.view_of())
+        let tpm_cbor: Vec<u8> = Vec.new<u8>()
+        att_test_cbor_head(mut tpm_cbor, 5u8, 6u64)
+        att_test_cbor_text(mut tpm_cbor, "ver".clone()); att_test_cbor_text(mut tpm_cbor, "2.0".clone())
+        att_test_cbor_text(mut tpm_cbor, "alg".clone()); att_test_cbor_neg_int(mut tpm_cbor, -7i64)
+        att_test_cbor_text(mut tpm_cbor, "sig".clone()); att_test_cbor_bytes(mut tpm_cbor, tpm_sig_der.view_of())
+        att_test_cbor_text(mut tpm_cbor, "certInfo".clone()); att_test_cbor_bytes(mut tpm_cbor, cert_info.view_of())
+        att_test_cbor_text(mut tpm_cbor, "pubArea".clone()); att_test_cbor_bytes(mut tpm_cbor, pub_area.view_of())
+        att_test_cbor_text(mut tpm_cbor, "x5c".clone())
+        att_test_cbor_head(mut tpm_cbor, 4u8, 2u64)
+        att_test_cbor_bytes(mut tpm_cbor, aik_leaf.view_of())
+        att_test_cbor_bytes(mut tpm_cbor, ca_cert.view_of())
+        let tpm_stmt: CborValue = att_test_att_stmt_from_cbor(tpm_cbor.view_of())
+
+        assert pwa_verify_tpm_attestation(
+            tpm_stmt.clone(),
+            auth_data.view_of(),
+            client_data_hash.view_of(),
+            cose_key.view_of(),
+            [anchor_b64.clone()].to_vec().view_of(),
+        )
+        // Wrong trust anchor must fail closed!
+        assert !pwa_verify_tpm_attestation(
+            tpm_stmt.clone(),
+            auth_data.view_of(),
+            client_data_hash.view_of(),
+            cose_key.view_of(),
+            [wrong_anchor_b64].to_vec().view_of(),
+        )
+        // Tampered clientDataHash must fail closed!
+        assert !pwa_verify_tpm_attestation(
+            tpm_stmt,
+            auth_data.view_of(),
+            bad_hash.view_of(),
+            cose_key.view_of(),
+            [anchor_b64].to_vec().view_of(),
+        )
+    }
+}

@@ -2737,10 +2737,6 @@ it("api_key disabled sibling config TOML validation and startup rejection", asyn
     },
     {
       ...apiKeyProfile,
-      apiKey: { deferUpdates: true },
-    },
-    {
-      ...apiKeyProfile,
       apiKey: { references: "team" },
     },
     {

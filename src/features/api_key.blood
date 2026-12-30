@@ -883,24 +883,64 @@ priv fn api_key_raw_query_one(
 pub fn api_key_find_by_id(
     config: Config,
     id: str,
-) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+) -> Option<ApiKeyRow> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let sec_enabled: bool = api_key_any_secondary(config.clone())
+    if sec_enabled {
+        match api_key_secondary_find_by_id(id.clone())? {
+            .Some(cached) => return Option.Some(cached),
+            .None => (),
+        }
+        if !api_key_uses_database(config.clone()) {
+            return Option.None
+        }
+    }
     let table: str = api_key_table(config.clone())
     let id_col: str = api_key_col(config.clone(), "id".clone())
     let bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), id.clone())?
     let statement: str =
         "SELECT ${api_key_select_list(config.clone())} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
-    api_key_raw_query_one(statement, [bind])?
+    let found: Option<ApiKeyRow> = api_key_raw_query_one(statement, [bind])?
+    match found.clone() {
+        .Some(row) => if sec_enabled {
+            let row_cfg: ApiKeyConfiguration = api_key_row_config(config, row.config_id.clone())
+            if (row_cfg.storage is ApiKeyStorageMode.SecondaryStorage) && row_cfg.fallback_to_database {
+                api_key_secondary_put(row, false, false)?
+            }
+        },
+        .None => (),
+    }
+    found
 }
 
 pub fn api_key_find_by_key(
     config: Config,
     hashed_key: str,
-) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+) -> Option<ApiKeyRow> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let sec_enabled: bool = api_key_any_secondary(config.clone())
+    if sec_enabled {
+        match api_key_secondary_find_by_key(hashed_key.clone())? {
+            .Some(cached) => return Option.Some(cached),
+            .None => (),
+        }
+        if !api_key_uses_database(config.clone()) {
+            return Option.None
+        }
+    }
     let table: str = api_key_table(config.clone())
     let key_col: str = api_key_col(config.clone(), "key".clone())
     let statement: str =
         "SELECT ${api_key_select_list(config.clone())} FROM ${table} WHERE ${quote_ident(key_col)} = ? LIMIT 1"
-    api_key_raw_query_one(statement, [sql.text(hashed_key)])?
+    let found: Option<ApiKeyRow> = api_key_raw_query_one(statement, [sql.text(hashed_key)])?
+    match found.clone() {
+        .Some(row) => if sec_enabled {
+            let row_cfg: ApiKeyConfiguration = api_key_row_config(config, row.config_id.clone())
+            if (row_cfg.storage is ApiKeyStorageMode.SecondaryStorage) && row_cfg.fallback_to_database {
+                api_key_secondary_put(row, false, false)?
+            }
+        },
+        .None => (),
+    }
+    found
 }
 
 pub fn api_key_list_by_reference(
@@ -908,7 +948,17 @@ pub fn api_key_list_by_reference(
     reference_id: str,
     sort_by: Option<str>,
     sort_direction: str,
-) -> Vec<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+) -> Vec<ApiKeyRow> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let sec_enabled: bool = api_key_any_secondary(config.clone())
+    if sec_enabled {
+        match api_key_secondary_list_by_ref(reference_id.clone())? {
+            .Some(cached) => return api_key_sort_rows(cached, sort_by, sort_direction),
+            .None => (),
+        }
+        if !api_key_uses_database(config.clone()) {
+            return Vec.new<ApiKeyRow>()
+        }
+    }
     let table: str = api_key_table(config.clone())
     let ref_col: str = api_key_col(config.clone(), "referenceId".clone())
     let bind: sql.Val = bind_field_text(
@@ -917,7 +967,7 @@ pub fn api_key_list_by_reference(
         "referenceId".clone(),
         reference_id.clone(),
     )?
-    let order: str = match sort_by {
+    let order: str = match sort_by.clone() {
         .Some(field) => {
             let column: str = api_key_col(config.clone(), field.clone())
             let direction: str = if sort_direction == "desc" {
@@ -936,10 +986,20 @@ pub fn api_key_list_by_reference(
     } catch {
         _ => Result.Err(sql.Error.Internal),
     };
-    match result {
-        .Ok(rows) => rows,
+    let rows: Vec<ApiKeyRow> = match result {
+        .Ok(r) => r,
         .Err(_) => fail api_key_storage_error(),
     }
+    if sec_enabled && rows.len() > 0u64 {
+        for r in rows.clone() {
+            let r_cfg: ApiKeyConfiguration = api_key_row_config(config.clone(), r.config_id.clone())
+            if (r_cfg.storage is ApiKeyStorageMode.SecondaryStorage) && r_cfg.fallback_to_database {
+                api_key_secondary_put(r, false, false)?
+            }
+        }
+        api_key_secondary_cache_ref_list(reference_id, rows.view_of())?
+    }
+    rows
 }
 
 priv fn api_key_json_opt_str(value: Option<str>) -> str {
@@ -966,7 +1026,23 @@ priv fn api_key_json_opt_bool(value: Option<bool>) -> str {
 pub fn api_key_insert(
     config: Config,
     row: ApiKeyRow,
-) -> ApiKeyRow needs { sql.Db, std.sys.Random } fails { AuthError } {
+) -> ApiKeyRow needs { sql.Db, std.sys.Clock, std.sys.Random, SecondaryStorage } fails { AuthError } {
+    let row_cfg: ApiKeyConfiguration = api_key_row_config(config.clone(), row.config_id.clone())
+    let use_secondary: bool =
+        (row_cfg.storage is ApiKeyStorageMode.SecondaryStorage) && secondary_storage_active(config.clone())
+    if use_secondary && !row_cfg.fallback_to_database {
+        let gen_id: str = if row.id.trim().is_empty() {
+            new_text_id()?
+        } else {
+            row.id.clone()
+        }
+        let created: ApiKeyRow = ApiKeyRow {
+            id: gen_id,
+            ..row.clone()
+        }
+        api_key_secondary_put(created.clone(), true, false)?
+        return created
+    }
     let explicit_id: Option<str> = explicit_insert_id(config.clone(), "apikey".clone())?
     let include_id: bool = explicit_id is Option.Some { .. }
     let row_for_insert: ApiKeyRow = ApiKeyRow {
@@ -1021,7 +1097,12 @@ pub fn api_key_insert(
     let returning: str = "${statement} RETURNING ${api_key_select_list(config.clone())}"
     let inserted: Option<ApiKeyRow> = api_key_raw_update(config, returning, params)?
     match inserted {
-        .Some(row) => row,
+        .Some(created_row) => {
+            if use_secondary {
+                api_key_secondary_put(created_row.clone(), false, true)?
+            }
+            created_row
+        },
         .None => fail api_key_storage_error(),
     }
 }
@@ -1030,7 +1111,23 @@ pub fn api_key_update_returning(
     config: Config,
     id: str,
     update_json: str,
-) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+) -> Option<ApiKeyRow> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let sec_enabled: bool = api_key_any_secondary(config.clone())
+    if sec_enabled {
+        match api_key_find_by_id(config.clone(), id.clone())? {
+            .Some(existing) => {
+                let row_cfg: ApiKeyConfiguration = api_key_row_config(config.clone(), existing.config_id.clone())
+                if (row_cfg.storage is ApiKeyStorageMode.SecondaryStorage) && !row_cfg.fallback_to_database {
+                    let patched: ApiKeyRow = api_key_secondary_apply_patch(existing, update_json)?
+                    api_key_secondary_put(patched.clone(), true, false)?
+                    return Option.Some(patched)
+                }
+            },
+            .None => if !api_key_uses_database(config.clone()) {
+                return Option.None
+            },
+        }
+    }
     let id_bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), id.clone())?
     let (statement, params) = build_update(
         config.clone(),
@@ -1040,13 +1137,41 @@ pub fn api_key_update_returning(
         id_bind,
     )?
     let returning: str = "${statement} RETURNING ${api_key_select_list(config.clone())}"
-    api_key_raw_update(config, returning, params)?
+    let updated: Option<ApiKeyRow> = api_key_raw_update(config.clone(), returning, params)?
+    match updated.clone() {
+        .Some(u) => if sec_enabled {
+            let row_cfg: ApiKeyConfiguration = api_key_row_config(config, u.config_id.clone())
+            if row_cfg.storage is ApiKeyStorageMode.SecondaryStorage {
+                api_key_secondary_put(u, false, true)?
+            }
+        },
+        .None => (),
+    }
+    updated
 }
 
 pub fn api_key_delete_by_id(
     config: Config,
     id: str,
-) -> () needs { sql.Db } fails { AuthError } {
+) -> () needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let sec_enabled: bool = api_key_any_secondary(config.clone())
+    let existing_opt: Option<ApiKeyRow> = if sec_enabled {
+        api_key_find_by_id(config.clone(), id.clone())?
+    } else {
+        Option.None
+    }
+    match existing_opt.clone() {
+        .Some(existing) => {
+            let row_cfg: ApiKeyConfiguration = api_key_row_config(config.clone(), existing.config_id.clone())
+            if (row_cfg.storage is ApiKeyStorageMode.SecondaryStorage) && !row_cfg.fallback_to_database {
+                api_key_secondary_delete(existing, true, false)?
+                return
+            }
+        },
+        .None => if sec_enabled && !api_key_uses_database(config.clone()) {
+            return
+        },
+    }
     let table: str = api_key_table(config.clone())
     let id_col: str = api_key_col(config.clone(), "id".clone())
     let bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), id.clone())?
@@ -1060,15 +1185,24 @@ pub fn api_key_delete_by_id(
         .Ok(_) => (),
         .Err(_) => fail api_key_storage_error(),
     }
+    match existing_opt {
+        .Some(existing) => if sec_enabled {
+            api_key_secondary_delete(existing, false, true)?
+        },
+        .None => (),
+    }
 }
 
 pub fn api_key_delete_expired(
     config: Config,
     now_iso: str,
 ) -> () needs { sql.Db } fails { AuthError } {
+    if !api_key_uses_database(config.clone()) {
+        return
+    }
     let table: str = api_key_table(config.clone())
     let expires_col: str = api_key_col(config.clone(), "expiresAt".clone())
-    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(expires_col)} < CAST(? AS timestamptz) AND ${quote_ident(expires_col)} IS NOT NULL"
+    let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(expires_col)} < ${sql_ts_param()} AND ${quote_ident(expires_col)} IS NOT NULL"
     let result: Result<i64, sql.Error> = try {
         Result.Ok(sql.exec(statement, [sql.text(now_iso)])?)
     } catch {
@@ -1083,7 +1217,15 @@ pub fn api_key_delete_expired(
 priv fn api_key_delete_exhausted(
     config: Config,
     row: ApiKeyRow,
-) needs { sql.Db, std.sys.Clock } {
+) needs { sql.Db, std.sys.Clock, SecondaryStorage } {
+    let row_cfg: ApiKeyConfiguration = api_key_row_config(config.clone(), row.config_id.clone())
+    if (row_cfg.storage is ApiKeyStorageMode.SecondaryStorage)
+        && secondary_storage_active(config.clone())
+        && !row_cfg.fallback_to_database
+    {
+        let _ = try { api_key_secondary_delete(row.clone(), true, false)? } catch { _ => () }
+        return
+    }
     let table: str = api_key_table(config.clone())
     let id_col: str = api_key_col(config.clone(), "id".clone())
     let rem_col: str = api_key_col(config.clone(), "remaining".clone())
@@ -1149,7 +1291,14 @@ priv fn api_key_delete_exhausted(
                 _ => Result.Err(sql.Error.Internal),
             };
             match outcome {
-                .Ok(_) => return,
+                .Ok(_) => {
+                    if (row_cfg.storage is ApiKeyStorageMode.SecondaryStorage)
+                        && secondary_storage_active(config.clone())
+                    {
+                        let _ = try { api_key_secondary_delete(row.clone(), false, true)? } catch { _ => () }
+                    }
+                    return
+                },
                 .Err(_) => return,
             }
         }
@@ -1157,7 +1306,7 @@ priv fn api_key_delete_exhausted(
     }
 }
 
-priv fn api_key_delete_quiet(config: Config, id: str) needs { sql.Db } {
+priv fn api_key_delete_quiet(config: Config, id: str) needs { sql.Db, std.sys.Clock, SecondaryStorage } {
     let outcome: Result<(), AuthError> = try {
         Result.Ok(api_key_delete_by_id(config.clone(), id.clone())?)
     } catch {
@@ -1224,6 +1373,13 @@ pub fn api_key_migrate_metadata(
         .Null => "null".clone(),
         other => other.encode(),
     };
+    let row_cfg: ApiKeyConfiguration = api_key_row_config(config.clone(), row.config_id.clone())
+    if (row_cfg.storage is ApiKeyStorageMode.SecondaryStorage) && !row_cfg.fallback_to_database {
+        return ApiKeyRow {
+            metadata: Option.Some(new_text),
+            ..row.clone()
+        }
+    }
     let table: str = api_key_table(config.clone())
     let meta_col: str = api_key_col(config.clone(), "metadata".clone())
     let id_col: str = api_key_col(config.clone(), "id".clone())
@@ -1530,7 +1686,12 @@ priv fn api_key_claim_usage(
     config: Config,
     row: ApiKeyRow,
     configuration: ApiKeyConfiguration,
-) -> ApiKeyClaimOutcome needs { sql.Db, std.sys.Clock } fails { AuthError } {
+) -> ApiKeyClaimOutcome needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let use_secondary: bool =
+        (configuration.storage is ApiKeyStorageMode.SecondaryStorage) && secondary_storage_active(config.clone())
+    if use_secondary && !configuration.fallback_to_database {
+        return api_key_secondary_claim_usage(row, configuration)?
+    }
     let now_ts: std.time.Timestamp = std.sys.Clock.wall()
     let now_ms: i64 = now_ts.ns / 1_000_000i64
     let now_iso: str = format_iso_millis(now_ts)
@@ -1563,8 +1724,8 @@ priv fn api_key_claim_usage(
                             };
                             if now_ms - anchor_ms > interval {
                                 let statement: str = match current.last_refill_at.clone() {
-                                    .Some(previous) => "UPDATE ${table} SET ${quote_ident(rem_col)} = ?, ${quote_ident(refill_at_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(refill_at_col)} = CAST(? AS timestamptz) RETURNING ${select_list}",
-                                    .None => "UPDATE ${table} SET ${quote_ident(rem_col)} = ?, ${quote_ident(refill_at_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(refill_at_col)} IS NULL RETURNING ${select_list}",
+                                    .Some(previous) => "UPDATE ${table} SET ${quote_ident(rem_col)} = ?, ${quote_ident(refill_at_col)} = ${sql_ts_param()} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(refill_at_col)} = ${sql_ts_param()} RETURNING ${select_list}",
+                                    .None => "UPDATE ${table} SET ${quote_ident(rem_col)} = ?, ${quote_ident(refill_at_col)} = ${sql_ts_param()} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(refill_at_col)} IS NULL RETURNING ${select_list}",
                                 };
                                 let params: Vec<sql.Val> = match current.last_refill_at.clone() {
                                     .Some(previous) => [
@@ -1631,7 +1792,7 @@ priv fn api_key_claim_usage(
                     .Skip { last_request } => {
                         match last_request {
                             .Some(stamp) => {
-                                let statement: str = "UPDATE ${table} SET ${quote_ident(last_req_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? RETURNING ${select_list}";
+                                let statement: str = "UPDATE ${table} SET ${quote_ident(last_req_col)} = ${sql_ts_param()} WHERE ${quote_ident(id_col)} = ? RETURNING ${select_list}";
                                 let updated: Option<ApiKeyRow> = api_key_raw_update(
                                     config.clone(),
                                     statement,
@@ -1647,7 +1808,7 @@ priv fn api_key_claim_usage(
                         mut_finished = true
                     },
                     .Increment { now, max, window_start } => {
-                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = ${quote_ident(req_count_col)} + 1, ${quote_ident(last_req_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} > CAST(? AS timestamptz) AND ${quote_ident(req_count_col)} < ? RETURNING ${select_list}";
+                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = ${quote_ident(req_count_col)} + 1, ${quote_ident(last_req_col)} = ${sql_ts_param()} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} > ${sql_ts_param()} AND ${quote_ident(req_count_col)} < ? RETURNING ${select_list}";
                         let updated: Option<ApiKeyRow> = api_key_raw_update(
                             config.clone(),
                             statement,
@@ -1679,7 +1840,7 @@ priv fn api_key_claim_usage(
                         }
                     },
                     .Start { now } => {
-                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = 1, ${quote_ident(last_req_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} IS NULL RETURNING ${select_list}";
+                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = 1, ${quote_ident(last_req_col)} = ${sql_ts_param()} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} IS NULL RETURNING ${select_list}";
                         let updated: Option<ApiKeyRow> = api_key_raw_update(
                             config.clone(),
                             statement,
@@ -1706,7 +1867,7 @@ priv fn api_key_claim_usage(
                         }
                     },
                     .Reset { now, window_start } => {
-                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = 1, ${quote_ident(last_req_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} <= CAST(? AS timestamptz) RETURNING ${select_list}";
+                        let statement: str = "UPDATE ${table} SET ${quote_ident(req_count_col)} = 1, ${quote_ident(last_req_col)} = ${sql_ts_param()} WHERE ${quote_ident(id_col)} = ? AND ${quote_ident(last_req_col)} <= ${sql_ts_param()} RETURNING ${select_list}";
                         let updated: Option<ApiKeyRow> = api_key_raw_update(
                             config.clone(),
                             statement,
@@ -1746,7 +1907,7 @@ priv fn api_key_claim_usage(
                     try_again_in: Option.Some(1i64),
                 }
             }
-            let final_statement: str = "UPDATE ${table} SET ${quote_ident(updated_col)} = CAST(? AS timestamptz) WHERE ${quote_ident(id_col)} = ? RETURNING ${select_list}";
+            let final_statement: str = "UPDATE ${table} SET ${quote_ident(updated_col)} = ${sql_ts_param()} WHERE ${quote_ident(id_col)} = ? RETURNING ${select_list}";
             let final_row: Option<ApiKeyRow> = api_key_raw_update(
                 config.clone(),
                 final_statement,
@@ -1767,7 +1928,21 @@ priv fn api_key_claim_usage(
         _ => Result.Err(sql.Error.Internal),
     };
     match outcome_result {
-        .Ok(value) => value,
+        .Ok(value) => {
+            if use_secondary {
+                match value.clone() {
+                    .Ok { row: claimed_row } => {
+                        let _ = try {
+                            api_key_secondary_put(claimed_row, false, true)?
+                        } catch {
+                            _ => (),
+                        }
+                    },
+                    .Err { .. } => (),
+                }
+            }
+            value
+        },
         .Err(_) => .Err {
             status: 500u16,
             code: "INTERNAL_SERVER_ERROR".clone(),
@@ -1787,7 +1962,7 @@ pub fn api_key_validate_and_claim(
     lookup_configuration: ApiKeyConfiguration,
     expected_config_id: Option<str>,
     permissions_json: Option<str>,
-) -> Result<ApiKeyRow, ApiKeyFailure> needs { sql.Db, std.sys.Clock } {
+) -> Result<ApiKeyRow, ApiKeyFailure> needs { sql.Db, std.sys.Clock, SecondaryStorage } {
     let hashed: str = if lookup_configuration.disable_key_hashing {
         key.clone()
     } else {
@@ -2045,7 +2220,7 @@ priv fn api_key_find_session_config(
 pub fn api_key_before_call(
     config: Config,
     call: Call,
-) -> Result<Call, ApiKeyFailure> needs { sql.Db, std.sys.Clock } {
+) -> Result<Call, ApiKeyFailure> needs { sql.Db, std.sys.Clock, SecondaryStorage } {
     if !config.features.api_key || !config.api_key.enabled {
         return Result.Ok(call.clone())
     }
@@ -3486,6 +3661,7 @@ pub fn api_key_delete(call: Call) -> Reply needs {
 pub fn api_key_verify(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
+    SecondaryStorage,
 } {
     let config: Config = call.config.clone()
     let parsed_body: ApiKeyBody = match api_key_parse_body(call.clone()) {

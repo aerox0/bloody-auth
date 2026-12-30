@@ -1,0 +1,150 @@
+namespace bloody_auth
+
+// Unit tests for `AuthLogger` DI (level filtering, disabled mode, secret
+// redaction) and `BackgroundTasks` DI (Inline, Scoped bounded queue, overflow
+// inline fallback, explicit drain, and automatic drain on scope exit).
+
+test "auth_logger_filters_levels_honors_disabled_and_redacts_secrets" {
+    let sink: std.sync.Shared<std.sync.Mutex<Vec<LogRecord>>> =
+        std.sync.Shared.new_mutex<Vec<LogRecord>>(Vec.new<LogRecord>())
+    let settings: LoggerSettings = LoggerSettings {
+        disabled: false,
+        level: .Warn,
+        disable_colors: true,
+    }
+    provide { AuthLogger.Memory(settings, sink) } {
+        assert !AuthLogger.is_enabled(.Debug)
+        assert !AuthLogger.is_enabled(.Info)
+        assert AuthLogger.is_enabled(.Warn)
+        assert AuthLogger.is_enabled(.Error)
+
+        auth_log(.Debug, "db".clone(), "debug ignored".clone())
+        auth_log(.Info, "db".clone(), "info ignored".clone())
+        auth_log(
+            .Warn,
+            "storage".clone(),
+            "failed connecting postgresql://admin:SuperSecretPass@db.internal:5432/prod Bearer tok_abc123 secret=shh_val\r\ninjected".clone(),
+        )
+        auth_log(.Error, "redis".clone(), "redis://default:redis_pw@127.0.0.1:6379/0 token=eyJ123".clone())
+    }
+
+    let records: Vec<LogRecord> = std.sync.Shared.with_mutex<Vec<LogRecord>, Vec<LogRecord>>(
+        sink,
+        |mut rows: Vec<LogRecord>| -> Vec<LogRecord> { rows.clone() },
+    )
+    std.sync.Shared.release_mutex<Vec<LogRecord>>(move sink)
+    assert records.len() == 2u64
+    assert records[0u64].level == .Warn
+    assert !records[0u64].message.contains("SuperSecretPass".clone())
+    assert !records[0u64].message.contains("tok_abc123".clone())
+    assert !records[0u64].message.contains("shh_val".clone())
+    assert !records[0u64].message.contains("\r".clone())
+    assert !records[0u64].message.contains("\n".clone())
+    assert records[0u64].message.contains("postgresql://<redacted>@db.internal:5432/prod".clone())
+    assert records[0u64].message.contains("Bearer <redacted>".clone())
+    assert records[0u64].message.contains("secret=<redacted>".clone())
+
+    assert records[1u64].level == .Error
+    assert !records[1u64].message.contains("redis_pw".clone())
+    assert !records[1u64].message.contains("eyJ123".clone())
+    assert records[1u64].message.contains("redis://<redacted>@127.0.0.1:6379/0".clone())
+    assert records[1u64].message.contains("token=<redacted>".clone())
+
+    // Disabled logger suppresses everything including Error.
+    let disabled_sink: std.sync.Shared<std.sync.Mutex<Vec<LogRecord>>> =
+        std.sync.Shared.new_mutex<Vec<LogRecord>>(Vec.new<LogRecord>())
+    let disabled_cfg: LoggerSettings = LoggerSettings {
+        disabled: true,
+        level: .Debug,
+        disable_colors: true,
+    }
+    provide { AuthLogger.Memory(disabled_cfg, disabled_sink) } {
+        assert !AuthLogger.is_enabled(.Error)
+        auth_log(.Error, "auth".clone(), "must not appear".clone())
+    }
+    let disabled_count: u64 = std.sync.Shared.with_mutex<Vec<LogRecord>, u64>(
+        disabled_sink,
+        |mut rows: Vec<LogRecord>| -> u64 { rows.len() },
+    )
+    std.sync.Shared.release_mutex<Vec<LogRecord>>(move disabled_sink)
+    assert disabled_count == 0u64
+}
+
+test "background_tasks_inline_scoped_overflow_and_defer_drain" {
+    let events: std.sync.Shared<std.sync.Mutex<Vec<BackgroundTaskEvent>>> =
+        std.sync.Shared.new_mutex<Vec<BackgroundTaskEvent>>(Vec.new<BackgroundTaskEvent>())
+    defer std.sync.Shared.release_mutex<Vec<BackgroundTaskEvent>>(move events)
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        SecondaryStorage.Memory,
+        AuthLogger.None,
+    } {
+        // 1. Inline mode runs immediately.
+        provide { BackgroundTasks.Recorded(.Inline, 2u64, events) } {
+            let ok: bool = BackgroundTasks.submit(.SecondaryPut {
+                key: "bg:inline".clone(),
+                value: "ok".clone(),
+                ttl_seconds: Option.None,
+            })
+            assert ok
+            assert BackgroundTasks.pending_count() == 0u64
+            assert (SecondaryStorage.get("bg:inline".clone())?) == Option.Some("ok".clone())
+        }
+
+        // 2. Scoped bounded queue queues up to max_pending=2, overflows 3rd inline,
+        //    and drains remaining cleanly on explicit drain() AND on defer exit.
+        provide { BackgroundTasks.Recorded(.Scoped, 2u64, events) } {
+            assert BackgroundTasks.submit(.SecondaryPut {
+                key: "bg:q1".clone(),
+                value: "v1".clone(),
+                ttl_seconds: Option.None,
+            })
+            assert BackgroundTasks.submit(.SecondaryPut {
+                key: "bg:q2".clone(),
+                value: "v2".clone(),
+                ttl_seconds: Option.None,
+            })
+            assert BackgroundTasks.pending_count() == 2u64
+            // Not executed yet while queued.
+            assert (SecondaryStorage.get("bg:q1".clone())?) is Option.None
+
+            // 3rd job overflows bounded queue -> runs inline immediately (returns false).
+            let overflowed: bool = BackgroundTasks.submit(.SecondaryPut {
+                key: "bg:overflow".clone(),
+                value: "v3".clone(),
+                ttl_seconds: Option.None,
+            })
+            assert !overflowed
+            assert (SecondaryStorage.get("bg:overflow".clone())?) == Option.Some("v3".clone())
+
+            // Explicit drain runs q1 & q2.
+            let drained: u64 = BackgroundTasks.drain()
+            assert drained == 2u64
+            assert BackgroundTasks.pending_count() == 0u64
+            assert (SecondaryStorage.get("bg:q1".clone())?) == Option.Some("v1".clone())
+            assert (SecondaryStorage.get("bg:q2".clone())?) == Option.Some("v2".clone())
+
+            // Queue one more job and let scope exit `defer` drain it automatically!
+            assert BackgroundTasks.submit(.SecondaryPut {
+                key: "bg:on_exit".clone(),
+                value: "v4".clone(),
+                ttl_seconds: Option.None,
+            })
+            assert BackgroundTasks.pending_count() == 1u64
+        }
+        // Scope exited -> defer drained `bg:on_exit` cleanly!
+        assert (SecondaryStorage.get("bg:on_exit".clone())?) == Option.Some("v4".clone())
+    }
+
+    let recorded: Vec<BackgroundTaskEvent> =
+        std.sync.Shared.with_mutex<Vec<BackgroundTaskEvent>, Vec<BackgroundTaskEvent>>(
+            events,
+            |mut log: Vec<BackgroundTaskEvent>| -> Vec<BackgroundTaskEvent> { log.clone() },
+        )
+    // Events: inline, queued, queued, overflow_inline, drained, drained, queued, drained_on_exit
+    assert recorded.len() == 8u64
+    assert recorded[0u64].status == "inline"
+    assert recorded[3u64].status == "overflow_inline"
+    assert recorded[7u64].status == "drained_on_exit"
+}

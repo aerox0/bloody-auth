@@ -79,6 +79,8 @@ const FILE_WEIGHT_SECONDS: Readonly<Record<string, number>> = {
   "cases/password.test.ts": 3,
   "cases/probes.test.ts": 3,
   "cases/fast_seed.test.ts": 2,
+  "cases/sqlite.test.ts": 3,
+  "cases/core_options.test.ts": 10,
   "cases/envelopes.test.ts": 2,
   "cases/jose_core.test.ts": 2,
   "cases/hosts.test.ts": 2,

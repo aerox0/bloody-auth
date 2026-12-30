@@ -1,13 +1,18 @@
 namespace bloody_auth_schema
 
-// Standalone schema tool: `check|preview|apply <config.toml>`. It loads the
-// shared settings parser (environment references and validation) without
-// binding any listener or reading stdin. Errors never include database URLs,
-// passwords, secrets or tokens.
+// Standalone schema tool:
+//   check|preview|apply <config.toml>
+//   generate <config.toml> [--dialect postgres|sqlite] [--format sql|blood] [--name <name>] [--out <path>]
+//
+// `check`, `preview`, and `apply` connect to the configured PostgreSQL or SQLite
+// authority. `generate` is completely offline (effect-bounded to Env/Fs/Stdio)
+// and emits deterministic SQL or `sql.Migration` Blood code without opening any
+// database connection. Errors never include database URLs, passwords, secrets
+// or tokens.
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "bloody_auth_schema: usage: check|preview|apply <config.toml>",
+        "bloody_auth_schema: usage: check|preview|apply <config.toml> | generate <config.toml> [--dialect postgres|sqlite] [--format sql|blood] [--name <name>] [--out <path>]",
     )
     1u8
 }
@@ -101,6 +106,33 @@ priv fn run_apply(expected: bloody_auth.Schema) -> u8 needs { std.sys.Stdio, sql
     }
 }
 
+priv fn run_in_db(
+    command: str,
+    config: bloody_auth.Config,
+) -> Result<u8, bloody_auth.AuthError> needs { std.sys.Stdio, sql.Db } {
+    let schema_result: Result<bloody_auth.Schema, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.schema(config)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match schema_result {
+        .Ok(expected) => {
+            let status: u8 = if command == "check" {
+                run_check(expected)
+            } else if command == "preview" {
+                run_preview(expected)
+            } else {
+                run_apply(expected)
+            }
+            Result.Ok(status)
+        },
+        .Err(err) => {
+            print_auth_error(err)
+            Result.Ok(1u8)
+        },
+    }
+}
+
 priv fn run_command(command: str, path: str) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -122,44 +154,51 @@ priv fn run_command(command: str, path: str) -> u8 needs {
             return 1u8
         },
     }
-    let pool_cfg: sql.pg.PoolConfig = match pool_config_for(settings.clone()) {
-        .Ok(value) => value,
-        .Err(err) => {
-            print_host_error(err)
-            return 1u8
-        },
-    }
-    let outcome: Result<u8, bloody_auth.AuthError> = try {
-        provide { sql.pg.Open(pool_cfg) } {
-            let schema_result: Result<bloody_auth.Schema, bloody_auth.AuthError> = try {
-                Result.Ok(bloody_auth.schema(settings.config.clone())?)
-            } catch {
-                err => Result.Err(err),
-            }
-            match schema_result {
-                .Ok(expected) => {
-                    let status: u8 = if command == "check" {
-                        run_check(expected)
-                    } else if command == "preview" {
-                        run_preview(expected)
-                    } else {
-                        run_apply(expected)
-                    }
-                    Result.Ok(status)
-                },
-                .Err(err) => {
-                    print_auth_error(err)
-                    Result.Ok(1u8)
-                },
-            }
+    let outcome: Result<u8, bloody_auth.AuthError> = if settings.config.authority.kind is bloody_auth.AuthorityKind.Sqlite {
+        let sqlite_target: Option<str> = match bloody_auth_settings.parse_sqlite_path(settings.database_url.clone()) {
+            .Ok(value) => value,
+            .Err(err) => {
+                print_host_error(err)
+                return 1u8
+            },
         }
-    } catch {
-        _ => Result.Err(bloody_auth.AuthError.new(
-            .Unavailable,
-            503u16,
-            "database_error",
-            "database operation failed",
-        )),
+        try {
+            match sqlite_target {
+                .Some(db_path) => provide { sql.sqlite.Open(db_path, .{}) } {
+                    run_in_db(command, settings.config.clone())
+                },
+                .None => provide { sql.sqlite.Memory } {
+                    run_in_db(command, settings.config.clone())
+                },
+            }
+        } catch {
+            _ => Result.Err(bloody_auth.AuthError.new(
+                .Unavailable,
+                503u16,
+                "database_error",
+                "database operation failed",
+            )),
+        }
+    } else {
+        let pool_cfg: sql.pg.PoolConfig = match pool_config_for(settings.clone()) {
+            .Ok(value) => value,
+            .Err(err) => {
+                print_host_error(err)
+                return 1u8
+            },
+        }
+        try {
+            provide { sql.pg.Open(pool_cfg) } {
+                run_in_db(command, settings.config.clone())
+            }
+        } catch {
+            _ => Result.Err(bloody_auth.AuthError.new(
+                .Unavailable,
+                503u16,
+                "database_error",
+                "database operation failed",
+            )),
+        }
     }
     match outcome {
         .Ok(status) => status,
@@ -170,16 +209,181 @@ priv fn run_command(command: str, path: str) -> u8 needs {
     }
 }
 
+priv fn write_file_atomic(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let tmp_path: str = "${path}.tmp"
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let written: bool = try {
+        std.sys.Fs.write(tmp_path.clone(), bytes)?
+        std.sys.Fs.rename(tmp_path.clone(), path.clone())?
+        true
+    } catch {
+        _ => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            false
+        },
+    }
+    written
+}
+
+/// Offline DDL / Blood migration generator. Effect signature statically
+/// precludes opening sockets or connecting to PostgreSQL/SQLite.
+priv fn run_generate(
+    config_path: str,
+    dialect_override: Option<str>,
+    format: str,
+    migration_name: str,
+    out_path: Option<str>,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let settings: bloody_auth_settings.Settings = try {
+        bloody_auth_settings.load_settings(config_path)?
+    } catch {
+        err => {
+            print_host_error(err)
+            return 1u8
+        },
+    }
+    let expected: bloody_auth.Schema = try {
+        bloody_auth.schema_for_config(settings.config.clone())?
+    } catch {
+        err => {
+            print_auth_error(err)
+            return 1u8
+        },
+    }
+    let dialect: sql.Dialect = match dialect_override {
+        .Some(raw) => {
+            if raw == "postgres" || raw == "postgresql" {
+                sql.Dialect.Postgres
+            } else if raw == "sqlite" {
+                sql.Dialect.Sqlite
+            } else {
+                std.sys.Stdio.eprintln("bloody_auth_schema: invalid_dialect: expected postgres or sqlite")
+                return 1u8
+            }
+        },
+        .None => match settings.config.authority.kind {
+            .Sqlite => sql.Dialect.Sqlite,
+            _ => sql.Dialect.Postgres,
+        },
+    }
+    let rendered: str = if format == "sql" {
+        let statements: Vec<str> = try {
+            bloody_auth.render_schema_sql(expected, dialect)?
+        } catch {
+            err => {
+                print_auth_error(err)
+                return 1u8
+            },
+        }
+        let out: str = ""
+        for statement in statements {
+            out.push("${statement};\n")
+        }
+        out
+    } else if format == "blood" {
+        try {
+            bloody_auth.render_schema_blood_migration(expected, dialect, migration_name)?
+        } catch {
+            err => {
+                print_auth_error(err)
+                return 1u8
+            },
+        }
+    } else {
+        std.sys.Stdio.eprintln("bloody_auth_schema: invalid_format: expected sql or blood")
+        return 1u8
+    }
+    match out_path {
+        .Some(dest) => {
+            if !write_file_atomic(dest, rendered) {
+                std.sys.Stdio.eprintln("bloody_auth_schema: write_failed: could not write output file")
+                return 1u8
+            }
+            0u8
+        },
+        .None => {
+            let bytes: Vec<u8> = std.bytes.of_str(rendered)
+            try {
+                std.sys.Stdio.write_out(bytes)?
+                0u8
+            } catch {
+                _ => 1u8,
+            }
+        },
+    }
+}
+
+priv fn parse_and_run_generate(config_path: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let dialect_override: Option<str> = Option.None
+    let format: str = "sql".clone()
+    let migration_name: str = "bloody_auth_initial".clone()
+    let out_path: Option<str> = Option.None
+    let idx: u64 = 2u64
+    while true {
+        let arg: str = match std.sys.Env.arg(idx) {
+            .Some(value) => value,
+            .None => break,
+        }
+        if arg == "--dialect" {
+            match std.sys.Env.arg(idx + 1u64) {
+                .Some(val) => {
+                    dialect_override = Option.Some(val)
+                    idx += 2u64
+                },
+                .None => return usage(),
+            }
+        } else if arg == "--format" {
+            match std.sys.Env.arg(idx + 1u64) {
+                .Some(val) => {
+                    format = val
+                    idx += 2u64
+                },
+                .None => return usage(),
+            }
+        } else if arg == "--name" {
+            match std.sys.Env.arg(idx + 1u64) {
+                .Some(val) => {
+                    migration_name = val
+                    idx += 2u64
+                },
+                .None => return usage(),
+            }
+        } else if arg == "--out" {
+            match std.sys.Env.arg(idx + 1u64) {
+                .Some(val) => {
+                    out_path = Option.Some(val)
+                    idx += 2u64
+                },
+                .None => return usage(),
+            }
+        } else {
+            return usage()
+        }
+    }
+    run_generate(config_path, dialect_override, format, migration_name, out_path)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, crypto.Unaudited, tls.Unaudited } {
         let command: Option<str> = std.sys.Env.arg(0u64)
         let path: Option<str> = std.sys.Env.arg(1u64)
-        let extra: Option<str> = std.sys.Env.arg(2u64)
         match command {
             .Some(name) => {
-                if name != "check" && name != "preview" && name != "apply" {
-                    usage()
-                } else {
+                if name == "generate" {
+                    match path {
+                        .Some(config_path) => parse_and_run_generate(config_path),
+                        .None => usage(),
+                    }
+                } else if name == "check" || name == "preview" || name == "apply" {
+                    let extra: Option<str> = std.sys.Env.arg(2u64)
                     match path {
                         .Some(config_path) => match extra {
                             .None => run_command(name, config_path),
@@ -187,6 +391,8 @@ pub fn main() -> u8 {
                         },
                         .None => usage(),
                     }
+                } else {
+                    usage()
                 }
             },
             .None => usage(),
