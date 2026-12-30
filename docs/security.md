@@ -13,7 +13,7 @@ Every member of `workspace.blood` has a distinct deployment role and capability 
 
 | Workspace Member | Package / Binaries | Deployment Role | Network Listeners | Privileged / Test Surface |
 | --- | --- | --- | --- | --- |
-| `src/` | `bloody_auth` (library) | Embedded pure-Blood auth library (`configure`, `handle`, `call`, `inspect_schema`, `preview`, `apply`, `declarations`) | None (host-provided) | Server-only `Policy.Trusted` / `Visibility.Private` operations require explicit `TrustedContext { trusted: true }`; never exposed via HTTP router |
+| `package.blood` + `src/` | `bloody_auth` (library) | Embedded pure-Blood auth library (`configure`, `handle`, `invoke`, `inspect_schema`, `preview`, `apply`, `declarations`) | None (host-provided) | Server-only `Policy.Trusted` / `Visibility.Private` operations require explicit `TrustedContext { trusted: true }`; never exposed via HTTP router |
 | `settings/` | `bloody_auth_settings` (library) | TOML config loader, environment-reference resolver, fail-closed startup validator | None | Reads `[server]`/`[auth]` settings and env vars; rejects inline secrets where env references are required |
 | `server/` | `bloody_auth_server` (`bloody_auth_server.main`) | Production standalone HTTP host (`serve <config.toml>`) | Separate public auth listener (`[server] host:port`) + private readiness listener (`[server] ready_host:ready_port`) | Supplies `ProbeDirect.None` — zero test fixtures, zero probe hooks, zero runtime DDL |
 | `server_runtime/` | `bloody_auth_server_runtime` (library) | Shared HTTP server/sidecar host runtime library imported by `server/` and `compat/probes/` | Provided by caller (`serve` / `sidecar`) | No `entry` root; standalone caller wires `ProbeDirect.None` |
@@ -57,8 +57,8 @@ All 14 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.2
 - `Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }`
 
 Package-level capability scopes:
-- `bloody_auth`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (direct deps: `http`, `sql`; `test_deps`: `sql.sqlite`)
-- `bloody_auth_settings`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]` (direct deps: `bloody_auth`, `toml`)
+- `bloody_auth`: `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (direct deps: `crypto`, `http`, `sql`, `tls`; `test_deps`: `sql.sqlite`)
+- `bloody_auth_settings`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (direct deps: `bloody_auth`, `toml`)
 - `bloody_auth_server`: `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps via `bloody_auth_server_runtime`: `bloody_auth`, `bloody_auth_settings`, `http`, `pg`, `pool`, `redis`, `sql`, `sql.pg`, `sql.sqlite`)
 - `bloody_auth_schema` / `bloody_auth_types` / `bloody_auth_admin` (`tools/package.blood`): `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` (direct deps: `bloody_auth`, `bloody_auth_settings`, `pg`, `redis`, `sql`, `sql.pg`, `sql.sqlite`)
 
@@ -140,7 +140,7 @@ Package-level capability scopes:
 ### 3.7 Compile-Time Isolation of Test Facilities
 
 - Test helpers (`compat/probes/helpers.blood`, `fixture_login`, probe direct-call IPC, OTP/email/state capture hooks) exist **exclusively** in workspace member `compat/probes` (`bloody_auth_probe`).
-- Neither `src/package.blood`, `settings/package.blood`, `server/package.blood`, nor `tools/package.blood` depends on `bloody_auth_probe`. Production `bloody_auth_server` wires `ProbeDirect.None`, guaranteeing test fixtures and probe hooks cannot be compiled into or activated in production binaries.
+- Neither `package.blood`, `settings/package.blood`, `server/package.blood`, nor `tools/package.blood` depends on `bloody_auth_probe`. Production `bloody_auth_server` wires `ProbeDirect.None`, guaranteeing test fixtures and probe hooks cannot be compiled into or activated in production binaries.
 
 ---
 

@@ -202,6 +202,7 @@ export async function probeFingerprint(name: BuildTargetName): Promise<string> {
   }
   const files = [
     "workspace.blood",
+    "package.blood",
     "package.lock",
     ...(await collectSourceFiles(REPO_ROOT, "src")),
     ...(await collectSourceFiles(REPO_ROOT, "server")),
@@ -529,7 +530,7 @@ export async function ensureAdminTool(
 }
 
 const AWSLC_CONSUMER_WORKSPACE = `Workspace {
-    members: ["src", "settings", "server_runtime", "consumer"]
+    members: [".", "settings", "server_runtime", "consumer"]
     toolchain: "0.0.28"
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
@@ -544,7 +545,7 @@ const AWSLC_CONSUMER_PACKAGE = `Package {
     entry: "awslc_consumer.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
-        Dep { name: "bloody_auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloody_auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "bloody_auth_server_runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
         Dep { name: "crypto", source: .Blood }
         Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
@@ -615,6 +616,7 @@ pub fn main() -> u8 {
 
 async function awslcConsumerFingerprint(toolchain: string): Promise<string> {
   const files = [
+    "package.blood",
     ...(await collectSourceFiles(REPO_ROOT, "src")),
     ...(await collectSourceFiles(REPO_ROOT, "settings")),
     ...(await collectSourceFiles(REPO_ROOT, "server_runtime")),
@@ -735,6 +737,7 @@ export async function ensureAwslcConsumerServer(): Promise<string> {
       );
       try {
         await Promise.all([
+          cp(join(REPO_ROOT, "package.blood"), join(scratch, "package.blood")),
           cp(join(REPO_ROOT, "src"), join(scratch, "src"), { recursive: true }),
           cp(join(REPO_ROOT, "settings"), join(scratch, "settings"), {
             recursive: true,

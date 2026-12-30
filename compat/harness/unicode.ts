@@ -845,11 +845,12 @@ async function buildConformanceRunner(): Promise<{ binary: string; cleanup: () =
     await rm(root, { recursive: true, force: true });
   };
   try {
+    await copyFile(join(REPO_ROOT, "package.blood"), join(root, "package.blood"));
     await copyTree(SRC_ROOT, join(root, "src"));
     await mkdir(join(root, "runner"), { recursive: true });
     await writeFile(
       join(root, "workspace.blood"),
-      'Workspace { members: ["src", "runner"] }\n',
+      'Workspace { members: [".", "runner"] }\n',
       "utf8",
     );
     await writeFile(

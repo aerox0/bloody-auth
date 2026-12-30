@@ -1,0 +1,172 @@
+namespace bloody_auth_examples.http_server_sqlite
+
+// Example 4: Embedded Blood HTTP Server mounting Bloody Auth on `/api/auth/*`
+// alongside a custom `/health` route, backed by pure-Blood SQLite.
+//
+// Run with:
+//   blood run bloody_auth_examples.http_server_sqlite.main
+//
+// Then test in another terminal:
+//   curl http://127.0.0.1:3000/health
+//   curl http://127.0.0.1:3000/api/auth/ok
+//   curl -X POST http://127.0.0.1:3000/api/auth/sign-up/email \
+//     -H 'content-type: application/json' \
+//     -H 'origin: http://127.0.0.1:3000' \
+//     -d '{"name":"Ada","email":"ada@example.com","password":"StrongPass123!"}'
+
+priv layer AppExchange(auth: bloody_auth.Auth): http.Exchange needs {
+    bloody_auth.DispatchHooks,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.RateLimitMemory,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    http.Client,
+    bloody_auth.SecondaryStorage,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy: http.RoutePolicy = http.RoutePolicy {
+            max_body: .Some(auth.config.limits.max_body_bytes),
+        }
+        b.add(http.Method.Get, "/health", 1u32, policy)?
+        b.add(http.Method.Get, "/api/auth/*rest", 2u32, policy)?
+        b.add(http.Method.Post, "/api/auth/*rest", 3u32, policy)?
+        b.add(http.Method.Put, "/api/auth/*rest", 4u32, policy)?
+        b.add(http.Method.Patch, "/api/auth/*rest", 5u32, policy)?
+        b.add(http.Method.Delete, "/api/auth/*rest", 6u32, policy)?
+        b.add(http.Method.Options, "/api/auth/*rest", 7u32, policy)?
+    }
+
+    fn handle(
+        meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        if meta.route_id == 1u32 {
+            return http.Outcome.Reply(
+                http.Response.json(200u16, "{\"status\":\"healthy\"}".clone()),
+            )
+        }
+        http.Outcome.Reply(bloody_auth.handle(auth, req))
+    }
+}
+
+pub fn main() -> u8 {
+    let secret: str = "example-server-secret-replace-in-production-0123456789"
+    let cfg: bloody_auth.Config = bloody_auth.Config {
+        authority: bloody_auth.Authority.sqlite(),
+        origin: "http://127.0.0.1:3000".clone(),
+        base_path: "/api/auth".clone(),
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret: secret,
+            ..bloody_auth.CookieSettings.default()
+        },
+        ..bloody_auth.Config.default()
+    }
+
+    try {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            crypto.Unaudited,
+            tls.Unaudited,
+            sql.sqlite.Memory,
+            bloody_auth.DispatchHooks.None,
+            bloody_auth.CustomOperations.None,
+            bloody_auth.RateLimitMemory.Default,
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.VerificationHooks.None,
+            bloody_auth.VerificationCleanup.Default,
+            bloody_auth.PasswordKdfBudget.Limited(bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+            bloody_auth.CacheSigner.Default,
+            bloody_auth.EmailEvents.None,
+            bloody_auth.EmailServices.None,
+            bloody_auth.OAuthCustomProvider.None,
+            bloody_auth.OAuthProviderService.Default,
+        bloody_auth.SsoDnsService.Empty,
+        bloody_auth.OAuthContext.None,
+        bloody_auth.OrganizationServices.None,
+        bloody_auth.SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        let auth: bloody_auth.Auth = try {
+            let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+            bloody_auth.apply(expected)?
+            bloody_auth.configure(cfg)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("setup error: ${err.code}: ${err.message}")
+                return 1u8
+            },
+        }
+
+        let server_cfg: http.ServerConfig = http.ServerConfig {
+            addr: 2130706433u32, // 127.0.0.1
+            port: 3000u16,
+            reuseport: false,
+            max_conns: 1024u64,
+            drain_ms: 5000u64,
+            config: http.Config {
+                max_body: auth.config.limits.max_body_bytes,
+                idle_ms: 30000u64,
+                write_ms: 10000u64,
+                linger_ms: 2000u64,
+                max_requests: 1000u64,
+            },
+        }
+
+        let (server, server_handle): (http.BoundServer, http.ServerHandle) = try {
+            http.BoundServer.bind(server_cfg)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("failed to bind 127.0.0.1:3000")
+                return 1u8
+            },
+        }
+        defer server_handle.release()
+
+        let watcher: std.sys.SignalWatcher = try {
+            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        } catch {
+            _ => {
+                server.close()
+                std.sys.Stdio.eprintln("failed to open signal watcher")
+                return 1u8
+            },
+        }
+
+        bloody_auth_examples.println("Listening on http://127.0.0.1:${std.text.show(server.port())} (Ctrl-C to stop)")
+        let run_ok: bool = try {
+            provide { AppExchange(auth) } {
+                server.run_on_signals(watcher)?
+            }
+            true
+        } catch {
+            _ => false,
+        }
+        let _ = try { watcher.close()? } catch { _ => () }
+        if run_ok { 0u8 } else { 1u8 }
+        }
+    } catch {
+        _ => 1u8,
+    }
+}

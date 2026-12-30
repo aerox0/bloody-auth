@@ -1,0 +1,150 @@
+namespace bloody_auth_examples.social_and_2fa
+
+// Example 3: Social OAuth (GitHub) + Two-Factor Authentication (TOTP & Backup Codes) + OpenAPI.
+//
+// Run with:
+//   blood run bloody_auth_examples.social_and_2fa.main
+
+pub fn main() -> u8 {
+    let origin: str = "http://127.0.0.1:3000"
+    let host: str = "127.0.0.1:3000"
+    let secret: str = "example-2fa-secret-replace-in-production-0123456789"
+
+    let cfg: bloody_auth.Config = bloody_auth.apply_two_factor_models(bloody_auth.Config {
+        authority: bloody_auth.Authority.sqlite(),
+        origin: origin.clone(),
+        base_path: "/api/auth".clone(),
+        app_name: "My Blood App".clone(),
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret: secret,
+            ..bloody_auth.CookieSettings.default()
+        },
+        features: bloody_auth.Features {
+            two_factor: true,
+            open_api: true,
+            ..bloody_auth.Features.default()
+        },
+        two_factor: bloody_auth.TwoFactorSettings {
+            enabled: true,
+            issuer: "My Blood App".clone(),
+            ..bloody_auth.TwoFactorSettings.default()
+        },
+        open_api: bloody_auth.OpenApiSettings {
+            enabled: true,
+            ..bloody_auth.OpenApiSettings.default()
+        },
+        oauth: bloody_auth.OAuthSettings {
+            github: .Some(bloody_auth.GitHubProviderConfig {
+                client_id: "example-github-client-id".clone(),
+                client_secret: "example-github-client-secret".clone(),
+                ..bloody_auth.GitHubProviderConfig.default()
+            }),
+            ..bloody_auth.OAuthSettings.default()
+        },
+        ..bloody_auth.Config.default()
+    })
+
+    try {
+        provide {
+            std.sys.Host,
+            crypto.Unaudited,
+            tls.Unaudited,
+            sql.sqlite.Memory,
+            bloody_auth.DispatchHooks.None,
+            bloody_auth.CustomOperations.None,
+            bloody_auth.RateLimitMemory.Default,
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.VerificationHooks.None,
+            bloody_auth.VerificationCleanup.Default,
+            bloody_auth.PasswordKdfBudget.Limited(bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+            bloody_auth.CacheSigner.Default,
+            bloody_auth.EmailEvents.None,
+            bloody_auth.EmailServices.None,
+            bloody_auth.OAuthCustomProvider.None,
+            bloody_auth.OAuthProviderService.Default,
+        bloody_auth.SsoDnsService.Empty,
+        bloody_auth.OAuthContext.None,
+        bloody_auth.OrganizationServices.None,
+        bloody_auth.SecondaryStorage.None,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let result: Result<(), bloody_auth.AuthError> = try {
+            let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+            bloody_auth.apply(expected)?
+            let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+
+            // 1. Start a GitHub OAuth sign-in flow and inspect the redirect URL.
+            let oauth_resp: http.Response = bloody_auth.handle(
+                auth.clone(),
+                bloody_auth_examples.build_json_request(
+                    origin.clone(),
+                    host.clone(),
+                    "POST".clone(),
+                    "/api/auth/sign-in/social".clone(),
+                    "{\"provider\":\"github\",\"callbackURL\":\"/dashboard\"}".clone(),
+                    .None,
+                ),
+            )
+            bloody_auth_examples.println("POST /api/auth/sign-in/social    -> ${std.text.show(oauth_resp.status)}: ${bloody_auth_examples.response_text(oauth_resp)}")
+
+            // 2. Sign up with email/password and enroll in Two-Factor Authentication.
+            let signup: http.Response = bloody_auth.handle(
+                auth.clone(),
+                bloody_auth_examples.build_json_request(
+                    origin.clone(),
+                    host.clone(),
+                    "POST".clone(),
+                    "/api/auth/sign-up/email".clone(),
+                    "{\"name\":\"Alan Turing\",\"email\":\"alan@example.com\",\"password\":\"StrongPass123!\"}".clone(),
+                    .None,
+                ),
+            )
+            let cookie: str = bloody_auth_examples.extract_cookie_pair(
+                signup,
+                "better-auth.session_token=".clone(),
+            )
+
+            let enable_2fa: http.Response = bloody_auth.handle(
+                auth.clone(),
+                bloody_auth_examples.build_json_request(
+                    origin.clone(),
+                    host.clone(),
+                    "POST".clone(),
+                    "/api/auth/two-factor/enable".clone(),
+                    "{\"password\":\"StrongPass123!\"}".clone(),
+                    .Some(cookie),
+                ),
+            )
+            bloody_auth_examples.println("POST /api/auth/two-factor/enable -> ${std.text.show(enable_2fa.status)}: ${bloody_auth_examples.response_text(enable_2fa)}")
+
+            // 3. Inspect the generated OpenAPI schema (includes only public routes).
+            let openapi: http.Response = bloody_auth.handle(
+                auth,
+                bloody_auth_examples.build_json_request(
+                    origin,
+                    host,
+                    "GET".clone(),
+                    "/api/auth/open-api/generate-schema".clone(),
+                    "".clone(),
+                    .None,
+                ),
+            )
+            let openapi_body: str = bloody_auth_examples.response_text(openapi)
+            bloody_auth_examples.println("GET  /api/auth/open-api/generate-schema -> ${std.text.show(openapi.status)} (${std.text.show(openapi_body.len)} bytes)")
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match result {
+            .Ok(()) => 0u8,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.code}: ${err.message}")
+                1u8
+            },
+        }
+        }
+    } catch {
+        _ => 1u8,
+    }
+}
