@@ -9,7 +9,7 @@ import {
 } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { addVirtualAuthenticator } from "../harness/browser-runtime.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
@@ -1192,7 +1192,7 @@ scenario("passkey", async (s) => {
 // Options, registration, naming, list/update/delete, ownership, challenges
 // ---------------------------------------------------------------------------
 
-it("passkey options registration list update delete ownership and challenge races", { timeout: 600_000 }, async () => {
+it("passkey options registration list update delete ownership and challenge races", async () => {
   await runPair(passkeyProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "owner");
@@ -1867,13 +1867,13 @@ it("passkey options registration list update delete ownership and challenge race
     expect(okAuth.response.status, okAuth.text).toBe(200);
     expect(okAuth.body.user.id).toBe(owner.body.user.id);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Options, algorithms, attestation, extensions, flags and expiry/veto
 // ---------------------------------------------------------------------------
 
-it("passkey options algorithms attestation flags extensions expiry and veto", { timeout: 900_000 }, async () => {
+it("passkey options algorithms attestation flags extensions expiry and veto", async () => {
   await runPair(passkeyAlgorithmsProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "alg");
@@ -2194,13 +2194,13 @@ it("passkey options algorithms attestation flags extensions expiry and veto", { 
       expect(authOptions.response.status).toBe(200);
     }
   });
-});
+}, { timeout: 900_000 });
 
 // ---------------------------------------------------------------------------
 // User resolution, linking, session authority and naming
 // ---------------------------------------------------------------------------
 
-it("passkey user resolution linking session authority naming and failures", { timeout: 900_000 }, async () => {
+it("passkey user resolution linking session authority naming and failures", async () => {
   await runPair(passkeyResolveEmailProfile, async (s) => {
     const origin = s.profile.origin;
     const resolverUser = await signUp(s.a, origin, "resolve");
@@ -2552,13 +2552,13 @@ it("passkey user resolution linking session authority naming and failures", { ti
       setCookieEntry(failed.response, "better-auth.session_token"),
     ).toBeUndefined();
   });
-});
+}, { timeout: 900_000 });
 
 // ---------------------------------------------------------------------------
 // Mapped, UUID, serial and configured schema plus CLI parity
 // ---------------------------------------------------------------------------
 
-it("passkey mapped UUID serial configured schema and CLI parity", { timeout: 900_000 }, async () => {
+it("passkey mapped UUID serial configured schema and CLI parity", async () => {
   const runSchemaTool = async (s: Pair): Promise<void> => {
     const schemaTool = await ensureSchemaTool();
     const configPath = join(
@@ -2699,13 +2699,13 @@ it("passkey mapped UUID serial configured schema and CLI parity", { timeout: 900
       await runSchemaTool(s);
     });
   }
-});
+}, { timeout: 900_000 });
 
 // ---------------------------------------------------------------------------
 // Disabled sibling, config/TOML validation and startup rejection
 // ---------------------------------------------------------------------------
 
-it("passkey disabled sibling config TOML validation and startup rejection", { timeout: 900_000 }, async () => {
+it("passkey disabled sibling config TOML validation and startup rejection", async () => {
   await runPair(passkeyDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "disabled");
@@ -3104,13 +3104,13 @@ it("passkey disabled sibling config TOML validation and startup rejection", { ti
     expect(result.stderr, testCase.label).not.toContain(startupDbUrl);
     expect(result.stderr, testCase.label).not.toContain(startupDbPassword);
   }
-});
+}, { timeout: 900_000 });
 
 // ---------------------------------------------------------------------------
 // Typed facades, direct probes, isolation and registry metadata
 // ---------------------------------------------------------------------------
 
-it("passkey typed facades direct probes isolation and registry metadata", { timeout: 600_000 }, async () => {
+it("passkey typed facades direct probes isolation and registry metadata", async () => {
   await runPair(passkeyProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "facade");
@@ -3306,4 +3306,4 @@ it("passkey typed facades direct probes isolation and registry metadata", { time
       }
     }
   });
-});
+}, { timeout: 600_000 });

@@ -1,19 +1,16 @@
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import {
-  appendFileSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import * as jose from "jose";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { referenceProfile } from "../harness/profile.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
+import { addHostsEntries, removeHostsEntries } from "../harness/hosts-file.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { ensureSchemaTool } from "../harness/probes.js";
 import {
@@ -1136,7 +1133,7 @@ scenario("oauth_token grant security", async (s) => {
       };
       expect(failureBody).toMatchObject({ error: "invalid_grant" });
       expect(["invalid code", "grant revoked during token issuance"]).toContain(
-        failureBody.error_description,
+        failureBody.error_description ?? "",
       );
     }
     if (raceWinners.length === 1) {
@@ -1455,7 +1452,6 @@ function dpopAth(token: string): string {
 
 it(
   "oauth_token dpop binding proofs and replay",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenDpopProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1826,11 +1822,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token refresh reuse interval and token TTLs",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenReuseProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1947,11 +1943,11 @@ it(
       expect(m2mTokens.expires_in).toBeLessThanOrEqual(120);
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token prefixes and storage hashes",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenPrefixProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2054,11 +2050,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token disable jwt profile HS256 and logout hint",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenDisableJwtProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2278,11 +2274,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token pairwise subjects across ID token UserInfo and introspection",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthProviderPairwiseProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2364,11 +2360,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token key rotation grace and verification",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenRotationProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2505,11 +2501,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token mapped serial configured schema and CLI parity",
-  { timeout: 900_000 },
   async () => {
     const schemaTool = await ensureSchemaTool();
     for (const profile of [
@@ -2617,11 +2613,11 @@ it(
       });
     }
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token disabled sibling absence",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthProviderDisabledProfile, async (s) => {
       for (const [path, method] of [
@@ -2671,11 +2667,11 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token device authorization grant over oauth2 token",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthDeviceOAuthProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2977,6 +2973,7 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 function mergeCookies(baseCookie: string, response: Response): string {
@@ -3030,7 +3027,6 @@ async function waitForLogoutToken(
 
 it(
   "oauth_token end-session confirmation browser redirects and backchannel logout",
-  { timeout: 900_000 },
   async () => {
     const dir = await mkdtemp("/tmp/opencode/oauth-token-backchannel-");
     const hostname = `bc-${randomBytes(6).toString("hex")}.rp.example.test`;
@@ -3145,9 +3141,8 @@ it(
       server.listen(0, "127.0.0.1", () => resolve());
     });
     const port = (server.address() as AddressInfo).port;
-    const hostsPath = "/etc/hosts";
     const hostsLine = `127.0.0.1 ${hostname}`;
-    appendFileSync(hostsPath, `\n${hostsLine}\n`);
+    addHostsEntries([hostsLine]);
     const previousTrustRoots = process.env[OAUTH_TOKEN_TRUST_ROOTS_ENV];
     process.env[OAUTH_TOKEN_TRUST_ROOTS_ENV] = caCert;
     try {
@@ -3809,12 +3804,7 @@ it(
         process.env[OAUTH_TOKEN_TRUST_ROOTS_ENV] = previousTrustRoots;
       }
       try {
-        const currentHosts = readFileSync(hostsPath, "utf8");
-        const filtered = currentHosts
-          .split("\n")
-          .filter((line) => !line.includes(hostname))
-          .join("\n");
-        writeFileSync(hostsPath, filtered, "utf8");
+        removeHostsEntries([hostsLine]);
       } catch {
         // Best effort cleanup for the temporary host entry.
       }
@@ -3822,11 +3812,11 @@ it(
       await rm(dir, { recursive: true, force: true });
     }
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token config profile validation and redaction",
-  { timeout: 900_000 },
   async () => {
     const baseOAuth = oauthTokenProfile.oauthProvider!;
     const invalidConfigs: Array<{ config: Record<string, unknown>; match: RegExp }> = [
@@ -4051,11 +4041,11 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token typed facades direct probes registry metadata and isolation",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenProfile, async (s) => {
       const origin = s.profile.origin;
@@ -4408,11 +4398,11 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token concurrent refresh rotation race across hosts",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenProfile, async (s) => {
       const origin = s.profile.origin;
@@ -4525,11 +4515,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token revocation ownership hints revoked and unknown tokens",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenProfile, async (s) => {
       const origin = s.profile.origin;
@@ -4698,11 +4688,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token serial id DPoP replay protection",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenSerialDpopProfile, async (s) => {
       const origin = s.profile.origin;
@@ -4857,11 +4847,11 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_token serial id private_key_jwt assertions and device code audience",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthTokenSerialProfile, async (s) => {
       const origin = s.profile.origin;
@@ -5075,4 +5065,5 @@ it(
       expect(tokens.access_token).toBeTruthy();
     });
   },
+  { timeout: 900_000 },
 );

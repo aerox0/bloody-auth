@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createSocket } from "node:dgram";
 import { setServers as setDnsServers } from "node:dns";
 import { createHash, createPrivateKey, createSign, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -75,7 +76,6 @@ import { pinnedProviderEndpoints } from "./social-providers.js";
 export type { PeerEffectEvent } from "./peer-common.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const TSX_CLI = resolve(COMPAT_ROOT, "node_modules/tsx/dist/cli.mjs");
 const READY_TIMEOUT_MS = 120_000;
 const DIRECT_TIMEOUT_MS = 15_000;
 
@@ -5360,20 +5360,12 @@ function spawnReferenceWorker(
   envKey: string,
   workerEnv: NodeJS.ProcessEnv,
 ): ReferenceWorkerHandle {
-  const isBun = typeof process.versions.bun === "string";
-  // Bun 1.3.x's node:dns/promises resolveTxt splits multi-chunk RFC 1035 TXT
-  // records into separate arrays, breaking Better Auth's domain verification.
-  // Use Node only for reference workers configured with the local DNS fixture.
-  const needsNodeDnsTxt =
-    isBun &&
-    typeof workerEnv.BLOOD_TEST_DNS_RESOLVER === "string" &&
-    workerEnv.BLOOD_TEST_DNS_RESOLVER.length > 0;
-  const workerExec = needsNodeDnsTxt ? "node" : process.execPath;
-  const workerArgs =
-    isBun && !needsNodeDnsTxt
-      ? ["--smol", fileURLToPath(import.meta.url), "--reference-worker"]
-      : [TSX_CLI, fileURLToPath(import.meta.url), "--reference-worker"];
-  const child = spawn(workerExec, workerArgs, {
+  const workerArgs = [
+    "--smol",
+    fileURLToPath(import.meta.url),
+    "--reference-worker",
+  ];
+  const child = spawn(process.execPath, workerArgs, {
     cwd: COMPAT_ROOT,
     stdio: ["ignore", "pipe", "pipe", "ipc"],
     env: workerEnv,
@@ -5737,13 +5729,38 @@ async function releaseReferenceWorker(
   for (const idle of referenceIdleWorkers.values()) {
     totalIdle += idle.length;
   }
-  const list = referenceIdleWorkers.get(handle.envKey) ?? [];
-  if (totalIdle >= REFERENCE_POOL_MAX_IDLE) {
-    await handle.kill().catch(() => {});
-    return;
+  while (totalIdle >= REFERENCE_POOL_MAX_IDLE) {
+    let evicted: ReferenceWorkerHandle | undefined;
+    for (const [key, idle] of referenceIdleWorkers) {
+      if (key !== handle.envKey && idle.length > 0) {
+        evicted = idle.shift();
+        if (idle.length === 0) referenceIdleWorkers.delete(key);
+        break;
+      }
+    }
+    if (!evicted) {
+      await handle.kill().catch(() => {});
+      return;
+    }
+    totalIdle -= 1;
+    await evicted.kill().catch(() => {});
   }
+  const list = referenceIdleWorkers.get(handle.envKey) ?? [];
   list.push(handle);
   referenceIdleWorkers.set(handle.envKey, list);
+}
+
+export async function pruneCustomEnvReferenceWorkers(): Promise<void> {
+  const toKill: ReferenceWorkerHandle[] = [];
+  for (const [envKey, idle] of [...referenceIdleWorkers]) {
+    const [, extraCa = "", dnsResolver = ""] = envKey.split("\u0000");
+    if (extraCa.length > 0 || dnsResolver.length > 0) {
+      toKill.push(...idle);
+      referenceIdleWorkers.delete(envKey);
+    }
+  }
+  if (toKill.length === 0) return;
+  await Promise.allSettled(toKill.map((handle) => handle.kill()));
 }
 
 export async function closeReferencePool(): Promise<void> {
@@ -10865,10 +10882,200 @@ async function runReferenceTwoFactorDirect(
   }
 }
 
+function parseDnsServerAddress(
+  raw: string,
+): { host: string; port: number } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx < 0) return null;
+    const host = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    const port = rest.startsWith(":") ? Number(rest.slice(1)) : 53;
+    return host && Number.isInteger(port) && port >= 1 && port <= 65535
+      ? { host, port }
+      : null;
+  }
+  const colonIdx = trimmed.lastIndexOf(":");
+  if (colonIdx > 0 && trimmed.indexOf(":") === colonIdx) {
+    const host = trimmed.slice(0, colonIdx);
+    const port = Number(trimmed.slice(colonIdx + 1));
+    return host && Number.isInteger(port) && port >= 1 && port <= 65535
+      ? { host, port }
+      : null;
+  }
+  return { host: trimmed, port: 53 };
+}
+
+function encodeDnsName(hostname: string): Buffer {
+  const trimmed = hostname.trim().replace(/\.+$/, "");
+  if (!trimmed) return Buffer.from([0]);
+  const parts: Buffer[] = [];
+  for (const label of trimmed.split(".")) {
+    const bytes = Buffer.from(label, "ascii");
+    if (bytes.length === 0 || bytes.length > 63) {
+      throw new Error(`Invalid DNS label in ${hostname}`);
+    }
+    parts.push(Buffer.from([bytes.length]), bytes);
+  }
+  parts.push(Buffer.from([0]));
+  return Buffer.concat(parts);
+}
+
+function skipDnsName(message: Buffer, offset: number): number {
+  let cursor = offset;
+  while (cursor < message.length) {
+    const len = message[cursor]!;
+    if (len === 0) return cursor + 1;
+    if ((len & 0xc0) === 0xc0) {
+      if (cursor + 2 > message.length) return -1;
+      return cursor + 2;
+    }
+    cursor += 1 + len;
+  }
+  return -1;
+}
+
+function queryTxtOverUdp(
+  hostname: string,
+  host: string,
+  port: number,
+  timeoutMs = 5000,
+): Promise<string[][]> {
+  return new Promise((resolveTxt, rejectTxt) => {
+    const txId = randomBytes(2).readUInt16BE(0);
+    const header = Buffer.alloc(12);
+    header.writeUInt16BE(txId, 0);
+    header.writeUInt16BE(0x0100, 2); // standard query, recursion desired
+    header.writeUInt16BE(1, 4); // QDCOUNT = 1
+    let qname: Buffer;
+    try {
+      qname = encodeDnsName(hostname);
+    } catch (error) {
+      rejectTxt(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    const qtail = Buffer.alloc(4);
+    qtail.writeUInt16BE(16, 0); // TXT
+    qtail.writeUInt16BE(1, 2); // IN
+    const packet = Buffer.concat([header, qname, qtail]);
+
+    const socket = createSocket(host.includes(":") ? "udp6" : "udp4");
+    let settled = false;
+    const finish = (err: Error | null, result?: string[][]): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket.close();
+      } catch {
+        // Already closed.
+      }
+      if (err) rejectTxt(err);
+      else resolveTxt(result ?? []);
+    };
+    const timer = setTimeout(() => {
+      const error = new Error(
+        `queryTxt ETIMEOUT ${hostname}`,
+      ) as NodeJS.ErrnoException;
+      error.code = "ETIMEOUT";
+      finish(error);
+    }, timeoutMs);
+
+    socket.on("error", (err) => {
+      finish(err);
+    });
+    socket.on("message", (msg: Buffer) => {
+      if (msg.length < 12 || msg.readUInt16BE(0) !== txId) return;
+      const rcode = msg.readUInt16BE(2) & 0x0f;
+      if (rcode === 3) {
+        const error = new Error(
+          `queryTxt ENOTFOUND ${hostname}`,
+        ) as NodeJS.ErrnoException;
+        error.code = "ENOTFOUND";
+        finish(error);
+        return;
+      }
+      if (rcode !== 0) {
+        const error = new Error(
+          `queryTxt ESERVFAIL ${hostname}`,
+        ) as NodeJS.ErrnoException;
+        error.code = "ESERVFAIL";
+        finish(error);
+        return;
+      }
+      const qdcount = msg.readUInt16BE(4);
+      const ancount = msg.readUInt16BE(6);
+      let cursor = 12;
+      for (let q = 0; q < qdcount; q += 1) {
+        cursor = skipDnsName(msg, cursor);
+        if (cursor < 0 || cursor + 4 > msg.length) {
+          finish(new Error(`Malformed DNS response for ${hostname}`));
+          return;
+        }
+        cursor += 4;
+      }
+      const records: string[][] = [];
+      for (let a = 0; a < ancount; a += 1) {
+        cursor = skipDnsName(msg, cursor);
+        if (cursor < 0 || cursor + 10 > msg.length) break;
+        const type = msg.readUInt16BE(cursor);
+        const rdlength = msg.readUInt16BE(cursor + 8);
+        cursor += 10;
+        if (cursor + rdlength > msg.length) break;
+        if (type === 16) {
+          const chunks: string[] = [];
+          const end = cursor + rdlength;
+          let pos = cursor;
+          while (pos < end) {
+            const len = msg[pos]!;
+            pos += 1;
+            if (pos + len > end) break;
+            chunks.push(msg.subarray(pos, pos + len).toString("utf8"));
+            pos += len;
+          }
+          records.push(chunks);
+        }
+        cursor += rdlength;
+      }
+      finish(null, records);
+    });
+    socket.send(packet, port, host, (err) => {
+      if (err) finish(err);
+    });
+  });
+}
+
+function installBunDnsTxtShim(dnsResolver: string): void {
+  const parsed = parseDnsServerAddress(dnsResolver);
+  if (!parsed) return;
+  // Bun 1.3.x's built-in node:dns/promises resolveTxt splits multi-chunk
+  // RFC 1035 TXT records into separate arrays instead of string[][] chunks per
+  // RR. Patch resolveTxt in this reference worker to query the local test DNS
+  // peer directly over UDP per RFC 1035.
+  const workerRequire = createRequire(import.meta.url);
+  const cjsDnsPromises = workerRequire("node:dns/promises") as {
+    resolveTxt: (hostname: string) => Promise<string[][]>;
+  };
+  const cjsDns = workerRequire("node:dns") as {
+    promises?: { resolveTxt: (hostname: string) => Promise<string[][]> };
+  };
+  const patched = (hostname: string): Promise<string[][]> =>
+    queryTxtOverUdp(hostname, parsed.host, parsed.port);
+  cjsDnsPromises.resolveTxt = patched;
+  if (cjsDns.promises) {
+    cjsDns.promises.resolveTxt = patched;
+  }
+}
+
 async function runReferenceWorker(): Promise<void> {
   const dnsResolver = process.env.BLOOD_TEST_DNS_RESOLVER;
   if (typeof dnsResolver === "string" && dnsResolver.length > 0) {
     setDnsServers([dnsResolver]);
+    if (typeof process.versions.bun === "string") {
+      installBunDnsTxtShim(dnsResolver);
+    }
   }
   const send = (message: unknown): void => {
     if (process.send) process.send(message);

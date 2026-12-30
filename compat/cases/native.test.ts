@@ -15,7 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "pg";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { POSTGRES_IMAGE } from "../harness/database.js";
 import { ensureProbe } from "../harness/probes.js";
 
@@ -390,7 +390,7 @@ async function withTrustedPg<T>(
   }
 }
 
-it("exercises native boundaries", { timeout: 120_000 }, async () => {
+it("exercises native boundaries", async () => {
   const probePath = await ensureProbe("transport");
   const formatsContract = JSON.parse(
     await readFile(resolve(compatRoot, "contracts/formats.json"), "utf8"),
@@ -532,4 +532,4 @@ it("exercises native boundaries", { timeout: 120_000 }, async () => {
     }
     await rm(directory, { recursive: true, force: true });
   }
-});
+}, { timeout: 120_000 });

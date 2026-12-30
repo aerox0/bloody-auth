@@ -2,9 +2,13 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
+import {
+  canFastSeedProfile,
+  seedAuthenticatedUser,
+} from "../harness/fast-seed.js";
 import {
   generateDeliveryCertificates,
   startDeliverySink,
@@ -422,6 +426,23 @@ function decodeFormCookie(value: string): string {
 
 
 async function signUpLocal(s: Pair, side: Side, email: string): Promise<void> {
+  const opts = s.profile.options as Record<string, unknown>;
+  const emailVerification = opts.emailVerification as
+    | Record<string, unknown>
+    | undefined;
+  if (
+    emailVerification?.sendOnSignUp !== true &&
+    canFastSeedProfile(s.profile)
+  ) {
+    await seedAuthenticatedUser(s, {
+      email,
+      name: "Local User",
+      password: "Local-pass-1234",
+      emailVerified: false,
+      createSession: false,
+    });
+    return;
+  }
   const signup = await postJson(side, s.profile.origin, "/sign-up/email", {
     name: "Local User",
     email,
@@ -721,7 +742,7 @@ scenario("github", async (s) => {
 // State storage, cookie strategy, POST-to-GET and callback error redirects.
 // ---------------------------------------------------------------------------
 describe("github state and callback handling", () => {
-  it("uses an encrypted oauth_state cookie with 600s lifetime", { timeout: 600_000 }, async () => {
+  it("uses an encrypted oauth_state cookie with 600s lifetime", async () => {
     await runPair(githubCookieStateProfile, async (s) => {
       requirePeer().reset();
       const start = await beginGithub(s, s.a);
@@ -847,9 +868,9 @@ describe("github state and callback handling", () => {
       );
       expectExpiredCookie(setCookies(expiryResp), "better-auth.oauth_state");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("redirects callback errors and supports POST-to-GET form/json/query merging", { timeout: 600_000 }, async () => {
+  it("redirects callback errors and supports POST-to-GET form/json/query merging", async () => {
     await runPair(githubProfile, async (s) => {
       requirePeer().reset();
       const errorUrl = `${s.profile.origin}${s.profile.basePath}/error`;
@@ -1058,9 +1079,9 @@ describe("github state and callback handling", () => {
         `${s.profile.origin}${s.profile.basePath}/callback/github?code=json-code&state=query-wins&iss=issuer`,
       );
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("handles duplicate callback query and form keys like better-call", { timeout: 600_000 }, async () => {
+  it("handles duplicate callback query and form keys like better-call", async () => {
     await runPair(githubProfile, async (s) => {
       // Duplicate unknown GET query keys are stripped without failing validation.
       requirePeer().reset();
@@ -1129,9 +1150,9 @@ describe("github state and callback handling", () => {
       expect(formGet.status).toBe(302);
       expect(formGet.headers.get("location")).toBe("/done");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("honors skipStateCookieCheck and cache-off session cookies", { timeout: 600_000 }, async () => {
+  it("honors skipStateCookieCheck and cache-off session cookies", async () => {
     await runPair(githubSkipStateCheckProfile, async (s) => {
       requirePeer().reset();
       const start = await beginGithub(s, s.a);
@@ -1163,9 +1184,9 @@ describe("github state and callback handling", () => {
       ).toBe(false);
       expectSessionCookie(callback.cookies, "better-auth.session_token");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("rejects untrusted callback origins and preserves redirect URLs", { timeout: 600_000 }, async () => {
+  it("rejects untrusted callback origins and preserves redirect URLs", async () => {
     await runPair(githubProfile, async (s) => {
       requirePeer().reset();
       for (const [field, code] of [
@@ -1237,9 +1258,9 @@ describe("github state and callback handling", () => {
       const expired = await callbackGithub(s.b, "any-code", expiredFlow.state);
       expect(expired.location).toBe("/custom-error?error=state_mismatch");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("maps token, user info and subject failures", { timeout: 600_000 }, async () => {
+  it("maps token, user info and subject failures", async () => {
     await runPair(githubProfile, async (s) => {
       const scenarios: Array<{
         behavior: Parameters<GithubPeer["setBehavior"]>[0];
@@ -1286,14 +1307,14 @@ describe("github state and callback handling", () => {
       const users = await userRows(s);
       expect(users[0]![p.user.emailVerified]).toBe(false);
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 // ---------------------------------------------------------------------------
 // Signup restrictions, verification gate, overrides and account updates.
 // ---------------------------------------------------------------------------
 describe("github signup and account policy", () => {
-  it("enforces disableSignUp and disableImplicitSignUp with requestSignUp", { timeout: 600_000 }, async () => {
+  it("enforces disableSignUp and disableImplicitSignUp with requestSignUp", async () => {
     await runPair(githubDisableSignUpProfile, async (s) => {
       requirePeer().reset();
       const start = await beginGithub(s, s.a, { errorCallbackURL: "/oauth-error" });
@@ -1333,9 +1354,9 @@ describe("github signup and account policy", () => {
       expect(await userRows(s)).toHaveLength(1);
       expect(await sessionRows(s)).toHaveLength(1);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("gates unverified provider emails and sends verification mail per options", { timeout: 600_000 }, async () => {
+  it("gates unverified provider emails and sends verification mail per options", async () => {
     await runPair(githubRequireEmailVerificationProfile, async (s) => {
       requirePeer().reset();
       requireSink().clearReceipts();
@@ -1431,9 +1452,9 @@ describe("github signup and account policy", () => {
         ),
       ).toBe(true);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("updates existing linked accounts, honors updateAccountOnSignIn and overrideUserInfoOnSignIn", { timeout: 600_000 }, async () => {
+  it("updates existing linked accounts, honors updateAccountOnSignIn and overrideUserInfoOnSignIn", async () => {
     await runPair(githubProfile, async (s) => {
       requirePeer().reset();
       const first = await beginGithub(s, s.a);
@@ -1498,14 +1519,14 @@ describe("github signup and account policy", () => {
       expect(users[0]![p.user.company]).toBe("New Corp");
       expect(users[0]![p.user.emailVerified]).toBe(true);
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 // ---------------------------------------------------------------------------
 // Implicit linking policy and explicit link branch.
 // ---------------------------------------------------------------------------
 describe("github account linking", () => {
-  it("enforces implicit linking policy gates and supports allowed linking", { timeout: 600_000 }, async () => {
+  it("enforces implicit linking policy gates and supports allowed linking", async () => {
     await runPair(githubProfile, async (s) => {
       requirePeer().reset();
       const email = `local-${randomBytes(6).toString("hex")}@example.test`;
@@ -1755,9 +1776,9 @@ describe("github account linking", () => {
       expect(allowedCallback.location).toBe("/done");
       expect(await githubAccountRows(s)).toHaveLength(1);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("completes explicit link flows, rejects mismatches, revoked sessions and different owners", { timeout: 600_000 }, async () => {
+  it("completes explicit link flows, rejects mismatches, revoked sessions and different owners", async () => {
     await runPair(githubLinkRelaxedProfile, async (s) => {
       requirePeer().reset();
       const email = `link-${randomBytes(6).toString("hex")}@example.test`;
@@ -1935,14 +1956,14 @@ describe("github account linking", () => {
       );
       expect(await githubAccountRows(s)).toHaveLength(0);
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 // ---------------------------------------------------------------------------
 // Token encryption, account cookies, mapped schema, server context, issuer.
 // ---------------------------------------------------------------------------
 describe("github storage and provider variants", () => {
-  it("encrypts tokens and stores account_data cookies", { timeout: 600_000 }, async () => {
+  it("encrypts tokens and stores account_data cookies", async () => {
     await runPair(githubEncryptedTokensProfile, async (s) => {
       requirePeer().reset();
       const start = await beginGithub(s, s.a);
@@ -2000,9 +2021,9 @@ describe("github storage and provider variants", () => {
       expect(signOut.status).toBe(200);
       expectExpiredCookie(setCookies(signOut), "better-auth.account_data");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("persists mapped schema and UUID rows with additional fields", { timeout: 600_000 }, async () => {
+  it("persists mapped schema and UUID rows with additional fields", async () => {
     await runPair(githubMappedProfile, async (s) => {
       requirePeer().reset();
       const start = await beginGithub(s, s.a);
@@ -2043,9 +2064,9 @@ describe("github storage and provider variants", () => {
       expect(uuid.test(String(sessions[0]![p.session.id]))).toBe(true);
       expect(accounts[0]![p.account.userId]).toBe(users[0]![p.user.id]);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("protects server context from client forgery", { timeout: 600_000 }, async () => {
+  it("protects server context from client forgery", async () => {
     await runPair(githubServerContextProfile, async (s) => {
       requirePeer().reset();
       const start = await beginGithub(s, s.a, {
@@ -2102,10 +2123,10 @@ describe("github storage and provider variants", () => {
         ).toBe(false);
       }
     });
-  });
+  }, { timeout: 600_000 });
 
 
-  it("emits user.create.after hook effects for OAuth registration", { timeout: 600_000 }, async () => {
+  it("emits user.create.after hook effects for OAuth registration", async () => {
     const hookProfile: Profile = {
       ...githubProfile,
       id: "github-hook",
@@ -2135,9 +2156,9 @@ describe("github storage and provider variants", () => {
         });
       }
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("validates issuer and ID-token nonce binding", { timeout: 600_000 }, async () => {
+  it("validates issuer and ID-token nonce binding", async () => {
     await runPair(githubIssuerProfile, async (s) => {
       requirePeer().reset();
       const start = await beginGithub(s, s.a, { errorCallbackURL: "/oauth-error" });
@@ -2197,9 +2218,9 @@ describe("github storage and provider variants", () => {
         "/oauth-error?error=nonce_binding_missing",
       );
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("builds scoped authorization URLs and rejects reserved additionalParams", { timeout: 600_000 }, async () => {
+  it("builds scoped authorization URLs and rejects reserved additionalParams", async () => {
     await runPair(githubScopeProfile, async (s) => {
       requirePeer().reset();
       const start = await beginGithub(s, s.a, {
@@ -2224,7 +2245,7 @@ describe("github storage and provider variants", () => {
       expect(reservedBody.code).toBe("VALIDATION_ERROR");
       expect(reservedBody.message).toContain("additionalParams cannot include reserved");
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 
@@ -2259,7 +2280,7 @@ function runProcess(
 // Direct invoke parity and profile/TOML validation.
 // ---------------------------------------------------------------------------
 describe("github direct invocation", () => {
-  it("matches direct begin/callback envelopes and invalid callback requests", { timeout: 600_000 }, async () => {
+  it("matches direct begin/callback envelopes and invalid callback requests", async () => {
     await runPair(githubProfile, async (s) => {
       requirePeer().reset();
       const begin = (await s.a.direct("oauth.direct.begin", {
@@ -2407,9 +2428,9 @@ describe("github direct invocation", () => {
       expect(facadeFinish.redirect).toBe(true);
       expect(facadeFinish.location).toBe("/done");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("returns 404 PROVIDER_NOT_FOUND for unknown providers over HTTP and direct", { timeout: 600_000 }, async () => {
+  it("returns 404 PROVIDER_NOT_FOUND for unknown providers over HTTP and direct", async () => {
     await runPair(githubProfile, async (s) => {
       const httpResp = await postJson(
         s.a,
@@ -2451,7 +2472,7 @@ describe("github direct invocation", () => {
       expect(facade.code).toBe("PROVIDER_NOT_FOUND");
       expect(facade.message).toBe("Provider not found");
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 describe("github profile and TOML validation", () => {
@@ -2628,7 +2649,6 @@ describe("github profile and TOML validation", () => {
 
   it(
     "rejects invalid OAuth/account TOML at startup without leaking secrets",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/github-startup-");
@@ -2770,5 +2790,6 @@ describe("github profile and TOML validation", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 120_000 },
   );
 });

@@ -1,11 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { expect, it, afterAll } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { startCimdPeer } from "../harness/cimd-peer.js";
+import { addHostsEntries, removeHostsEntries } from "../harness/hosts-file.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { parseMcpConfig, parseCimdConfig, withOrigin } from "../harness/profile.js";
@@ -30,26 +30,24 @@ import {
   MCP_TRUST_ROOTS_ENV,
 } from "../profiles/mcp.js";
 
-const cimdPeer = await startCimdPeer();
-process.env[MCP_TRUST_ROOTS_ENV] = cimdPeer.caPath;
-const hostsPath = "/etc/hosts";
-const hostsLine = `127.0.0.1 ${cimdPeer.hostname}`;
-appendFileSync(hostsPath, `\n${hostsLine}\n`);
+let cimdPeer!: Awaited<ReturnType<typeof startCimdPeer>>;
+let hostsLine = "";
+
+beforeAll(async () => {
+  cimdPeer = await startCimdPeer();
+  process.env[MCP_TRUST_ROOTS_ENV] = cimdPeer.caPath;
+  hostsLine = `127.0.0.1 ${cimdPeer.hostname}`;
+  addHostsEntries([hostsLine]);
+});
+
 afterAll(async () => {
   try {
-    const contents = readFileSync(hostsPath, "utf8");
-    writeFileSync(
-      hostsPath,
-      contents
-        .split("\n")
-        .filter((line) => line.trim() !== hostsLine)
-        .join("\n"),
-      "utf8",
-    );
+    if (hostsLine) removeHostsEntries([hostsLine]);
   } catch {
     // Ignore hosts cleanup failures.
   }
-  await cimdPeer.close();
+  delete process.env[MCP_TRUST_ROOTS_ENV];
+  if (cimdPeer) await cimdPeer.close();
 });
 
 function uniqueEmail(label: string): string {
@@ -1014,7 +1012,6 @@ scenario("mcp", async (s) => {
 
 it(
   "mcp cache fetch policy allowed origins and cross-origin JWKS policy",
-  { timeout: 900_000 },
   async () => {
     await runPair(mcpCacheProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1340,11 +1337,11 @@ it(
       expect(secondText).toContain("minimum interval");
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "mcp mapped serial configured schema and CLI parity",
-  { timeout: 900_000 },
   async () => {
     const schemaTool = await ensureSchemaTool();
     for (const [label, profile, table, column] of [
@@ -1434,11 +1431,11 @@ it(
       });
     }
   },
+  { timeout: 900_000 },
 );
 
 it(
   "mcp disabled sibling absence and config TOML profile validation",
-  { timeout: 900_000 },
   async () => {
     expect(() => parseMcpConfig({ resource: "https://x.example.test/mcp", unknown: true })).toThrow(TypeError);
     expect(() => parseCimdConfig({ metadataProfile: "draft-99" })).toThrow(TypeError);
@@ -1589,11 +1586,11 @@ ${result.stderr ?? ""}`,
       expect(validResult.output).not.toContain(marker);
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "mcp refresh reuse override and pairwise registration checks",
-  { timeout: 900_000 },
   async () => {
     await runPair(mcpReuseProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1716,11 +1713,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "mcp LRU cache bounds fetch rate limits and concurrency limits",
-  { timeout: 900_000 },
   async () => {
     await runPair(mcpCacheSmallProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1921,4 +1918,5 @@ it(
       expect(afterSuccessPacedText).toContain("minimum interval");
     });
   },
+  { timeout: 900_000 },
 );

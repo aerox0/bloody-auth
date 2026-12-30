@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import {
@@ -1396,7 +1396,7 @@ scenario("recovery", async (s) => {
 
 // Configured expiry variant: stored expiry follows resetPasswordTokenExpiresIn,
 // and an expired token is rejected on callback and reset.
-it("recovery configured expiry", { timeout: 600_000 }, async () => {
+it("recovery configured expiry", async () => {
   await runPair(recoveryExpiryProfile, async (s) => {
     const profile = s.profile;
     const origin = profile.origin;
@@ -1436,11 +1436,11 @@ it("recovery configured expiry", { timeout: 600_000 }, async () => {
     expect((await signIn(s.a, profile, email, password)).status).toBe(200);
     expect(user).toBeDefined();
   });
-});
+}, { timeout: 600_000 });
 
 // revokeSessionsOnPasswordReset variant: default false keeps sessions; true
 // revokes them, and a session-delete failure rolls back the reset.
-it("recovery session revocation and rollback", { timeout: 600_000 }, async () => {
+it("recovery session revocation and rollback", async () => {
   await runPair(recoveryRevokeProfile, async (s) => {
     const profile = s.profile;
     const origin = profile.origin;
@@ -1524,11 +1524,11 @@ it("recovery session revocation and rollback", { timeout: 600_000 }, async () =>
       await s.db.query(`DROP FUNCTION IF EXISTS ${quoteIdent(fnName)}()`);
     }
   });
-});
+}, { timeout: 600_000 });
 
 // Delivery failure variant: request reset returns generic success, the token
 // remains saved and usable, and no delivery effect fires.
-it("recovery delivery failure keeps token", { timeout: 600_000 }, async () => {
+it("recovery delivery failure keeps token", async () => {
   await runPair(recoveryFailureProfile, async (s) => {
     const profile = s.profile;
     const origin = profile.origin;
@@ -1563,10 +1563,10 @@ it("recovery delivery failure keeps token", { timeout: 600_000 }, async () => {
     expect((await signIn(s.a, profile, email, newPassword)).status).toBe(200);
     expect((await signIn(s.a, profile, email, password)).status).toBe(401);
   });
-});
+}, { timeout: 600_000 });
 
 // Verification create.before veto: generic success, no delivery, no row.
-it("recovery verification hook veto masks request", { timeout: 600_000 }, async () => {
+it("recovery verification hook veto masks request", async () => {
   await runPair(recoveryVetoProfile, async (s) => {
     const profile = s.profile;
     const origin = profile.origin;
@@ -1635,10 +1635,10 @@ it("recovery verification hook veto masks request", { timeout: 600_000 }, async 
       );
     }
   });
-});
+}, { timeout: 600_000 });
 
 // Mapped schema/tables/columns/additional fields and UUID identifier strategy.
-it("recovery mapped schema and uuid ids", { timeout: 600_000 }, async () => {
+it("recovery mapped schema and uuid ids", async () => {
   await runPair(recoveryMappedProfile, async (s) => {
     const profile = s.profile;
     const origin = profile.origin;
@@ -1699,11 +1699,11 @@ it("recovery mapped schema and uuid ids", { timeout: 600_000 }, async () => {
     expect(reset.status).toBe(200);
     expect((await signIn(s.a, profile, email, newPassword)).status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
 // Disabled reset email: valid request returns RESET_PASSWORD_DISABLED after
 // validation, while callback/reset routes remain mounted for manual tokens.
-it("recovery disabled reset email", { timeout: 600_000 }, async () => {
+it("recovery disabled reset email", async () => {
   await runPair(recoveryDisabledProfile, async (s) => {
     const profile = s.profile;
     const origin = profile.origin;
@@ -1778,7 +1778,7 @@ it("recovery disabled reset email", { timeout: 600_000 }, async () => {
       ).toBe(true);
     }
   });
-});
+}, { timeout: 600_000 });
 
 async function runProcess(
   binary: string,
@@ -1920,7 +1920,6 @@ describe("recovery profile and host mapping", () => {
 
   it(
     "rejects invalid reset settings at startup without leaking secrets",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/recovery-startup-");
@@ -1988,5 +1987,6 @@ describe("recovery profile and host mapping", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 120_000 },
   );
 });

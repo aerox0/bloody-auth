@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { ensureBloodHosts } from "../harness/probes.js";
 import { closeDatabaseFixture } from "../harness/database.js";
@@ -1251,7 +1251,7 @@ scenario("email_links", async (s) => {
 });
 
 describe("email_links variants", () => {
-  it("update-without-verification, legacy change and customized error page", { timeout: 600_000 }, async () => {
+  it("update-without-verification, legacy change and customized error page", async () => {
     await runPair(emailLinksUpdateProfile, async (s) => {
       const suffix = randomBytes(6).toString("hex");
       const password = "Synthetic-Pass-123";
@@ -1324,9 +1324,9 @@ describe("email_links variants", () => {
       expect(page.text).not.toContain("linear-gradient(to right");
       expect(page.text).toContain("custom &lt;tag&gt; &amp; &quot;quote&quot;");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("sign-in verification send, gate and auto sign-in", { timeout: 600_000 }, async () => {
+  it("sign-in verification send, gate and auto sign-in", async () => {
     await runPair(emailLinksSignInProfile, async (s) => {
       const suffix = randomBytes(6).toString("hex");
       const password = "Synthetic-Pass-123";
@@ -1367,9 +1367,9 @@ describe("email_links variants", () => {
         user: { email, emailVerified: true },
       });
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("errorURL redirect, disabled change-email and missing delivery callback", { timeout: 600_000 }, async () => {
+  it("errorURL redirect, disabled change-email and missing delivery callback", async () => {
     await runPair(emailLinksErrorURLProfile, async (s) => {
       const suffix = randomBytes(6).toString("hex");
       const password = "Synthetic-Pass-123";
@@ -1416,9 +1416,9 @@ describe("email_links variants", () => {
         code: "CHANGE_EMAIL_DISABLED",
       });
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("matches emailVerification options without a send callback or delivery", { timeout: 600_000 }, async () => {
+  it("matches emailVerification options without a send callback or delivery", async () => {
     await runPair(emailLinksNoDeliveryProfile, async (s) => {
       const suffix = randomBytes(6).toString("hex");
       const password = "Synthetic-Pass-123";
@@ -1502,9 +1502,9 @@ describe("email_links variants", () => {
       });
       expect(directChangeB).toEqual(directChangeA);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("production mode redirects the default error page", { timeout: 600_000 }, async () => {
+  it("production mode redirects the default error page", async () => {
     await runPair(emailLinksProductionProfile, async (s) => {
       const redirected = await compareGet(
         s,
@@ -1522,9 +1522,9 @@ describe("email_links variants", () => {
       expect(defaultCode.status).toBe(302);
       expect(defaultCode.location).toBe("/?error=UNKNOWN");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("delivery failures propagate on send and are swallowed in background sends", { timeout: 600_000 }, async () => {
+  it("delivery failures propagate on send and are swallowed in background sends", async () => {
     await runPair(emailLinksFailureProfile, async (s) => {
       const suffix = randomBytes(6).toString("hex");
       const password = "Synthetic-Pass-123";
@@ -1564,7 +1564,7 @@ describe("email_links variants", () => {
       expect(change.status).toBe(200);
       expect(change.body).toEqual({ status: true });
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 async function runProcess(
@@ -1742,7 +1742,6 @@ describe("email_links profile and host mapping", () => {
 
   it(
     "rejects invalid email verification, change email and error page settings at startup",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/email-links-startup-");
@@ -1811,5 +1810,6 @@ describe("email_links profile and host mapping", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 120_000 },
   );
 });

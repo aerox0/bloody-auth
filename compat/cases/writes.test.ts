@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import {
   renderBloodHostConfig,
   startBlood,
@@ -540,10 +540,10 @@ async function runIdentityWriteScenario(mode: BloodHostMode): Promise<void> {
   });
 }
 
-it('rolls back identity writes', { timeout: 180_000 }, async () => {
+it('rolls back identity writes', async () => {
   await runIdentityWriteScenario("embedded");
   await runIdentityWriteScenario("standalone");
-});
+}, { timeout: 180_000 });
 
 it("refuses unsupported profile hook effects instead of ignoring them", () => {
   expect(() =>

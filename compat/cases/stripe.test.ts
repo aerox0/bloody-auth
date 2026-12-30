@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   ensureBloodHosts,
   renderBloodHostConfig,
@@ -272,7 +272,7 @@ describe("stripe customers, subscriptions, webhooks, orgs and schemas", () => {
       const sessionBody = (await sessionRes.json()) as {
         user: { stripeCustomerId?: string };
       };
-      expect(sessionBody.user.stripeCustomerId).toBe(customerId);
+      expect(sessionBody.user.stripeCustomerId).toBe(customerId!);
 
       // Upgrade reuses the already-created customer (no duplicate customers.create)
       const upgrade = await postJson(

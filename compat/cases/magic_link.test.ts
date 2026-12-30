@@ -3,7 +3,7 @@ import { createHash, createHmac, randomBytes, randomInt } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import {
@@ -382,7 +382,7 @@ scenario("magic_link", async (s) => {
 // Verification, JSON mode, expiry, callbacks, promotion and new/existing users
 // ---------------------------------------------------------------------------
 
-it("magic_link verification modes, expiry, callbacks and promotion", { timeout: 600_000 }, async () => {
+it("magic_link verification modes, expiry, callbacks and promotion", async () => {
   await runPair(magicLinkProfile, async (s) => {
     const origin = s.profile.origin;
 
@@ -648,13 +648,13 @@ it("magic_link verification modes, expiry, callbacks and promotion", { timeout: 
     expect(noNameUser.name).toBe("");
     expect(noNameUser.emailVerified).toBe(true);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // allowedAttempts ignored and single-use within one host
 // ---------------------------------------------------------------------------
 
-it("magic_link ignores allowedAttempts and consumes tokens once", { timeout: 600_000 }, async () => {
+it("magic_link ignores allowedAttempts and consumes tokens once", async () => {
   await runPair(magicLinkAllowedAttemptsProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("attempts");
@@ -698,13 +698,13 @@ it("magic_link ignores allowedAttempts and consumes tokens once", { timeout: 600
       await rowsFor(s, "session", `"userId" = '${String(user.id)}'`),
     ).toHaveLength(1);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Token storage modes, generators, strict tagged record parsing and legacy rows
 // ---------------------------------------------------------------------------
 
-it("magic_link token storage modes, generators and tagged records", { timeout: 600_000 }, async () => {
+it("magic_link token storage modes, generators and tagged records", async () => {
   await runPair(magicLinkFixedTokenProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("fixed");
@@ -979,13 +979,13 @@ it("magic_link token storage modes, generators and tagged records", { timeout: 6
     expect(verified.status).toBe(302);
     expect(verified.headers.get("location")).toMatch(/\/welcome$/);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Purpose isolation across flows, cross-destination tokens, OAuth state collision
 // ---------------------------------------------------------------------------
 
-it("magic_link purpose isolation and cross-purpose tokens", { timeout: 600_000 }, async () => {
+it("magic_link purpose isolation and cross-purpose tokens", async () => {
   await runPair(magicLinkPurposesProfile, async (s) => {
     const origin = s.profile.origin;
     const base = `${origin}${s.profile.basePath}`;
@@ -1210,13 +1210,13 @@ it("magic_link purpose isolation and cross-purpose tokens", { timeout: 600_000 }
     ).toBe("INVALID_TOKEN");
     expect(base).toBe(`${origin}${s.profile.basePath}`);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Trusted callbacks, origin and CSRF validation
 // ---------------------------------------------------------------------------
 
-it("magic_link trusted callbacks, origin and CSRF", { timeout: 600_000 }, async () => {
+it("magic_link trusted callbacks, origin and CSRF", async () => {
   await runPair(magicLinkOriginProfile, async (s) => {
     const origin = s.profile.origin;
 
@@ -1312,13 +1312,13 @@ it("magic_link trusted callbacks, origin and CSRF", { timeout: 600_000 }, async 
     expect(verified.status).toBe(302);
     expect(verified.headers.get("location")).toBe(trustedAbsolute);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // disableSignUp, validateUserInfo gate and existing-user bypass
 // ---------------------------------------------------------------------------
 
-it("magic_link disableSignUp and validateUserInfo", { timeout: 600_000 }, async () => {
+it("magic_link disableSignUp and validateUserInfo", async () => {
   await runPair(magicLinkDisableSignUpProfile, async (s) => {
     const origin = s.profile.origin;
     const unknown = uniqueEmail("disabled-signup");
@@ -1389,13 +1389,13 @@ it("magic_link disableSignUp and validateUserInfo", { timeout: 600_000 }, async 
     expect(allowed.status).toBe(302);
     expect(allowed.headers.get("location")).toMatch(/\/welcome$/);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Delivery failure, verification vetoes and failure-injection rollback
 // ---------------------------------------------------------------------------
 
-it("magic_link delivery failure, vetoes and failure injection", { timeout: 600_000 }, async () => {
+it("magic_link delivery failure, vetoes and failure injection", async () => {
   await runPair(magicLinkFailureProfile, async (s) => {
     const known = uniqueEmail("fail-known");
     expect(
@@ -1582,13 +1582,13 @@ it("magic_link delivery failure, vetoes and failure injection", { timeout: 600_0
       );
     }
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Rate limiting and hook effects
 // ---------------------------------------------------------------------------
 
-it("magic_link rate limiting and hook effects", { timeout: 600_000 }, async () => {
+it("magic_link rate limiting and hook effects", async () => {
   await runPair(magicLinkRateLimitProfile, async (s) => {
     const origin = s.profile.origin;
     const emails = [uniqueEmail("rate-1"), uniqueEmail("rate-2")];
@@ -1681,13 +1681,13 @@ it("magic_link rate limiting and hook effects", { timeout: 600_000 }, async () =
       expect(userData.user?.email).toBe(email);
     }
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Mapped and serial schema, CLI parity
 // ---------------------------------------------------------------------------
 
-it("magic_link mapped and serial schema and CLI parity", { timeout: 600_000 }, async () => {
+it("magic_link mapped and serial schema and CLI parity", async () => {
   await runPair(magicLinkMappedProfile, async (s) => {
     const schema = s.profile.schema;
     await s.db.query(
@@ -1825,13 +1825,13 @@ it("magic_link mapped and serial schema and CLI parity", { timeout: 600_000 }, a
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Disabled sibling absence
 // ---------------------------------------------------------------------------
 
-it("magic_link disabled sibling has no routes or schema", { timeout: 600_000 }, async () => {
+it("magic_link disabled sibling has no routes or schema", async () => {
   await runPair(magicLinkDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("disabled");
@@ -1853,13 +1853,13 @@ it("magic_link disabled sibling has no routes or schema", { timeout: 600_000 }, 
     expect(rendered).toContain("magic_link = false");
     expect(rendered).not.toContain("[auth.magic_link]");
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Config, TOML rendering, profile validation and startup rejection
 // ---------------------------------------------------------------------------
 
-it("magic_link config, TOML rendering and startup validation", { timeout: 600_000 }, async () => {
+it("magic_link config, TOML rendering and startup validation", async () => {
   const rendered = renderBloodHostConfig(magicLinkProfile);
   expect(rendered).toContain("magic_link = true");
   expect(rendered).toContain("[auth.magic_link]");
@@ -2194,13 +2194,13 @@ it("magic_link config, TOML rendering and startup validation", { timeout: 600_00
   expect(probeRejected.exitCode).not.toBe(0);
   expect(probeRejected.stderr).toContain("bloody_auth_server: probe_only_config");
   expect(probeRejected.stderr).not.toContain(startupSecret);
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Typed façades, probe isolation and registry metadata
 // ---------------------------------------------------------------------------
 
-it("magic_link typed facades and probe isolation", { timeout: 600_000 }, async () => {
+it("magic_link typed facades and probe isolation", async () => {
   await runPair(magicLinkProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("facade");
@@ -2306,4 +2306,4 @@ it("magic_link typed facades and probe isolation", { timeout: 600_000 }, async (
     }
     expect(origin).toBeTruthy();
   });
-});
+}, { timeout: 600_000 });

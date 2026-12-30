@@ -1,5 +1,5 @@
 import type { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import {
   openVanillaContext,
   routeBrowser,

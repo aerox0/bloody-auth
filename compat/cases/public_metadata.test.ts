@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "bun:test";
 import { ensureBloodHosts } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
@@ -280,7 +280,6 @@ scenario(
 
 it(
   "cookie-first i18n precedence and OpenAPI custom path, theme, and CSP nonce",
-  { timeout: 480_000 },
   async () => {
     await runPair(publicMetadataCookieFirstProfile, async (s) => {
     // Cookie ("lang=fr") wins over Accept-Language ("de")
@@ -315,6 +314,7 @@ it(
     expect(defaultRef.status).toBe(404);
     });
   },
+  { timeout: 480_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -323,7 +323,6 @@ it(
 
 it(
   "session userLocaleField detection and OpenAPI disableDefaultReference",
-  { timeout: 480_000 },
   async () => {
     await runPair(publicMetadataSessionProfile, async (s) => {
     const signUp = await postJson(s, s.a, "/sign-up/email", {
@@ -404,6 +403,7 @@ it(
     ).toEqual({ type: "string" });
     });
   },
+  { timeout: 480_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -412,7 +412,6 @@ it(
 
 it(
   "i18n declarative callback header detection",
-  { timeout: 480_000 },
   async () => {
     await runPair(publicMetadataCallbackHeaderProfile, async (s) => {
     const res = await postJson(
@@ -445,11 +444,11 @@ it(
     ]);
     });
   },
+  { timeout: 480_000 },
 );
 
 it(
   "i18n declarative fixed callback detection",
-  { timeout: 480_000 },
   async () => {
     await runPair(publicMetadataCallbackFixedProfile, async (s) => {
     const res = await postJson(
@@ -467,11 +466,11 @@ it(
     ]);
     });
   },
+  { timeout: 480_000 },
 );
 
 it(
   "i18n declarative query callback detection",
-  { timeout: 480_000 },
   async () => {
     await runPair(publicMetadataCallbackQueryProfile, async (s) => {
       const res = await postJson(
@@ -502,6 +501,7 @@ it(
       );
     });
   },
+  { timeout: 480_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -618,7 +618,6 @@ scenario(
 
 it(
   "OpenAPI reflects enabled plugins and excludes all server-only plugin operations",
-  { timeout: 480_000 },
   async () => {
     await runPair(publicMetadataPluginsSchemaProfile, async (s) => {
     const schemaRes = await s.b.get("/open-api/generate-schema");
@@ -645,6 +644,7 @@ it(
     expect(schema.paths["/reference"]).toBeUndefined();
     });
   },
+  { timeout: 480_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -653,7 +653,6 @@ it(
 
 it(
   "disabled sibling absence for i18n and openApi",
-  { timeout: 480_000 },
   async () => {
     await runPair(publicMetadataDisabledProfile, async (s) => {
     const res = await postJson(
@@ -675,6 +674,7 @@ it(
     expect((await s.b.get("/reference")).status).toBe(404);
     });
   },
+  { timeout: 480_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -802,7 +802,6 @@ describe("public metadata config and profile validation", () => {
 
   it(
     "rejects invalid i18n and open_api TOML startup configs without leaking secrets",
-    { timeout: 120_000 },
     async () => {
       if (process.env.BLOODY_PAIR_MODE === "control") return;
       const cases: Array<[string[], string[]]> = [
@@ -859,5 +858,6 @@ describe("public metadata config and profile validation", () => {
         expect(result.stderr).not.toContain(SYNTHETIC_DB_PASSWORD);
       }
     },
+    { timeout: 120_000 },
   );
 });

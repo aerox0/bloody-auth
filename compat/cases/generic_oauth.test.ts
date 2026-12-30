@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import {
@@ -430,7 +430,7 @@ scenario("generic_oauth", async (s) => {
     const refreshedAccess =
       genericPeer.accessTokens[genericPeer.accessTokens.length - 1]!;
     expect(refreshBody.accessToken, providerId).toBe(refreshedAccess);
-    expect(refreshBody.refreshToken, providerId).toBe(account.refreshToken);
+    expect(refreshBody.refreshToken, providerId).toBe(String(account.refreshToken));
     const allTokenRequests = genericPeer.tokenRequests.filter(
       (entry) => entry.providerId === providerId,
     );
@@ -438,7 +438,7 @@ scenario("generic_oauth", async (s) => {
     const refreshRequest = allTokenRequests[1]!;
     expect(refreshRequest.body.grant_type, providerId).toBe("refresh_token");
     expect(refreshRequest.body.refresh_token, providerId).toBe(
-      account.refreshToken,
+      String(account.refreshToken),
     );
     expect(refreshRequest.body.client_id, providerId).toBe(
       GENERIC_OAUTH_CLIENT_ID,
@@ -957,7 +957,7 @@ scenario("generic_oauth options headers and policies", async (s) => {
   )[1]!;
   expect(staticRefreshRequest.body.grant_type).toBe("refresh_token");
   expect(staticRefreshRequest.body.refresh_token).toBe(
-    staticAccount.refreshToken,
+    String(staticAccount.refreshToken),
   );
   expect(staticRefreshRequest.body.audience).toBe(
     "https://api.example.test",
@@ -1231,9 +1231,9 @@ scenario("generic_oauth logout", async (s) => {
   const discoveredLogout = new URL(discoveredBody.url!);
   expect(discoveredLogout.pathname).toBe("/generic/custom-discovery/logout");
   expect(discoveredLogout.searchParams.get("id_token_hint")).toBe(
-    discoveryAccount.idToken,
+    String(discoveryAccount.idToken),
   );
-  expect(discoveredSignOut.headers.get("location")).toBe(discoveredBody.url);
+  expect(discoveredSignOut.headers.get("location")).toBe(discoveredBody.url!);
   expect(await (await s.a.get("/get-session")).json()).toBeNull();
   expect(await accountRows(s)).toHaveLength(1);
 
@@ -1347,7 +1347,7 @@ scenario("generic_oauth logout", async (s) => {
   );
 });
 
-it("generic_oauth callbacks", { timeout: 600_000 }, async () => {
+it("generic_oauth callbacks", async () => {
   await runPair(genericOAuthCallbacksProfile, async (s) => {
   const genericPeer = requirePeer();
   resetPeerBehaviors();
@@ -1517,7 +1517,7 @@ it("generic_oauth callbacks", { timeout: 600_000 }, async () => {
   }
   resetPeerBehaviors();
   });
-});
+}, { timeout: 600_000 });
 
 scenario("generic_oauth link denial", async (s) => {
   const genericPeer = requirePeer();
@@ -1562,7 +1562,7 @@ scenario("generic_oauth link denial", async (s) => {
   resetPeerBehaviors();
 });
 
-it("generic_oauth link denial with disabled account linking", { timeout: 600_000 }, async () => {
+it("generic_oauth link denial with disabled account linking", async () => {
   await runPair(genericOAuthLinkDisabledProfile, async (s) => {
     const genericPeer = requirePeer();
     resetPeerBehaviors();
@@ -1583,9 +1583,9 @@ it("generic_oauth link denial with disabled account linking", { timeout: 600_000
     expect((await userRows(s))[0]!.id).toBe(user.userId);
     resetPeerBehaviors();
   });
-});
+}, { timeout: 600_000 });
 
-it("generic_oauth disabled sibling has no provider routes or schema", { timeout: 600_000 }, async () => {
+it("generic_oauth disabled sibling has no provider routes or schema", async () => {
   await runPair(genericOAuthDisabledProfile, async (s) => {
     const social = await postJson(s.a, s.profile.origin, "/sign-in/social", {
       provider: "custom-discovery",
@@ -1624,14 +1624,14 @@ it("generic_oauth disabled sibling has no provider routes or schema", { timeout:
       ).toBe(false);
     }
   });
-});
+}, { timeout: 600_000 });
 
 describe("generic OAuth configuration validation", () => {
   it("matches the pinned preset registry and rejects invalid profile/provider options", async () => {
     const contract = JSON.parse(
       await readFile(new URL("../contracts/1.7.31.json", import.meta.url), "utf8"),
     ) as { presets: string[] };
-    expect([...GENERIC_OAUTH_PRESET_NAMES].sort()).toEqual(
+    expect<string[]>([...GENERIC_OAUTH_PRESET_NAMES].sort()).toEqual(
       [...contract.presets].sort(),
     );
     expect(
@@ -1902,7 +1902,6 @@ describe("generic OAuth configuration validation", () => {
 
   it(
     "rejects invalid generic OAuth TOML at startup without leaking secrets",
-    { timeout: 360_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/generic-oauth-startup-");
@@ -2284,5 +2283,6 @@ describe("generic OAuth configuration validation", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 360_000 },
   );
 });

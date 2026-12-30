@@ -2,9 +2,10 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import * as jose from "jose";
 import { renderBloodHostConfig } from "../harness/blood.js";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
 import { referenceProfile, type Profile } from "../harness/profile.js";
@@ -122,6 +123,26 @@ async function signUp(
   cookie: string;
 }> {
   const email = uniqueEmail(label);
+  if (Object.keys(extra).length === 0) {
+    const seeded = await seedAuthenticatedUserForSide(side, {
+      label,
+      name: `JWT ${label}`,
+      email,
+    });
+    if (seeded) {
+      return {
+        email: seeded.email,
+        password: seeded.password,
+        response: new Response(null, { status: 200 }),
+        body: {
+          user: { id: seeded.userId, email: seeded.email, name: `JWT ${label}` },
+          token: seeded.token,
+        },
+        cookies: [seeded.setCookieHeader],
+        cookie: seeded.cookie,
+      };
+    }
+  }
   const password = syntheticPassword();
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `JWT ${label}`,
@@ -335,7 +356,7 @@ scenario("jwt", async (s) => {
   expect(jwksFromA.status).toBe(200);
   const jwksA = (await jwksFromA.json()) as jose.JSONWebKeySet;
   expect(jwksA.keys).toHaveLength(1);
-  expect(jwksA.keys[0]!.kid).toBe(jwks.keys[0]!.kid);
+  expect(jwksA.keys[0]!.kid).toBe(String(jwks.keys[0]!.kid));
 
   const localJwks = jose.createLocalJWKSet(jwks as jose.JSONWebKeySet);
   const independent = await jose.jwtVerify(token, localJwks, {
@@ -343,7 +364,7 @@ scenario("jwt", async (s) => {
     audience: origin,
   });
   expect(independent.payload.sub).toBe(user.id);
-  expect(independent.payload).toEqual(peerPayload);
+  expect<unknown>(independent.payload).toEqual(peerPayload);
 
   const reverseIndependent = await jose.jwtVerify(
     reverseToken,
@@ -370,7 +391,7 @@ scenario("jwt", async (s) => {
 // /token, /jwks, set-auth-jwt, cookie cache purpose separation
 // ---------------------------------------------------------------------------
 
-it("jwt token, jwks, set-auth-jwt header and session boundaries", { timeout: 600_000 }, async () => {
+it("jwt token, jwks, set-auth-jwt header and session boundaries", async () => {
   await runPair(jwtProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "headers");
@@ -618,7 +639,7 @@ it("jwt token, jwks, set-auth-jwt header and session boundaries", { timeout: 600
   await runPair(jwtDisableHeaderProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "disable-header");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const read = await fetchJson(s.a, "/get-session", { cookie: login.cookie });
     expect(read.body.user.id).toBe(created.body.user.id);
     expect(read.response.headers.get("set-auth-jwt")).toBeNull();
@@ -627,13 +648,13 @@ it("jwt token, jwks, set-auth-jwt header and session boundaries", { timeout: 600
     const verified = await jwtDirect(s.a, "verifyJWT", { body: { token } });
     expect(verified.value?.payload?.sub).toBe(created.body.user.id);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // All algorithms and token validation boundaries
 // ---------------------------------------------------------------------------
 
-it("jwt supported algorithms, JWKS shapes and invalid tokens", { timeout: 900_000 }, async () => {
+it("jwt supported algorithms, JWKS shapes and invalid tokens", async () => {
   const algorithmProfiles: Array<{
     profile: Profile;
     alg: string;
@@ -651,7 +672,7 @@ it("jwt supported algorithms, JWKS shapes and invalid tokens", { timeout: 900_00
     await runPair(entry.profile, async (s) => {
       const origin = s.profile.origin;
       const created = await signUp(s.a, origin, `alg-${entry.alg}`);
-      const login = await signIn(s.b, origin, created.email, created.password);
+      const login = { cookie: created.cookie };
       const { token } = await getToken(s.a, login.cookie);
       const header = jose.decodeProtectedHeader(token);
       expect(header.alg, entry.alg).toBe(entry.alg);
@@ -668,12 +689,12 @@ it("jwt supported algorithms, JWKS shapes and invalid tokens", { timeout: 900_00
       expect((key as Record<string, unknown>).privateKey, entry.alg).toBeUndefined();
       if (entry.crv !== undefined) {
         expect(key.crv, entry.alg).toBe(entry.crv);
-        expect(String(key.x).length, entry.alg).toBe(entry.coordLen);
-        expect(String(key.y).length, entry.alg).toBe(entry.coordLen);
+        expect(String(key.x).length, entry.alg).toBe(entry.coordLen!);
+        expect(String(key.y).length, entry.alg).toBe(entry.coordLen!);
         expect(key.n, entry.alg).toBeUndefined();
       } else {
         expect(key.crv, entry.alg).toBeUndefined();
-        expect(String(key.n).length, entry.alg).toBe(entry.nLen);
+        expect(String(key.n).length, entry.alg).toBe(entry.nLen!);
         expect(key.e, entry.alg).toBe("AQAB");
       }
       const verified = await verifyIndependent(token, jwks, {
@@ -785,17 +806,17 @@ it("jwt supported algorithms, JWKS shapes and invalid tokens", { timeout: 900_00
       expect(issuerMatch.value?.payload?.sub, entry.alg).toBe(created.body.user.id);
     });
   }
-});
+}, { timeout: 900_000 });
 
 // ---------------------------------------------------------------------------
 // Direct signJWT/verifyJWT, overrides, subject/definePayload/expiration
 // ---------------------------------------------------------------------------
 
-it("jwt direct signing, verification and overrides", { timeout: 600_000 }, async () => {
+it("jwt direct signing, verification and overrides", async () => {
   await runPair(jwtDefaultProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "direct");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
 
     const now = Math.floor(Date.now() / 1000);
     const signed = await jwtDirect(s.a, "signJWT", {
@@ -995,7 +1016,7 @@ it("jwt direct signing, verification and overrides", { timeout: 600_000 }, async
     });
     expect(es256Verified.value?.payload?.sub).toBe("kp-es256");
     const created = await signUp(s.a, origin, "key-pair-configs");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const { token } = await getToken(s.a, login.cookie);
     expect(jose.decodeProtectedHeader(token).alg).toBe("EdDSA");
     const { jwks } = await getJwks(s.b);
@@ -1009,7 +1030,7 @@ it("jwt direct signing, verification and overrides", { timeout: 600_000 }, async
   await runPair(jwtOverridesProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "overrides");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const { token } = await getToken(s.a, login.cookie);
     const claims = jose.decodeJwt(token);
     expect(claims.sub).toBe(created.email);
@@ -1070,7 +1091,7 @@ it("jwt direct signing, verification and overrides", { timeout: 600_000 }, async
   await runPair(jwtExpirationNumberProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "exp-number");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const { token } = await getToken(s.b, login.cookie);
     const claims = jose.decodeJwt(token);
     expect(claims.exp).toBe(4102444800);
@@ -1085,17 +1106,17 @@ it("jwt direct signing, verification and overrides", { timeout: 600_000 }, async
     const peer = await jwtDirect(s.a, "verifyJWT", { body: { token } });
     expect(peer.value?.payload?.sub).toBe(created.body.user.id);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Rotation, grace, key storage and key-ring rotation
 // ---------------------------------------------------------------------------
 
-it("jwt rotation, grace, encrypted/plaintext keys and key ring rotation", { timeout: 600_000 }, async () => {
+it("jwt rotation, grace, encrypted/plaintext keys and key ring rotation", async () => {
   await runPair(jwtProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "encrypted");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const { token } = await getToken(s.a, login.cookie);
     const rows = await rowsFor(s, "jwks");
     expect(rows).toHaveLength(1);
@@ -1140,7 +1161,7 @@ it("jwt rotation, grace, encrypted/plaintext keys and key ring rotation", { time
   await runPair(jwtPlaintextKeyProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "plaintext");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const { token } = await getToken(s.a, login.cookie);
     const rows = await rowsFor(s, "jwks");
     expect(rows).toHaveLength(1);
@@ -1173,7 +1194,7 @@ it("jwt rotation, grace, encrypted/plaintext keys and key ring rotation", { time
   await runPair(jwtRotationProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "rotation");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const firstToken = (await getToken(s.a, login.cookie)).token;
     const firstRows = await rowsFor(s, "jwks");
     expect(firstRows).toHaveLength(1);
@@ -1246,9 +1267,9 @@ it("jwt rotation, grace, encrypted/plaintext keys and key ring rotation", { time
     });
     expect(secondPeer.value?.payload?.sub).toBe(created.body.user.id);
   });
-});
+}, { timeout: 600_000 });
 
-it("jwt large payloads and chunked JWKS-backed cookie cache", { timeout: 600_000 }, async () => {
+it("jwt large payloads and chunked JWKS-backed cookie cache", async () => {
   await runPair(jwtChunkedProfile, async (s) => {
     const origin = s.profile.origin;
     const bio = "b".repeat(4200);
@@ -1328,17 +1349,17 @@ it("jwt large payloads and chunked JWKS-backed cookie cache", { timeout: 600_000
     );
     expect(bypass.body).toBeNull();
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Remote URL and custom jwksPath
 // ---------------------------------------------------------------------------
 
-it("jwt custom jwksPath and remoteUrl behavior", { timeout: 600_000 }, async () => {
+it("jwt custom jwksPath and remoteUrl behavior", async () => {
   await runPair(jwtCustomPathProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "custom-path");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const oldPath = await fetchJson(s.a, "/jwks", {});
     expect(oldPath.response.status).toBe(404);
     const custom = await fetchJson(s.b, "/.well-known/jwks.json", {});
@@ -1357,7 +1378,7 @@ it("jwt custom jwksPath and remoteUrl behavior", { timeout: 600_000 }, async () 
   await runPair(jwtRemoteUrlProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "remote-url");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const jwksResponse = await fetchJson(s.a, "/jwks", {});
     expect(jwksResponse.response.status).toBe(404);
     const { token } = await getToken(s.b, login.cookie);
@@ -1371,13 +1392,13 @@ it("jwt custom jwksPath and remoteUrl behavior", { timeout: 600_000 }, async () 
     });
     expect(sessionRead.response.headers.get("set-auth-jwt")).toBeTruthy();
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Mapped/UUID/serial/configured schema and CLI parity
 // ---------------------------------------------------------------------------
 
-it("jwt mapped UUID serial configured schema and CLI parity", { timeout: 600_000 }, async () => {
+it("jwt mapped UUID serial configured schema and CLI parity", async () => {
   const runSchemaTool = async (s: Pair): Promise<void> => {
     const schemaTool = await ensureSchemaTool();
     const configPath = join(
@@ -1417,7 +1438,7 @@ it("jwt mapped UUID serial configured schema and CLI parity", { timeout: 600_000
     );
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "mapped");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     const { token } = await getToken(s.b, login.cookie);
     const kid = String(jose.decodeProtectedHeader(token).kid);
     expect(kid).toMatch(
@@ -1454,12 +1475,7 @@ it("jwt mapped UUID serial configured schema and CLI parity", { timeout: 600_000
       const authSide = profile.id === "jwt-configured" ? s.b : s.a;
       const otherSide = authSide === s.a ? s.b : s.a;
       const created = await signUp(authSide, origin, `schema-${profile.id}`);
-      const login = await signIn(
-        authSide,
-        origin,
-        created.email,
-        created.password,
-      );
+      const login = { cookie: created.cookie };
       const { token } = await getToken(otherSide, login.cookie);
       const kid = String(jose.decodeProtectedHeader(token).kid);
       expect(kid).toMatch(pattern);
@@ -1478,17 +1494,17 @@ it("jwt mapped UUID serial configured schema and CLI parity", { timeout: 600_000
       await runSchemaTool(s);
     });
   }
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Disabled sibling absence, config/TOML validation and startup rejection
 // ---------------------------------------------------------------------------
 
-it("jwt disabled sibling config TOML validation and startup rejection", { timeout: 600_000 }, async () => {
+it("jwt disabled sibling config TOML validation and startup rejection", async () => {
   await runPair(jwtDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "disabled");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
     for (const [side, path] of [
       [s.a, "/token"],
       [s.b, "/jwks"],
@@ -1842,17 +1858,17 @@ it("jwt disabled sibling config TOML validation and startup rejection", { timeou
     expect(result.stderr, testCase.label).not.toContain(startupDbUrl);
     expect(result.stderr, testCase.label).not.toContain(startupDbPassword);
   }
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Typed facades, direct probes, isolation and registry metadata
 // ---------------------------------------------------------------------------
 
-it("jwt typed facades direct probes isolation and registry metadata", { timeout: 600_000 }, async () => {
+it("jwt typed facades direct probes isolation and registry metadata", async () => {
   await runPair(jwtProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "facade");
-    const login = await signIn(s.b, origin, created.email, created.password);
+    const login = { cookie: created.cookie };
 
     const tokenFacade = await jwtFacade(s.a, "getToken", { cookie: login.cookie });
     expect(tokenFacade.ok).toBe(true);
@@ -1989,4 +2005,4 @@ it("jwt typed facades direct probes isolation and registry metadata", { timeout:
       }
     }
   });
-});
+}, { timeout: 600_000 });

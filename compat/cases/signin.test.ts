@@ -1,6 +1,6 @@
 import { request as httpRequest } from "node:http";
 import type { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
@@ -887,7 +887,6 @@ scenario("enforces signin origin and media policy", async (s) => {
 
 it(
   "matches disabled and unverified sign-in responses",
-  { timeout: 240_000 },
   async () => {
     const variants: Array<{
       id: string;
@@ -987,6 +986,7 @@ it(
       });
     }
   },
+  { timeout: 240_000 },
 );
 
 it("maps matched signin profile options into Blood host TOML", () => {

@@ -94,7 +94,7 @@ Built-in Blood routes resolve sessions authoritatively against PostgreSQL (`disa
 ### Prerequisites
 
 - Blood `0.0.26` on `PATH` (`blood --version`)
-- Bun (compat runner) and Node 26 / pnpm 12.23.0 (reference peer)
+- Bun (compat runner, test harness, and reference peer) and Node 26 / pnpm 12.23.0 (building the external Better Auth reference checkout on cold cache)
 - Docker (disposable PostgreSQL 16 container) and Playwright Chromium
 - Sibling pinned Better Auth checkout at `../better-auth` on commit `4428f08025f4183537a6c29fc924d994a9f974a1`
 

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
@@ -288,7 +288,7 @@ scenario("one_time_token", async (s) => {
 // Bearer hooks, signatures, escaping, exposed headers and failures
 // ---------------------------------------------------------------------------
 
-it("bearer hooks, mixed-case schemes, escaping, signatures and failures", { timeout: 600_000 }, async () => {
+it("bearer hooks, mixed-case schemes, escaping, signatures and failures", async () => {
   await runPair(oneTimeTokenProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "bearer", { liveHttp: true });
@@ -431,13 +431,13 @@ it("bearer hooks, mixed-case schemes, escaping, signatures and failures", { time
       ((await signed.json()) as { user: { id: string } }).user.id,
     ).toBe(login.body.user.id);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // One-time-token lifecycle, errors, expiry, races and cookie suppression
 // ---------------------------------------------------------------------------
 
-it("one_time_token lifecycle, errors, expiry, races and cookie suppression", { timeout: 600_000 }, async () => {
+it("one_time_token lifecycle, errors, expiry, races and cookie suppression", async () => {
   await runPair(oneTimeTokenProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "ott");
@@ -727,13 +727,13 @@ it("one_time_token lifecycle, errors, expiry, races and cookie suppression", { t
     expect(direct.status).toBe(200);
     expect(direct.value?.token).toMatch(/^[A-Za-z0-9_-]{32}$/);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Storage modes, generators, identifier processing and expiry option
 // ---------------------------------------------------------------------------
 
-it("one_time_token storage modes, generators and identifier processing", { timeout: 600_000 }, async () => {
+it("one_time_token storage modes, generators and identifier processing", async () => {
   await runPair(oneTimeTokenHashedProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "ott-hashed");
@@ -868,13 +868,13 @@ it("one_time_token storage modes, generators and identifier processing", { timeo
     const verified = await verifyToken(s.a, origin, token);
     expect(verified.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Automatic set-ott header and verification create.before vetoes
 // ---------------------------------------------------------------------------
 
-it("one_time_token automatic header and create veto", { timeout: 600_000 }, async () => {
+it("one_time_token automatic header and create veto", async () => {
   await runPair(oneTimeTokenOttHeaderProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "ott-header", { liveHttp: true });
@@ -968,13 +968,13 @@ it("one_time_token automatic header and create veto", { timeout: 600_000 }, asyn
       expect(vetoed.status).toBe(200);
     }
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Disabled sibling and independent feature registration
 // ---------------------------------------------------------------------------
 
-it("one_time_token and bearer disabled sibling absence", { timeout: 600_000 }, async () => {
+it("one_time_token and bearer disabled sibling absence", async () => {
   await runPair(oneTimeTokenDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "disabled", { liveHttp: true });
@@ -1046,13 +1046,13 @@ it("one_time_token and bearer disabled sibling absence", { timeout: 600_000 }, a
     expect(verified.status).toBe(200);
     expect(verified.headers.get("set-auth-token")).toBeNull();
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Mapped and serial schema, CLI parity
 // ---------------------------------------------------------------------------
 
-it("one_time_token mapped and serial schema and CLI parity", { timeout: 600_000 }, async () => {
+it("one_time_token mapped and serial schema and CLI parity", async () => {
   await runPair(oneTimeTokenMappedProfile, async (s) => {
     const schema = s.profile.schema;
     await s.db.query(
@@ -1159,13 +1159,13 @@ it("one_time_token mapped and serial schema and CLI parity", { timeout: 600_000 
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Config, TOML rendering, profile validation and startup rejection
 // ---------------------------------------------------------------------------
 
-it("one_time_token config, TOML rendering and startup validation", { timeout: 600_000 }, async () => {
+it("one_time_token config, TOML rendering and startup validation", async () => {
   const rendered = renderBloodHostConfig(oneTimeTokenProfile);
   expect(rendered).toContain("bearer = true");
   expect(rendered).toContain("one_time_token = true");
@@ -1402,13 +1402,13 @@ it("one_time_token config, TOML rendering and startup validation", { timeout: 60
     expect(result.stderr, testCase.label).not.toContain(startupDbUrl);
     expect(result.stderr, testCase.label).not.toContain(startupDbPassword);
   }
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Typed facades, probe isolation and registry metadata
 // ---------------------------------------------------------------------------
 
-it("one_time_token and bearer typed facades and probe isolation", { timeout: 600_000 }, async () => {
+it("one_time_token and bearer typed facades and probe isolation", async () => {
   await runPair(oneTimeTokenProfile, async (s) => {
     const origin = s.profile.origin;
     const created = await signUp(s.a, origin, "facade");
@@ -1625,4 +1625,4 @@ it("one_time_token and bearer typed facades and probe isolation", { timeout: 600
       }
     }
   });
-});
+}, { timeout: 600_000 });

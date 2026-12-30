@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Pool } from "pg";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
@@ -934,7 +934,6 @@ function saltedSha256Hex(salt: string, value: string): string {
 
 it(
   "claims identifier storage modes, prefix overrides, custom hasher and plain fallback",
-  { timeout: 600_000 },
   async () => {
     await runPair(claimsIdentifierProfile, async (s) => {
       const table = verificationTable(s.profile);
@@ -1116,11 +1115,11 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );
 
 it(
   "claims disableCleanup preserves expired rows and returns them on lookup",
-  { timeout: 600_000 },
   async () => {
     await runPair(claimsDisableCleanupProfile, async (s) => {
       const table = verificationTable(s.profile);
@@ -1183,11 +1182,11 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );
 
 it(
   "purges older valid sibling when newest expired is found on a sweep tick",
-  { timeout: 480_000 },
   async () => {
     await runPair(claimsProfile, async (s) => {
       // This hardening is intentionally stricter than upstream's sweep, which
@@ -1338,6 +1337,7 @@ it(
       }
     });
   },
+  { timeout: 480_000 },
 );
 
 describe("claims verification option validation", () => {
@@ -1406,7 +1406,7 @@ describe("claims verification option validation", () => {
     ).toThrow(/overrides/i);
   });
 
-  it("rejects secondary-storage-only verification at startup safely", { timeout: 120_000 }, async () => {
+  it("rejects secondary-storage-only verification at startup safely", async () => {
     const profile: Profile = {
       ...baseProfile,
       id: "claims-unsupported-store",
@@ -1484,5 +1484,5 @@ describe("claims verification option validation", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
-  });
+  }, { timeout: 120_000 });
 });

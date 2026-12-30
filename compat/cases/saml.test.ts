@@ -1,16 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { createHash, createVerify, randomBytes } from "node:crypto";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
-import { expect, it } from "vitest";
+import { beforeAll, expect, it } from "bun:test";
 import * as jose from "jose";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { createSamlFixture, samlPostBody } from "../harness/saml-fixture.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
+import { addHostsEntries, removeHostsEntries } from "../harness/hosts-file.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { parseSsoConfig, withOrigin } from "../harness/profile.js";
 import { ensureSchemaTool } from "../harness/probes.js";
@@ -30,7 +31,10 @@ import {
 } from "../profiles/saml.js";
 import { OAUTH_TOKEN_TRUST_ROOTS_ENV } from "../profiles/oauth_token.js";
 
-const fixture = await createSamlFixture();
+let fixture!: Awaited<ReturnType<typeof createSamlFixture>>;
+beforeAll(async () => {
+  fixture = await createSamlFixture();
+});
 let untrustedFixture: Awaited<ReturnType<typeof createSamlFixture>> | undefined;
 async function getUntrustedFixture() {
   if (!untrustedFixture) untrustedFixture = await createSamlFixture();
@@ -1131,7 +1135,6 @@ scenario("saml response validation and metadata", async (s) => {
 
 it(
   "saml strict signed assertions clock skew algorithms and encrypted assertions",
-  { timeout: 900_000 },
   async () => {
     await runPair(samlProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1466,11 +1469,11 @@ it(
       expect(response.headers.get("location")).toBe("/dashboard");
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "saml idp initiated replay and SLO",
-  { timeout: 900_000 },
   async () => {
     await runPair(samlIdpInitiatedProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1847,11 +1850,11 @@ it(
     });
     void disabledRegister;
   },
+  { timeout: 900_000 },
 );
 
 it(
   "saml schema profiles disabled sibling config validation and facades",
-  { timeout: 900_000 },
   async () => {
     expect(() => parseSsoConfig({ saml: { unknown: true } })).toThrow(TypeError);
     expect(() =>
@@ -2562,11 +2565,11 @@ it(
     });
 
   },
+  { timeout: 900_000 },
 );
 
 it(
   "saml slo delivers oauth backchannel logout",
-  { timeout: 900_000 },
   async () => {
     const dir = await mkdtemp("/tmp/opencode/saml-backchannel-");
     const hostname = `saml-bc-${randomBytes(6).toString("hex")}.rp.example.test`;
@@ -2648,9 +2651,8 @@ it(
       server.listen(0, "127.0.0.1", () => resolve());
     });
     const port = (server.address() as AddressInfo).port;
-    const hostsPath = "/etc/hosts";
     const hostsLine = `127.0.0.1 ${hostname}`;
-    appendFileSync(hostsPath, `\n${hostsLine}\n`);
+    addHostsEntries([hostsLine]);
     const previousTrustRoots = process.env[OAUTH_TOKEN_TRUST_ROOTS_ENV];
     process.env[OAUTH_TOKEN_TRUST_ROOTS_ENV] = caCert;
     try {
@@ -2794,15 +2796,7 @@ it(
         process.env[OAUTH_TOKEN_TRUST_ROOTS_ENV] = previousTrustRoots;
       }
       try {
-        const currentHosts = readFileSync(hostsPath, "utf8");
-        writeFileSync(
-          hostsPath,
-          currentHosts
-            .split("\n")
-            .filter((line) => !line.includes(hostname))
-            .join("\n"),
-          "utf8",
-        );
+        removeHostsEntries([hostsLine]);
       } catch {
         // Best-effort cleanup.
       }
@@ -2810,4 +2804,5 @@ it(
       await rm(dir, { recursive: true, force: true });
     }
   },
+  { timeout: 900_000 },
 );

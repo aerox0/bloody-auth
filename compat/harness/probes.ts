@@ -17,8 +17,8 @@ import { fileURLToPath } from "node:url";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = resolve(COMPAT_ROOT, "..");
-const BUILD_TIMEOUT_MS = 300_000;
-const LOCK_TIMEOUT_MS = 180_000;
+const BUILD_TIMEOUT_MS = 600_000;
+const LOCK_TIMEOUT_MS = 600_000;
 const STALE_LOCK_MS = 600_000;
 
 export type ProbeName = "transport" | "formats" | "schema";
@@ -180,6 +180,15 @@ function bloodVersion(): string {
   return version;
 }
 
+function useReleaseBuild(name: BuildTargetName): boolean {
+  if (process.env.BLOOD_BUILD_DEV === "1") return false;
+  if (process.env.BLOOD_BUILD_RELEASE === "1") return true;
+  // Build the two long-running HTTP host binaries with LLVM optimizations
+  // (~2.8x faster RFC 7914 scrypt, ECDSA/RSA, and HTTP handling), while
+  // keeping small one-shot CLI/probe binaries on --dev for fast rebuilds.
+  return name === "bloody-auth" || name === "probe";
+}
+
 export async function probeFingerprint(name: BuildTargetName): Promise<string> {
   if (!isBuildTargetName(name)) {
     throw new TypeError(`Unknown probe ${String(name)}`);
@@ -198,7 +207,7 @@ export async function probeFingerprint(name: BuildTargetName): Promise<string> {
     .sort();
   const hash = createHash("sha256");
   hash.update("bloody-auth-probe-v2\n");
-  hash.update(`mode=${process.env.BLOOD_BUILD_RELEASE === "1" ? "release" : "dev"}\n`);
+  hash.update(`mode=${useReleaseBuild(name) ? "release" : "dev"}\n`);
   hash.update(`${bloodVersion()}\n`);
   for (const file of files) {
     const content = await readFile(join(REPO_ROOT, file));
@@ -322,7 +331,7 @@ async function buildProbe(
       const buildArgs = [
         "build",
         definition.entry,
-        ...(process.env.BLOOD_BUILD_RELEASE === "1" ? [] : ["--dev"]),
+        ...(useReleaseBuild(name) ? ["--release"] : ["--dev"]),
         "-o",
         temporary,
       ];

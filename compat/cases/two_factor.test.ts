@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import {
   closeDatabaseFixture,
@@ -1257,7 +1257,6 @@ scenario("two_factor trusted facade isolation", async (s) => {
 
 it(
   "runs two_factor disabled sibling without routes or schema",
-  { timeout: 600_000 },
   async () => {
     await runPair(twoFactorDisabledProfile, async (s) => {
       await clearTables(s);
@@ -1314,11 +1313,11 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );
 
 it(
   "runs two_factor skip verification and passwordless modes",
-  { timeout: 600_000 },
   async () => {
     await runPair(twoFactorSkipProfile, async (s) => {
       await clearTables(s);
@@ -1399,11 +1398,11 @@ it(
       expect(await rowsFor(s, "twoFactor")).toHaveLength(0);
     });
   },
+  { timeout: 600_000 },
 );
 
 it(
   "runs two_factor account lockout and OTP storage modes",
-  { timeout: 600_000 },
   async () => {
 
     await runPair(twoFactorLockoutProfile, async (s) => {
@@ -1519,11 +1518,11 @@ it(
       });
     }
   },
+  { timeout: 600_000 },
 );
 
 it(
   "runs two_factor plain backup storage, custom table and mapped schema",
-  { timeout: 600_000 },
   async () => {
 
     await runPair(twoFactorPlainBackupProfile, async (s) => {
@@ -1691,6 +1690,7 @@ it(
       expect(factorColumnNames).not.toContain("backupCodes");
     });
   },
+  { timeout: 600_000 },
 );
 
 scenario("two_factor cross-host challenge and trust", async (s) => {
@@ -1788,7 +1788,6 @@ scenario("two_factor cross-host challenge and trust", async (s) => {
 
 it(
   "runs two_factor custom cookie and trust max ages",
-  { timeout: 600_000 },
   async () => {
     await runPair(twoFactorShortAgeProfile, async (s) => {
       await clearTables(s);
@@ -1834,11 +1833,11 @@ it(
       ).toBe(true);
     });
   },
+  { timeout: 600_000 },
 );
 
 it(
   "validates two_factor profile, TOML startup and schema CLI parity",
-  { timeout: 600_000 },
   async () => {
     // Profile validation rejects unknown keys and arbitrary callbacks.
     expect(() =>
@@ -2040,6 +2039,7 @@ it(
     expect(standaloneRejected.stderr).not.toContain(dbPassword);
 
   },
+  { timeout: 600_000 },
 );
 
 
@@ -2194,7 +2194,6 @@ scenario("two_factor concurrent backup code conditional replace", async (s) => {
 
 it(
   "runs two_factor totp-disabled and no-otp configurations",
-  { timeout: 600_000 },
   async () => {
     await runPair(twoFactorTotpDisabledProfile, async (s) => {
       await clearTables(s);
@@ -2284,6 +2283,7 @@ it(
       );
     });
   },
+  { timeout: 600_000 },
 );
 
 
@@ -2351,7 +2351,6 @@ scenario("two_factor dont remember session semantics", async (s) => {
 
 it(
   "two_factor mapped schema CLI parity",
-  { timeout: 300_000 },
   async () => {
     await withDatabase(async (url) => {
       const profile = twoFactorMappedProfile;
@@ -2398,11 +2397,11 @@ it(
       }
     });
   },
+  { timeout: 300_000 },
 );
 
 it(
   "two_factor additive migration stays compatible with reference migrations",
-  { timeout: 300_000 },
   async () => {
     const schemaTool = await ensureSchemaTool();
     await withDatabase(async (url) => {
@@ -2445,4 +2444,5 @@ it(
       }
     });
   },
+  { timeout: 300_000 },
 );

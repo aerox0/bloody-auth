@@ -3,9 +3,14 @@ import { createHash, createHmac, randomBytes, randomInt } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
+import {
+  canFastSeedProfile,
+  FAST_TEST_PASSWORD,
+  seedAuthenticatedUser,
+} from "../harness/fast-seed.js";
 import {
   generateDeliveryCertificates,
   startDeliverySink,
@@ -269,6 +274,25 @@ async function signUpWithCookie(
   email: string,
   password: string,
 ): Promise<string> {
+  const opts = s.profile.options as Record<string, unknown>;
+  const emailVerification = opts.emailVerification as
+    | Record<string, unknown>
+    | undefined;
+  const emailOtp = (s.profile as Record<string, unknown>).emailOtp as
+    | Record<string, unknown>
+    | undefined;
+  const sendsOnSignUp =
+    emailOtp?.sendVerificationOnSignUp === true ||
+    emailVerification?.sendOnSignUp === true;
+  if (!sendsOnSignUp && canFastSeedProfile(s.profile)) {
+    const seeded = await seedAuthenticatedUser(s, {
+      email,
+      password,
+      name: "Codes User",
+      emailVerified: false,
+    });
+    return seeded.cookie;
+  }
   const response = await signUp(s, side, email, password);
   expect(response.status).toBe(200);
   return cookieHeaderFromValues(setCookieValues(response));
@@ -533,7 +557,7 @@ scenario("codes wrong purposes", async (s) => {
   expect((await verified.json() as any).user.phoneNumberVerified).toBe(true);
 });
 
-it("codes concurrent guesses, lockout and atomic attempts", { timeout: 600_000 }, async () => {
+it("codes concurrent guesses, lockout and atomic attempts", async () => {
   await runPair(codesGenerateFixedProfile, async (s) => {
     const origin = s.profile.origin;
 
@@ -677,9 +701,9 @@ it("codes concurrent guesses, lockout and atomic attempts", { timeout: 600_000 }
     expect((await phoneLocked.json() as any).code).toBe("TOO_MANY_ATTEMPTS");
     expect(origin).toBeTruthy();
   });
-});
+}, { timeout: 600_000 });
 
-it("codes expiry and resend strategies", { timeout: 600_000 }, async () => {
+it("codes expiry and resend strategies", async () => {
   await runPair(codesProfile, async (s) => {
     const email = uniqueEmail("expiry");
     const before = receiptStart();
@@ -775,7 +799,7 @@ it("codes expiry and resend strategies", { timeout: 600_000 }, async () => {
     });
     expect(signedIn.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Email OTP flows
@@ -979,7 +1003,7 @@ scenario("codes email otp flows", async (s) => {
   expect(checkSignIn.status).toBe(200);
 });
 
-it("codes email otp options and override verification", { timeout: 600_000 }, async () => {
+it("codes email otp options and override verification", async () => {
   // Options profile: 8-digit OTP, sendVerificationOnSignUp, disableSignUp.
   await runPair(codesEmailOtpOptionsProfile, async (pair) => {
     const origin = pair.profile.origin;
@@ -1048,7 +1072,7 @@ it("codes email otp options and override verification", { timeout: 600_000 }, as
     expect(verify.status).toBe(200);
     expect((await verify.json() as any).status).toBe(true);
   });
-});
+}, { timeout: 600_000 });
 
 scenario("codes email change flows", async (s) => {
   const origin = s.profile.origin;
@@ -1099,7 +1123,7 @@ scenario("codes email change flows", async (s) => {
   expect((await same.json() as any).message).toContain("Email is the same");
 
   const otherEmail = uniqueEmail("taken");
-  await signUpWithCookie(s, s.a, otherEmail, syntheticPassword());
+  await signUpWithCookie(s, s.a, otherEmail, FAST_TEST_PASSWORD);
   const takenBefore = receiptStart();
   const taken = await postJson(
     s.a,
@@ -1122,8 +1146,8 @@ scenario("codes email change flows", async (s) => {
   // Change-email OTP is bound to the requesting user and new address.
   const bindingEmailA = uniqueEmail("bind-a");
   const bindingEmailB = uniqueEmail("bind-b");
-  const cookieA = await signUpWithCookie(s, s.a, bindingEmailA, syntheticPassword());
-  const cookieB = await signUpWithCookie(s, s.a, bindingEmailB, syntheticPassword());
+  const cookieA = await signUpWithCookie(s, s.a, bindingEmailA, FAST_TEST_PASSWORD);
+  const cookieB = await signUpWithCookie(s, s.a, bindingEmailB, FAST_TEST_PASSWORD);
   const targetEmail = uniqueEmail("bind-target");
   const aBefore = receiptStart();
   expect(
@@ -1167,11 +1191,11 @@ scenario("codes email change flows", async (s) => {
   expect(own.status).toBe(200);
 });
 
-it("codes email change verify-current-email and disabled change", { timeout: 600_000 }, async () => {
+it("codes email change verify-current-email and disabled change", async () => {
   await runPair(codesChangeEmailVerifyCurrentProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("verify-current");
-    const cookie = await signUpWithCookie(s, s.a, email, syntheticPassword());
+    const cookie = await signUpWithCookie(s, s.a, email, FAST_TEST_PASSWORD);
     const newEmail = uniqueEmail("verify-current-new");
     const missing = await postJson(
       s.a,
@@ -1235,7 +1259,7 @@ it("codes email change verify-current-email and disabled change", { timeout: 600
   await runPair(codesNoSendProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("change-disabled");
-    const cookie = await signUpWithCookie(s, s.a, email, syntheticPassword());
+    const cookie = await signUpWithCookie(s, s.a, email, FAST_TEST_PASSWORD);
     const disabled = await postJson(
       s.a,
       origin,
@@ -1294,7 +1318,7 @@ it("codes email change verify-current-email and disabled change", { timeout: 600
   await runPair(codesNoSendChangeProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("no-send-change");
-    const cookie = await signUpWithCookie(s, s.a, email, syntheticPassword());
+    const cookie = await signUpWithCookie(s, s.a, email, FAST_TEST_PASSWORD);
     const change = await postJson(
       s.a,
       origin,
@@ -1304,7 +1328,7 @@ it("codes email change verify-current-email and disabled change", { timeout: 600
     );
     expect(change.status).toBe(500);
     const otherEmail = uniqueEmail("no-send-change-existing");
-    await signUpWithCookie(s, s.a, otherEmail, syntheticPassword());
+    await signUpWithCookie(s, s.a, otherEmail, FAST_TEST_PASSWORD);
     const existingChange = await postJson(
       s.a,
       origin,
@@ -1328,7 +1352,7 @@ it("codes email change verify-current-email and disabled change", { timeout: 600
       ),
     ).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Phone-number flows
@@ -1716,7 +1740,7 @@ scenario("codes phone flows", async (s) => {
   ).toBe(true);
 });
 
-it("codes phone options and verification policy", { timeout: 600_000 }, async () => {
+it("codes phone options and verification policy", async () => {
   await runPair(codesPhoneNoSignUpProfile, async (s) => {
     const phone = uniquePhone();
     const before = receiptStart();
@@ -1894,9 +1918,9 @@ it("codes phone options and verification policy", { timeout: 600_000 }, async ()
     expect(signedIn.status).toBe(200);
     expect(origin).toBeTruthy();
   });
-});
+}, { timeout: 600_000 });
 
-it("codes phone callback on verification", { timeout: 600_000 }, async () => {
+it("codes phone callback on verification", async () => {
   await runPair(codesPhoneCallbackProfile, async (s) => {
   const phone = uniquePhone();
   const before = receiptStart();
@@ -1932,13 +1956,13 @@ it("codes phone callback on verification", { timeout: 600_000 }, async () => {
     expect(payload.user?.phoneNumberVerified).toBe(true);
   }
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Storage modes, delivery failure, enumeration and isolation
 // ---------------------------------------------------------------------------
 
-it("codes email OTP storage modes", { timeout: 600_000 }, async () => {
+it("codes email OTP storage modes", async () => {
   const modes = [
     {
       profile: codesStoreHashedProfile,
@@ -2011,9 +2035,9 @@ it("codes email OTP storage modes", { timeout: 600_000 }, async () => {
       expect(signedIn.status).toBe(200);
     });
   }
-});
+}, { timeout: 600_000 });
 
-it("codes delivery failure keeps stored OTP and reports server error", { timeout: 600_000 }, async () => {
+it("codes delivery failure keeps stored OTP and reports server error", async () => {
   await runPair(codesFailureProfile, async (s) => {
     const email = uniqueEmail("delivery-fail");
     const emailSend = await s.a.post("/email-otp/send-verification-otp", {
@@ -2057,7 +2081,7 @@ it("codes delivery failure keeps stored OTP and reports server error", { timeout
 
     // Existing-user email password-reset delivery failures are swallowed too.
     const resetEmail = uniqueEmail("delivery-fail-reset");
-    await signUpWithCookie(s, s.a, resetEmail, syntheticPassword());
+    await signUpWithCookie(s, s.a, resetEmail, FAST_TEST_PASSWORD);
     const resetRequest = await s.a.post("/email-otp/request-password-reset", {
       email: resetEmail,
     });
@@ -2110,7 +2134,7 @@ it("codes delivery failure keeps stored OTP and reports server error", { timeout
       ),
     ).toHaveLength(1);
   });
-});
+}, { timeout: 600_000 });
 
 scenario("codes enumeration resistance", async (s) => {
   const unknown = uniqueEmail("enumerated");
@@ -2168,7 +2192,7 @@ scenario("codes enumeration resistance", async (s) => {
 
   // Uppercase email requests deliver to the lowercased account address.
   const email = uniqueEmail("case");
-  await signUpWithCookie(s, s.a, email, syntheticPassword());
+  await signUpWithCookie(s, s.a, email, FAST_TEST_PASSWORD);
   const upper = email.toUpperCase();
   const upperBefore = receiptStart();
   expect(
@@ -2181,7 +2205,7 @@ scenario("codes enumeration resistance", async (s) => {
   expect(otp).toHaveLength(6);
 });
 
-it("codes direct probe isolation and server-only operations", { timeout: 600_000 }, async () => {
+it("codes direct probe isolation and server-only operations", async () => {
   await runPair(codesProfile, async (s) => {
     const origin = s.profile.origin;
     for (const [method, path] of [
@@ -2275,13 +2299,13 @@ it("codes direct probe isolation and server-only operations", { timeout: 600_000
     expect(directConsumed.status).toBe(200);
     expect(directConsumed.value?.status).toBe(true);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Config, schema, migrations and CLI parity
 // ---------------------------------------------------------------------------
 
-it("codes config, TOML rendering and startup validation", { timeout: 600_000 }, async () => {
+it("codes config, TOML rendering and startup validation", async () => {
   const rendered = renderBloodHostConfig(codesProfile);
   expect(rendered).toContain("email_otp = true");
   expect(rendered).toContain("phone_number = true");
@@ -2501,9 +2525,9 @@ it("codes config, TOML rendering and startup validation", { timeout: 600_000 }, 
   expect(probeRejected.exitCode).not.toBe(0);
   expect(probeRejected.stderr).toContain("bloody_auth_server: probe_only_config");
   expect(probeRejected.stderr).not.toContain(startupSecret);
-});
+}, { timeout: 600_000 });
 
-it("codes mapped and serial schema, migrations and CLI parity", { timeout: 600_000 }, async () => {
+it("codes mapped and serial schema, migrations and CLI parity", async () => {
   await runPair(codesMappedProfile, async (s) => {
     const origin = s.profile.origin;
     const phone = uniquePhone();
@@ -2672,9 +2696,9 @@ it("codes mapped and serial schema, migrations and CLI parity", { timeout: 600_0
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("codes attempt budget zero edge semantics", { timeout: 600_000 }, async () => {
+it("codes attempt budget zero edge semantics", async () => {
   await runPair(codesZeroAttemptsProfile, async (s) => {
     const phone = uniquePhone();
     const before = receiptStart();
@@ -2724,9 +2748,9 @@ it("codes attempt budget zero edge semantics", { timeout: 600_000 }, async () =>
     expect(emailLocked.status).toBe(403);
     expect((await emailLocked.json() as any).code).toBe("TOO_MANY_ATTEMPTS");
   });
-});
+}, { timeout: 600_000 });
 
-it("codes disabled sibling has no routes or schema", { timeout: 600_000 }, async () => {
+it("codes disabled sibling has no routes or schema", async () => {
   await runPair(codesDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("disabled");
@@ -2827,9 +2851,9 @@ it("codes disabled sibling has no routes or schema", { timeout: 600_000 }, async
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("codes send-verification-otp origin and CSRF protection", { timeout: 600_000 }, async () => {
+it("codes send-verification-otp origin and CSRF protection", async () => {
   await runPair(codesOriginProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("origin");
@@ -2879,9 +2903,9 @@ it("codes send-verification-otp origin and CSRF protection", { timeout: 600_000 
     );
     expect(allowed.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
-it("codes disabled siblings omit routes and schema", { timeout: 600_000 }, async () => {
+it("codes disabled siblings omit routes and schema", async () => {
   await runPair(codesEmailOtpOnlyProfile, async (s) => {
     const origin = s.profile.origin;
     const phoneSend = await postJson(s.a, origin, "/phone-number/send-otp", {
@@ -2946,7 +2970,7 @@ it("codes disabled siblings omit routes and schema", { timeout: 600_000 }, async
     expect(names).toContain("phoneNumber");
     expect(names).toContain("phoneNumberVerified");
   });
-});
+}, { timeout: 600_000 });
 
 it("codes profile validation rejects malformed options", () => {
   const profile = referenceProfile(codesProfile);
@@ -3075,7 +3099,7 @@ it("codes profile validation rejects malformed options", () => {
   );
 });
 
-it("codes phone two-factor login challenge", { timeout: 600_000 }, async () => {
+it("codes phone two-factor login challenge", async () => {
   await runPair(codesPhoneTwoFactorProfile, async (s) => {
     const origin = s.profile.origin;
     const phone = uniquePhone();
@@ -3147,9 +3171,9 @@ it("codes phone two-factor login challenge", { timeout: 600_000 }, async () => {
     expect(completed.status).toBe(200);
     expect((await completed.json() as any).token.length).toBeGreaterThan(0);
   });
-});
+}, { timeout: 600_000 });
 
-it("codes verification create-before veto preserves pinned error codes", { timeout: 600_000 }, async () => {
+it("codes verification create-before veto preserves pinned error codes", async () => {
   await runPair(codesVetoProfile, async (s) => {
     const email = uniqueEmail("veto-email");
     const emits = sideEmitsEffects(s, s.a);
@@ -3207,7 +3231,7 @@ it("codes verification create-before veto preserves pinned error codes", { timeo
     }
 
     const resetEmail = uniqueEmail("veto-reset");
-    await signUpWithCookie(s, s.a, resetEmail, syntheticPassword());
+    await signUpWithCookie(s, s.a, resetEmail, FAST_TEST_PASSWORD);
     const resetBefore = receiptStart();
     const reset = await s.a.post("/email-otp/request-password-reset", {
       email: resetEmail,
@@ -3247,9 +3271,9 @@ it("codes verification create-before veto preserves pinned error codes", { timeo
       expect((await signIn.json() as any).code).toBe("PHONE_NUMBER_NOT_VERIFIED");
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("codes pinned numeric option values and zero otp length semantics", { timeout: 600_000 }, async () => {
+it("codes pinned numeric option values and zero otp length semantics", async () => {
   await runPair(codesLargeNumericProfile, async (s) => {
     const email = uniqueEmail("large-numeric");
     const emailBefore = receiptStart();
@@ -3324,9 +3348,9 @@ it("codes pinned numeric option values and zero otp length semantics", { timeout
       ),
     ).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
-it("codes email generator prefix and suffix kinds", { timeout: 600_000 }, async () => {
+it("codes email generator prefix and suffix kinds", async () => {
   await runPair(codesEmailPrefixProfile, async (s) => {
     const email = uniqueEmail("prefix-gen");
     const before = receiptStart();
@@ -3353,9 +3377,9 @@ it("codes email generator prefix and suffix kinds", { timeout: 600_000 }, async 
     expect(otp).toMatch(/^\d{6}99$/);
     expect((await s.b.post("/sign-in/email-otp", { email, otp })).status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
-it("codes validateUserInfo gates email-OTP and phone sign-up", { timeout: 600_000 }, async () => {
+it("codes validateUserInfo gates email-OTP and phone sign-up", async () => {
   await runPair(codesValidateProfile, async (s) => {
     const email = uniqueEmail("validate-email");
     const before = receiptStart();
@@ -3395,9 +3419,9 @@ it("codes validateUserInfo gates email-OTP and phone sign-up", { timeout: 600_00
     expect(phoneBody.message).toBe("Codes signup blocked");
     expect(await rowsFor(s, "user", `"phoneNumber" = '${phone}'`)).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
-it("codes phone prefix verifyOTP mode", { timeout: 600_000 }, async () => {
+it("codes phone prefix verifyOTP mode", async () => {
   await runPair(codesPhonePrefixVerifyProfile, async (s) => {
     const phone = uniquePhone();
     const before = receiptStart();
@@ -3418,9 +3442,9 @@ it("codes phone prefix verifyOTP mode", { timeout: 600_000 }, async () => {
     expect(verified.status).toBe(200);
     expect((await verified.json() as any).user.phoneNumberVerified).toBe(true);
   });
-});
+}, { timeout: 600_000 });
 
-it("codes dont_remember marker honored by email-OTP and phone session issuance", { timeout: 600_000 }, async () => {
+it("codes dont_remember marker honored by email-OTP and phone session issuance", async () => {
   await runPair(codesProfile, async (s) => {
     const origin = s.profile.origin;
     const marker = `better-auth.dont_remember=${signedCookieValue(
@@ -3499,7 +3523,7 @@ it("codes dont_remember marker honored by email-OTP and phone session issuance",
     )}`;
     const email = uniqueEmail("marker-verify");
     const signupBefore = receiptStart();
-    await signUpWithCookie(s, s.a, email, syntheticPassword());
+    await signUpWithCookie(s, s.a, email, FAST_TEST_PASSWORD);
     const before = receiptStart();
     expect(
       (await s.a.post("/email-otp/send-verification-otp", {
@@ -3522,9 +3546,9 @@ it("codes dont_remember marker honored by email-OTP and phone session issuance",
     expect(body.token?.length).toBeGreaterThan(0);
     assertSessionOnlyWithMarker(verified, "email-otp verify-email auto sign-in");
   });
-});
+}, { timeout: 600_000 });
 
-it("codes reset password rollback keeps OTP usable", { timeout: 600_000 }, async () => {
+it("codes reset password rollback keeps OTP usable", async () => {
   await runPair(codesProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("rollback-email");
@@ -3635,9 +3659,9 @@ it("codes reset password rollback keeps OTP usable", { timeout: 600_000 }, async
     });
     expect(retriedPhone.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
-it("codes admin create-user phone drop and banned 2FA ordering", { timeout: 600_000 }, async () => {
+it("codes admin create-user phone drop and banned 2FA ordering", async () => {
   await runPair(codesPhoneTwoFactorAdminProfile, async (s) => {
     const origin = s.profile.origin;
     const adminEmail = uniqueEmail("phone-admin");
@@ -3883,9 +3907,9 @@ it("codes admin create-user phone drop and banned 2FA ordering", { timeout: 600_
       typeof ((await unbannedVerify.json()) as { token?: string }).token,
     ).toBe("string");
   });
-});
+}, { timeout: 600_000 });
 
-it("codes verification update hooks effects, mutation, veto and no-update", { timeout: 600_000 }, async () => {
+it("codes verification update hooks effects, mutation, veto and no-update", async () => {
   const waitForHooks = async (
     s: Pair,
     predicate: (names: string[]) => boolean,
@@ -4066,9 +4090,9 @@ it("codes verification update hooks effects, mutation, veto and no-update", { ti
   });
 
 
-});
+}, { timeout: 600_000 });
 
-it("codes email verification and password-reset hook effects", { timeout: 600_000 }, async () => {
+it("codes email verification and password-reset hook effects", async () => {
   await runPair(codesHooksProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("hooks");
@@ -4155,4 +4179,4 @@ it("codes email verification and password-reset hook effects", { timeout: 600_00
     }
     expect(origin).toBeTruthy();
   });
-});
+}, { timeout: 600_000 });

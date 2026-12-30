@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario } from "../harness/pair.js";
@@ -477,7 +477,6 @@ describe("envelopes profiles and startup", () => {
 
   it(
     "rejects invalid BETTER_AUTH_SECRETS key rings at host startup without leaking secrets",
-    { timeout: 180_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const toml = renderBloodHostConfig(envelopesProfile);
@@ -582,6 +581,7 @@ describe("envelopes profiles and startup", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 180_000 },
   );
 
   it(

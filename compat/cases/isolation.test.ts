@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "bun:test";
 import {
   closeDatabaseFixture,
   queryAdmin,
@@ -208,7 +208,6 @@ describe("isolated reference pair", () => {
 
   it(
     "clears a failed template cache entry so a retry succeeds",
-    { timeout: 60_000 },
     async () => {
       const key = `isolation-template-failure-${randomBytes(6).toString("hex")}`;
       const failure = await withDatabase(async () => {}, {
@@ -242,11 +241,11 @@ describe("isolated reference pair", () => {
         "verification",
       ]);
     },
+    { timeout: 60_000 },
   );
 
   it(
     "recreates an incomplete deterministic template before reuse",
-    { timeout: 60_000 },
     async () => {
       const key = `isolation-partial-template-${randomBytes(6).toString("hex")}`;
       const templateName = templateDatabaseName(key, true);
@@ -274,6 +273,7 @@ describe("isolated reference pair", () => {
       );
       expect(comment.rows[0]?.comment).toMatch(/^bloody_auth_template_ready:/);
     },
+    { timeout: 60_000 },
   );
 
   it("passes Headers instances and plain headers over private IPC", async () => {

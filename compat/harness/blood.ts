@@ -6429,7 +6429,7 @@ async function waitForReadiness(
     } catch {
       // The listener may not be accepting yet; retry until the deadline.
     }
-    await delay(50);
+    await delay(10);
   }
   throw new Error(
     redact(
@@ -6600,11 +6600,12 @@ export async function startBlood(
         }
       }
     }
-    for (const process of [...processes].reverse()) {
-      try {
-        await terminateProcess(process);
-      } catch (error) {
-        cleanupErrors.push(error);
+    const termResults = await Promise.allSettled(
+      [...processes].reverse().map((proc) => terminateProcess(proc)),
+    );
+    for (const result of termResults) {
+      if (result.status === "rejected") {
+        cleanupErrors.push(result.reason);
       }
     }
     try {

@@ -1,4 +1,4 @@
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { runSdk } from "../harness/browser.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario } from "../harness/pair.js";
@@ -193,7 +193,6 @@ scenario("routes HTTP sides to named peers with one cookie jar", async (s) => {
 
 it(
   "runs concurrent pairs with the same profile on isolated ephemeral origins",
-  { timeout: 120_000 },
   async () => {
     const origins: string[] = [];
     const run = async (label: string) => {
@@ -239,11 +238,11 @@ it(
     expect(origins).toHaveLength(expectedOrigins);
     expect(new Set(origins).size).toBe(expectedOrigins);
   },
+  { timeout: 120_000 },
 );
 
 it(
   "runs the browser SDK against a non-default mount",
-  { timeout: 120_000 },
   async () => {
     const profile = {
       ...defaultProfile,
@@ -294,11 +293,11 @@ it(
       ]);
     });
   },
+  { timeout: 120_000 },
 );
 
 it(
   "preserves configured additional trusted origins in the reference worker",
-  { timeout: 120_000 },
   async () => {
     const extraOrigin = "https://extra-origin.example.test";
     const profile = {
@@ -330,4 +329,5 @@ it(
       expect(body.user?.email).toBe(fixture.user.email);
     });
   },
+  { timeout: 120_000 },
 );

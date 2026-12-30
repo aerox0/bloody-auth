@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "bun:test";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import type { Profile } from "../harness/profile.js";
@@ -1799,7 +1799,7 @@ scenario("credentials", async (s) => {
 // non-BMP characters counting as two units).
 // ---------------------------------------------------------------------------
 describe("credentials variants", () => {
-  it("enforces UTF-16 password bounds across credential endpoints", { timeout: 600_000 }, async () => {
+  it("enforces UTF-16 password bounds across credential endpoints", async () => {
     await runPair(credentialsBoundsProfile, async (s) => {
       const origin = s.profile.origin;
       const email = uniqueEmail("bounds");
@@ -1921,9 +1921,9 @@ describe("credentials variants", () => {
         expect(newVerify.status).toBe(200);
       });
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("uses renamed schema/table/column mappings and public additional fields", { timeout: 600_000 }, async () => {
+  it("uses renamed schema/table/column mappings and public additional fields", async () => {
     await runPair(credentialsMappedProfile, async (s) => {
       const origin = s.profile.origin;
       const email = uniqueEmail("mapped");
@@ -2035,9 +2035,9 @@ describe("credentials variants", () => {
       // The renamed schema/table mapping is the physical target.
       expect(physical.schema).toBe("auth_alt");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("enforces origin checks on HTTP but not on trusted direct calls", { timeout: 600_000 }, async () => {
+  it("enforces origin checks on HTTP but not on trusted direct calls", async () => {
     await runPair(credentialsOriginProfile, async (s) => {
       const origin = s.profile.origin;
       const oldPassword = "Origin-Old-Pass-1";
@@ -2322,5 +2322,5 @@ describe("credentials variants", () => {
     }
   }
     });
-  });
+  }, { timeout: 600_000 });
 });

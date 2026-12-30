@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import {
   collectExports,
   collectOptionRows,
@@ -14,6 +14,14 @@ import type { Inventory } from "../harness/inventory.js";
 const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const contractPath = resolve(compatRoot, "contracts/1.7.31.json");
 const cloneRoot = "../../better-auth";
+
+let cachedInventoryPromise: Promise<Inventory> | null = null;
+function getSharedInventory(): Promise<Inventory> {
+  if (!cachedInventoryPromise) {
+    cachedInventoryPromise = inventory(cloneRoot);
+  }
+  return cachedInventoryPromise;
+}
 
 const adminCoveredOperations = new Set([
   "setRole",
@@ -285,7 +293,7 @@ const organizationCoveredOperations = new Set([
 
 describe("versioned contract inventory", () => {
   it("keeps hidden operations", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const missing = structuredClone(x);
     missing.rows = missing.rows.filter(
       (row) => !(row.feature === "core" && row.operation === "setPassword"),
@@ -298,7 +306,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("merges duplicate option declarations without splitting union type text", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const typeOf = (operation: string) =>
       x.rows.find((row) => row.operation === operation)?.schema.type;
 
@@ -324,7 +332,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("tracks every server-only operation named by upstream security tests", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const hidden = x.rows.filter((row) => row.visibility === "server-only");
     const operations = hidden.map((row) => row.operation);
 
@@ -345,7 +353,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("records provenance, activation, schema, errors and covered/uncovered status for every row", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const keys = new Set<string>();
 
     expect(x.rows.length).toBeGreaterThan(0);
@@ -618,7 +626,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("keeps a committed per-row coverage matrix with configs, pairings, hosts and results", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const matrixPath = resolve(compatRoot, "contracts/coverage-matrix.json");
     const matrix = JSON.parse(await readFile(matrixPath, "utf8")) as {
       schema: number;
@@ -1252,7 +1260,7 @@ describe("versioned contract inventory", () => {
       expect(entry?.publicErrors).toEqual(row.publicErrors);
       expect(entry?.status).toBe(row.status);
       if (row.status === "covered") {
-        expect(["03", "04", "05", "06"]).toContain(entry?.planGate);
+        expect(["03", "04", "05", "06"]).toContain(entry?.planGate ?? "");
         expect(entry?.results).toBe("passed");
         expect(entry?.configs.length).toBeGreaterThan(0);
         expect(entry?.cases.length).toBeGreaterThan(0);
@@ -1884,7 +1892,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("inventories companion package subpath and client exports", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const exports = x.rows.filter((row) => row.mode === "package-export");
 
     for (const [feature, operation] of [
@@ -1939,7 +1947,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("resolves helper and middleware public errors", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const setPassword = x.rows.find(
       (row) => row.feature === "core" && row.operation === "setPassword",
     );
@@ -1980,7 +1988,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("walks imported option types and fails on unresolved type and export targets", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const options = x.rows.filter((row) => row.mode === "option");
     const operations = new Set(options.map((row) => row.operation));
     for (const operation of [
@@ -2015,7 +2023,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("tracks checkpoint security tests and fails when a required test is absent", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const sources = new Set(
       x.rows
         .filter((row) => row.mode === "security-test")
@@ -2048,7 +2056,7 @@ describe("versioned contract inventory", () => {
   });
 
   it("reports changed and added rows as well as removed rows", async () => {
-    const x = await inventory(cloneRoot);
+    const x = await getSharedInventory();
     const changed = structuredClone(x);
     const target = changed.rows.find(
       (row) => row.operation === "getSession" && row.method === "GET",

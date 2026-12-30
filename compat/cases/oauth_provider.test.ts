@@ -1,5 +1,5 @@
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { renderBloodHostConfig } from "../harness/blood.js";
@@ -974,7 +974,6 @@ function signClientAssertion(
 
 it(
   "oauth_provider rotate client keys with client assertion",
-  { timeout: 600_000 },
   async () => {
     await runPair(oauthProviderKeyRotationProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1359,6 +1358,7 @@ it(
       expect(raceStatuses[1], JSON.stringify([raceA, raceB])).toBe(409);
     });
   },
+  { timeout: 600_000 },
 );
 
 async function signUpWithEmail(
@@ -1385,7 +1385,6 @@ async function signUpWithEmail(
 
 it(
   "oauth_provider disabled and profile-specific configuration",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthProviderDisabledProfile, async (s) => {
       for (const [path, method] of [
@@ -1621,11 +1620,11 @@ it(
       expect(accepted.status, await accepted.clone().text()).toBe(201);
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_provider privileges and conditional schema profiles",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthProviderPrivilegesProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1775,6 +1774,7 @@ it(
       });
     }
   },
+  { timeout: 900_000 },
 );
 
 function canonicalSortedQuery(params: URLSearchParams): string {
@@ -2424,7 +2424,6 @@ scenario("oauth_provider authorize prompts claims and continue", async (s) => {
 
 it(
   "oauth_provider initial access tokens and schema CLI parity",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthProviderInitialTokenProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2534,11 +2533,11 @@ it(
       });
     }
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_provider client assertion clock tolerance",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthProviderClockToleranceProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2607,11 +2606,11 @@ it(
       expect(expOutsideTolerance).toMatchObject({ ok: false, status: 401 });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_provider prefix encrypted select account and post login profiles",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthProviderPrefixProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2930,6 +2929,7 @@ it(
       expect(noneUrl.searchParams.get("error")).toBe("interaction_required");
     });
   },
+  { timeout: 900_000 },
 );
 
 scenario("oauth_provider facade coverage", async (s) => {
@@ -3197,7 +3197,6 @@ scenario("oauth_provider facade coverage", async (s) => {
 
 it(
   "oauth_provider config profile validation and redaction",
-  { timeout: 900_000 },
   async () => {
     const baseOAuth = oauthProviderProfile.oauthProvider!;
     const invalidConfigs: Array<{ config: Record<string, unknown>; match: RegExp }> = [
@@ -3335,4 +3334,5 @@ it(
       expect(badIssuer.output).not.toContain("not-a-valid-url");
     });
   },
+  { timeout: 900_000 },
 );

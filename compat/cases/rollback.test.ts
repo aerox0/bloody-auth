@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
 import type { BrowserContext, Page } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   ensureBloodHosts,
   renderBloodHostConfig,
@@ -787,7 +787,6 @@ scenario("reversible rollout", async (s: Pair) => {
 describe("rolling deployment and rollback rehearsals", () => {
   it(
     "reversible rollout on Blood-created schema (bloody_auth_schema apply)",
-    { timeout: 360_000 },
     async () => {
       const pairings: Array<{
         label: string;
@@ -897,6 +896,7 @@ describe("rolling deployment and rollback rehearsals", () => {
         }
       }
     },
+    { timeout: 360_000 },
   );
 
   // -------------------------------------------------------------------------
@@ -905,7 +905,6 @@ describe("rolling deployment and rollback rehearsals", () => {
 
   it(
     "additive schema upgrade preview/apply and rollback accept new credentials and refuse old ones",
-    { timeout: 360_000 },
     async () => {
       for (const creator of ["upstream", "blood"] as const) {
         const proxy = await startProxy({
@@ -1226,6 +1225,7 @@ describe("rolling deployment and rollback rehearsals", () => {
         }
       }
     },
+    { timeout: 360_000 },
   );
 
   // -------------------------------------------------------------------------
@@ -1234,7 +1234,6 @@ describe("rolling deployment and rollback rehearsals", () => {
 
   it(
     "key rotation phases (old -> multi-key overlap -> retired) preserve encrypted artifacts during overlap and reject retired keys",
-    { timeout: 300_000 },
     async () => {
       const key0 = randomBytes(32).toString("base64url");
       const key1 = randomBytes(32).toString("base64url");
@@ -1653,6 +1652,7 @@ describe("rolling deployment and rollback rehearsals", () => {
         },
       );
     },
+    { timeout: 300_000 },
   );
 
   // -------------------------------------------------------------------------
@@ -1661,7 +1661,6 @@ describe("rolling deployment and rollback rehearsals", () => {
 
   it(
     "concurrent mixed load and contention across upstream and Blood preserve all commits with zero stale grants",
-    { timeout: 240_000 },
     async () => {
       const proxy = await startProxy({
         origin: "http://localhost:0",
@@ -1835,6 +1834,7 @@ describe("rolling deployment and rollback rehearsals", () => {
         await proxy.close();
       }
     },
+    { timeout: 240_000 },
   );
 
   // -------------------------------------------------------------------------
@@ -1843,7 +1843,6 @@ describe("rolling deployment and rollback rehearsals", () => {
 
   it(
     "interrupted transactions leave zero partial state and redacted failure capture strips all secrets",
-    { timeout: 240_000 },
     async () => {
       const proxy = await startProxy({
         origin: "http://localhost:0",
@@ -2013,6 +2012,7 @@ describe("rolling deployment and rollback rehearsals", () => {
         await proxy.close();
       }
     },
+    { timeout: 240_000 },
   );
 
   // -------------------------------------------------------------------------
@@ -2021,7 +2021,6 @@ describe("rolling deployment and rollback rehearsals", () => {
 
   it(
     "graceful worker shutdown reports /ready 503 while draining and leaves zero abandoned DB connections",
-    { timeout: 180_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       await withDatabase(
@@ -2243,6 +2242,7 @@ describe("rolling deployment and rollback rehearsals", () => {
         { retainDatabase: false },
       );
     },
+    { timeout: 180_000 },
   );
 
   // -------------------------------------------------------------------------
@@ -2251,7 +2251,6 @@ describe("rolling deployment and rollback rehearsals", () => {
 
   it(
     "pool exhaustion fails cleanly on acquire timeout without leaking secrets and recovers once connections free",
-    { timeout: 180_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       await withDatabase(
@@ -2511,5 +2510,6 @@ describe("rolling deployment and rollback rehearsals", () => {
         { retainDatabase: false },
       );
     },
+    { timeout: 180_000 },
   );
 });

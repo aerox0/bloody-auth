@@ -10,7 +10,11 @@ import {
 } from "pg";
 import { closeSharedBrowser } from "./browser-runtime.js";
 import { withResourceOwner, type ResourceOwner } from "./ownership.js";
-import { closeReferencePool, livePeers } from "./peer.js";
+import {
+  closeReferencePool,
+  livePeers,
+  pruneCustomEnvReferenceWorkers,
+} from "./peer.js";
 import {
   POSTGRES_IMAGE,
   POSTGRES_SERVER_ARGS,
@@ -561,7 +565,31 @@ export async function queryAdmin<T extends QueryResultRow = QueryResultRow>(
   );
 }
 
-export async function closeDatabaseFixture(): Promise<void> {
+export async function closeDatabaseFixture(options?: {
+  force?: boolean;
+}): Promise<void> {
+  if (!options?.force && process.env.BLOODY_PERSISTENT_WORKER === "1") {
+    const errors: unknown[] = [];
+    for (const peer of [...livePeers].reverse()) {
+      try {
+        await peer.close();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    try {
+      await pruneCustomEnvReferenceWorkers();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length > 0) {
+      const message = errors
+        .map((error) => (error instanceof Error ? error.message : String(error)))
+        .join("; ");
+      throw new Error(`Database fixture teardown failed: ${message}`);
+    }
+    return;
+  }
   if (fixtureStartup) {
     try {
       await fixtureStartup;

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import {
   startChecksPeer,
@@ -283,7 +283,7 @@ scenario("checks", async (s) => {
 // CAPTCHA providers, policies and request filtering
 // ---------------------------------------------------------------------------
 
-it("checks captcha cloudflare, policies, filtering and ordering", { timeout: 600_000 }, async () => {
+it("checks captcha cloudflare, policies, filtering and ordering", async () => {
   await runPair(checksProfile, async (s) => {
     const origin = s.profile.origin;
     const checksPeer = requirePeer();
@@ -843,9 +843,9 @@ it("checks captcha cloudflare, policies, filtering and ordering", { timeout: 600
     expect((await timedOut.json() as any).code).toBe("UNKNOWN_ERROR");
     expect(await userRowsByEmail(s, email)).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
-it("checks captcha wildcard, custom endpoints, base path, origin and rate limit", { timeout: 600_000 }, async () => {
+it("checks captcha wildcard, custom endpoints, base path, origin and rate limit", async () => {
   await runPair(checksWildcardSingleProfile, async (s) => {
     const origin = s.profile.origin;
     const checksPeer = requirePeer();
@@ -961,13 +961,13 @@ it("checks captcha wildcard, custom endpoints, base path, origin and rate limit"
     expect(second.status).toBe(429);
     expect(checksPeer.captchaRequests).toHaveLength(1);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Have I Been Pwned range queries, parsing and password paths
 // ---------------------------------------------------------------------------
 
-it("checks have i been pwned ranges, parsing and failures", { timeout: 600_000 }, async () => {
+it("checks have i been pwned ranges, parsing and failures", async () => {
   await runPair(checksProfile, async (s) => {
     const origin = s.profile.origin;
     const checksPeer = requirePeer();
@@ -1342,9 +1342,9 @@ it("checks have i been pwned ranges, parsing and failures", { timeout: 600_000 }
     expect((await backupCodes.json() as any).code).toBe("PASSWORD_COMPROMISED");
     expect(checksPeer.hibpRequests).toHaveLength(2);
   });
-});
+}, { timeout: 600_000 });
 
-it("checks password paths across reset, change and admin flows", { timeout: 600_000 }, async () => {
+it("checks password paths across reset, change and admin flows", async () => {
   await runPair(checksPasswordPathsProfile, async (s) => {
     const origin = s.profile.origin;
     const checksPeer = requirePeer();
@@ -1559,13 +1559,13 @@ it("checks password paths across reset, change and admin flows", { timeout: 600_
     expect(phoneOk.status).toBe(200);
     expect(checksPeer.hibpRequests.length).toBeGreaterThan(0);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Disabled sibling, config/TOML/startup validation, façades and probe isolation
 // ---------------------------------------------------------------------------
 
-it("checks disabled sibling has no checks and no peer calls", { timeout: 600_000 }, async () => {
+it("checks disabled sibling has no checks and no peer calls", async () => {
   await runPair(checksDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const checksPeer = requirePeer();
@@ -1646,9 +1646,9 @@ it("checks disabled sibling has no checks and no peer calls", { timeout: 600_000
     expect(toml).not.toContain("[auth.captcha]");
     expect(toml).toContain("[auth.haveibeenpwned]");
   });
-});
+}, { timeout: 600_000 });
 
-it("checks config, TOML rendering and startup validation", { timeout: 600_000 }, async () => {
+it("checks config, TOML rendering and startup validation", async () => {
   const toml = renderBloodHostConfig(checksProfile);
   expect(toml).toContain("captcha = true");
   expect(toml).toContain("haveibeenpwned = true");
@@ -1862,9 +1862,9 @@ it("checks config, TOML rendering and startup validation", { timeout: 600_000 },
       await rm(directory, { recursive: true, force: true });
     }
   }
-});
+}, { timeout: 600_000 });
 
-it("checks typed facade and probe isolation", { timeout: 600_000 }, async () => {
+it("checks typed facade and probe isolation", async () => {
   await runPair(checksProfile, async (s) => {
     const origin = s.profile.origin;
     const checksPeer = requirePeer();
@@ -1945,4 +1945,4 @@ it("checks typed facade and probe isolation", { timeout: 600_000 }, async () => 
       ).toBe(false);
     }
   });
-});
+}, { timeout: 600_000 });

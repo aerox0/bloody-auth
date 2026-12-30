@@ -3,7 +3,7 @@ import { createHash, scryptSync } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { ensureProbe } from "../harness/probes.js";
 import {
   pinnedReference,
@@ -258,8 +258,8 @@ it("distinguishes textual salt and normalized input", async () => {
   expect(await reference.password.verifyPassword(textSaltHash, "Abc12345")).toBe(true);
   expect(await reference.password.verifyPassword(binarySaltHash, "Ａbc12345")).toBe(false);
   expect(await reference.password.verifyPassword(textSaltHash, "Abc12346")).toBe(false);
-  expect(expectedString(textVector, "keyHex")).toBe(textSaltHash.split(":")[1]);
-  expect(expectedString(binaryVector, "keyHex")).toBe(binarySaltHash.split(":")[1]);
+  expect(expectedString(textVector, "keyHex")).toBe(textSaltHash.split(":")[1]!);
+  expect(expectedString(binaryVector, "keyHex")).toBe(binarySaltHash.split(":")[1]!);
   expect(expectedString(binaryVector, "keyHex")).not.toBe(
     expectedString(textVector, "keyHex"),
   );

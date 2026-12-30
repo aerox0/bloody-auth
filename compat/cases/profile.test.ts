@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import { profileForCase } from "../harness/pair.js";
 import { livePeers, startReference } from "../harness/peer.js";
 import {
@@ -252,7 +252,7 @@ describe("scenario profiles", () => {
       options: mappingOptions,
     } as unknown as Profile;
     const reference = referenceProfile(profile);
-    expect(reference.options).toEqual(mappingOptions);
+    expect<unknown>(reference.options).toEqual(mappingOptions);
     expect(() =>
       referenceProfile({
         ...profile,

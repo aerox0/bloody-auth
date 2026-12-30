@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { ensureProbe } from "../harness/probes.js";
 import { pinnedReference } from "../harness/vectors.js";
 
@@ -153,7 +153,7 @@ it("bounds concurrent derivations with the configured memory budget", async () =
   expect(result.peakActiveBytes).toBe(result.configuredBudgetBytes);
 });
 
-it("matches RFC 7914 and fixed-salt library vectors", { timeout: 300_000 }, () => {
+it("matches RFC 7914 and fixed-salt library vectors", () => {
   const run = spawnSync(
     "blood",
     ["test", "--release", "src/crypto/password_tests.blood"],
@@ -185,4 +185,4 @@ it("matches RFC 7914 and fixed-salt library vectors", { timeout: 300_000 }, () =
   expect(Number(failed)).toBe(0);
   expect(Number(skipped)).toBe(0);
   expect(Number(refused)).toBe(0);
-});
+}, { timeout: 300_000 });

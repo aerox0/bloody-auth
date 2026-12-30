@@ -3,7 +3,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Pool } from "pg";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
 import {
@@ -993,7 +993,7 @@ scenario("organization access and permissions", async (s) => {
   expect(((await afterDelete.json()) as { code?: string }).code).toBe("ORGANIZATION_NOT_FOUND");
 });
 
-it("organization custom roles and permissions", { timeout: 600_000 }, async () => {
+it("organization custom roles and permissions", async () => {
   await runPair(organizationCustomRolesProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1070,9 +1070,9 @@ it("organization custom roles and permissions", { timeout: 600_000 }, async () =
     expect(unknownInvite.status).toBe(400);
     expect(((await unknownInvite.json()) as { message?: string }).message).toContain("ROLE_NOT_FOUND");
   });
-});
+}, { timeout: 600_000 });
 
-it("organization hook veto and hook effect ordering", { timeout: 600_000 }, async () => {
+it("organization hook veto and hook effect ordering", async () => {
   await runPair(organizationVetoProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1185,9 +1185,9 @@ it("organization hook veto and hook effect ordering", { timeout: 600_000 }, asyn
       ).toBe(true);
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("organization and team hook data mutations match pinned semantics", { timeout: 600_000 }, async () => {
+it("organization and team hook data mutations match pinned semantics", async () => {
   await runPair(organizationMutationHooksProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1420,9 +1420,9 @@ it("organization and team hook data mutations match pinned semantics", { timeout
     expect(inviteRows).toHaveLength(1);
     expect("teamId" in inviteRows[0]!).toBe(false);
   });
-});
+}, { timeout: 600_000 });
 
-it("organization limits, owner protections and two-factor active switching", { timeout: 600_000 }, async () => {
+it("organization limits, owner protections and two-factor active switching", async () => {
   await runPair(organizationLimitsProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1594,9 +1594,9 @@ it("organization limits, owner protections and two-factor active switching", { t
     expect(cleared.status).toBe(200);
     expect(await cleared.json()).toBeNull();
   });
-});
+}, { timeout: 600_000 });
 
-it("organization multi-hook sequential effects and veto", { timeout: 600_000 }, async () => {
+it("organization multi-hook sequential effects and veto", async () => {
   await runPair(organizationMultiHookProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1736,9 +1736,9 @@ it("organization multi-hook sequential effects and veto", { timeout: 600_000 }, 
       ).toHaveLength(1);
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("organization option toggles, creator role, resend/cancel and allow-create controls", { timeout: 600_000 }, async () => {
+it("organization option toggles, creator role, resend/cancel and allow-create controls", async () => {
   await runPair(organizationOptionsProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1865,9 +1865,9 @@ it("organization option toggles, creator role, resend/cancel and allow-create co
     );
     expect(await rowsFor(s, "organization")).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
-it("organization disabled sibling has no routes or schema", { timeout: 600_000 }, async () => {
+it("organization disabled sibling has no routes or schema", async () => {
   await runPair(organizationDisabledProfile, async (s) => {
     await clearTables(s);
     const email = `disabled-${randomBytes(6).toString("hex")}@example.test`;
@@ -1948,9 +1948,9 @@ it("organization disabled sibling has no routes or schema", { timeout: 600_000 }
       expect(summary.operations.some((op) => op.id === "createOrganization")).toBe(false);
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("organization mapped schema, additional fields, ID strategies and schema CLI parity", { timeout: 600_000 }, async () => {
+it("organization mapped schema, additional fields, ID strategies and schema CLI parity", async () => {
   await runPair(organizationMappedProfile, async (s) => {
     await clearTables(s, "auth_alt");
     await s.db.query(
@@ -2318,9 +2318,9 @@ it("organization mapped schema, additional fields, ID strategies and schema CLI 
       }
     });
   }
-});
+}, { timeout: 600_000 });
 
-it("validates organization profile, TOML startup and additive migrations", { timeout: 600_000 }, async () => {
+it("validates organization profile, TOML startup and additive migrations", async () => {
   expect(() =>
     referenceProfile({
       ...organizationProfile,
@@ -2645,4 +2645,4 @@ it("validates organization profile, TOML startup and additive migrations", { tim
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
