@@ -5750,15 +5750,11 @@ export async function closeReferencePool(): Promise<void> {
   closingReferencePool = true;
   const handles = [...liveReferenceWorkers].reverse();
   referenceIdleWorkers.clear();
-  const errors: unknown[] = [];
-  for (const handle of handles) {
-    try {
-      await handle.kill();
-    } catch (error) {
-      errors.push(error);
-    }
-  }
+  const results = await Promise.allSettled(handles.map((handle) => handle.kill()));
   closingReferencePool = false;
+  const errors = results
+    .filter((res): res is PromiseRejectedResult => res.status === "rejected")
+    .map((res) => res.reason);
   if (errors.length > 0) {
     const message = errors
       .map((error) => (error instanceof Error ? error.message : String(error)))

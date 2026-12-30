@@ -771,16 +771,22 @@ export function buildExecutedReports(input: BuildReportsInput): PublicReport[] {
 }
 
 async function detectBloodRuntime(): Promise<BloodRuntime> {
-  const { stdout } = await execFileAsync("blood", ["--version"], {
-    encoding: "utf8",
-    maxBuffer: 1024 * 1024,
-  });
-  const text = stdout.trim();
-  const versionMatch = text.match(/\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b/);
-  const version = versionMatch?.[1] ?? process.env.BLOOD_VERSION ?? "0.0.25";
-  const commitMatch = text.match(/\b([0-9a-f]{40})\b/i);
-  const commit = commitMatch?.[1] ?? "";
-  return { version, commit };
+  try {
+    const { stdout } = await execFileAsync("blood", ["--version"], {
+      encoding: "utf8",
+      maxBuffer: 1024 * 1024,
+    });
+    const text = stdout.trim();
+    const versionMatch = text.match(
+      /\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b/,
+    );
+    const version = versionMatch?.[1] ?? process.env.BLOOD_VERSION ?? "0.0.26";
+    const commitMatch = text.match(/\b([0-9a-f]{40})\b/i);
+    const commit = commitMatch?.[1] ?? "";
+    return { version, commit };
+  } catch {
+    return { version: process.env.BLOOD_VERSION ?? "0.0.26", commit: "" };
+  }
 }
 
 async function detectRepositoryCommit(): Promise<string> {
@@ -821,16 +827,26 @@ async function detectPostgresServerVersion(): Promise<string> {
 }
 
 export async function emitPublicReportsFromRun(options: {
-  junitPath: string;
-  ledgerDir: string;
+  junitPath?: string;
+  junitPaths?: readonly string[];
+  ledgerDir?: string;
+  ledgerDirs?: readonly string[];
   outputDir: string;
   inventoryPath?: string;
   matrixPath?: string;
   interactionsPath?: string;
 }): Promise<EmitReportsResult> {
+  const junitPaths = [
+    ...(options.junitPath ? [options.junitPath] : []),
+    ...(options.junitPaths ?? []),
+  ];
+  const ledgerDirs = [
+    ...(options.ledgerDir ? [options.ledgerDir] : []),
+    ...(options.ledgerDirs ?? []),
+  ];
   const [
-    junitXml,
-    pairingObservations,
+    junitXmlList,
+    ledgerLists,
     inventoryRaw,
     matrixRaw,
     betterAuthPin,
@@ -838,8 +854,8 @@ export async function emitPublicReportsFromRun(options: {
     blood,
     serverVersion,
   ] = await Promise.all([
-    readFile(options.junitPath, "utf8").catch(() => ""),
-    parsePairingLedger(options.ledgerDir),
+    Promise.all(junitPaths.map((p) => readFile(p, "utf8").catch(() => ""))),
+    Promise.all(ledgerDirs.map((dir) => parsePairingLedger(dir))),
     readFile(options.inventoryPath ?? DEFAULT_INVENTORY_PATH, "utf8"),
     readFile(options.matrixPath ?? DEFAULT_MATRIX_PATH, "utf8"),
     pin("../../better-auth"),
@@ -853,7 +869,21 @@ export async function emitPublicReportsFromRun(options: {
   const interactions = loadInteractions(
     options.interactionsPath ?? DEFAULT_INTERACTIONS_PATH,
   );
-  const executedFiles = parseJunitReport(junitXml);
+  const executedFiles = new Map<string, ExecutedFileOutcome>();
+  for (const xml of junitXmlList) {
+    for (const [file, outcome] of parseJunitReport(xml)) {
+      const prev = executedFiles.get(file);
+      if (!prev) {
+        executedFiles.set(file, { ...outcome });
+      } else {
+        prev.tests += outcome.tests;
+        prev.failures += outcome.failures;
+        prev.errors += outcome.errors;
+        prev.skipped += outcome.skipped;
+      }
+    }
+  }
+  const pairingObservations = ledgerLists.flat();
 
   const reports = buildExecutedReports({
     inventory,
@@ -907,4 +937,78 @@ export async function emitPublicReportsFromRun(options: {
     observedHosts: [...observedHosts].sort(),
     observedPairings: [...observedPairings].sort(),
   };
+}
+
+async function discoverShardInputs(rawRoot: string): Promise<{
+  junitPaths: string[];
+  ledgerDirs: string[];
+}> {
+  const junitPaths: string[] = [];
+  const ledgerDirs: string[] = [];
+  const walk = async (dir: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "ledger") {
+          ledgerDirs.push(full);
+        } else {
+          await walk(full);
+        }
+      } else if (entry.isFile() && entry.name.endsWith(".xml")) {
+        junitPaths.push(full);
+      }
+    }
+  };
+  await walk(resolve(rawRoot));
+  junitPaths.sort();
+  ledgerDirs.sort();
+  return { junitPaths, ledgerDirs };
+}
+
+async function runCli(): Promise<void> {
+  const args = process.argv.slice(2);
+  let rawRoot = "";
+  let outDir = "";
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--raw-root") {
+      rawRoot = args[i + 1] ?? "";
+      i += 1;
+      continue;
+    }
+    if (arg === "--out-dir") {
+      outDir = args[i + 1] ?? "";
+      i += 1;
+      continue;
+    }
+    throw new Error(`Unknown CLI argument: ${arg}`);
+  }
+  if (!rawRoot || !outDir) {
+    throw new Error(
+      "Usage: bun harness/report-emitter.ts --raw-root <dir> --out-dir <dir>",
+    );
+  }
+  const { junitPaths, ledgerDirs } = await discoverShardInputs(rawRoot);
+  const summary = await emitPublicReportsFromRun({
+    junitPaths,
+    ledgerDirs,
+    outputDir: outDir,
+  });
+  console.log(
+    `Merged ${junitPaths.length} JUnit file(s) and ${ledgerDirs.length} ledger dir(s) -> ${summary.filesWritten} redacted public report(s) (${summary.emittedCases} case observation(s), hosts=[${summary.observedHosts.join(",")}])`,
+  );
+}
+
+const invokedPath = process.argv[1] ? resolve(process.argv[1]) : "";
+if (invokedPath === fileURLToPath(import.meta.url)) {
+  void runCli().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
 }

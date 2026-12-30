@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
 import { referenceProfile, type Profile } from "../harness/profile.js";
@@ -161,6 +162,7 @@ async function signUp(
   side: Side,
   origin: string,
   label: string,
+  options: { liveHttp?: boolean } = {},
 ): Promise<{
   email: string;
   password: string;
@@ -168,6 +170,26 @@ async function signUp(
   body: { user: { id: string; email: string } };
 }> {
   const email = uniqueEmail(label);
+  if (!options.liveHttp) {
+    const seeded = await seedAuthenticatedUserForSide(side, {
+      label,
+      name: `OTT ${label}`,
+      email,
+      createSession: false,
+    });
+    if (seeded) {
+      const body = { user: { id: seeded.userId, email: seeded.email } };
+      return {
+        email: seeded.email,
+        password: seeded.password,
+        response: new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+        body,
+      };
+    }
+  }
   const password = syntheticPassword();
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `OTT ${label}`,
@@ -269,7 +291,7 @@ scenario("one_time_token", async (s) => {
 it("bearer hooks, mixed-case schemes, escaping, signatures and failures", { timeout: 600_000 }, async () => {
   await runPair(oneTimeTokenProfile, async (s) => {
     const origin = s.profile.origin;
-    const created = await signUp(s.a, origin, "bearer");
+    const created = await signUp(s.a, origin, "bearer", { liveHttp: true });
     expect(created.response.headers.get("set-auth-token")).toBeTruthy();
     expect(
       created.response.headers.get("access-control-expose-headers"),
@@ -855,7 +877,7 @@ it("one_time_token storage modes, generators and identifier processing", { timeo
 it("one_time_token automatic header and create veto", { timeout: 600_000 }, async () => {
   await runPair(oneTimeTokenOttHeaderProfile, async (s) => {
     const origin = s.profile.origin;
-    const created = await signUp(s.a, origin, "ott-header");
+    const created = await signUp(s.a, origin, "ott-header", { liveHttp: true });
     const ottHeader = created.response.headers.get("set-ott");
     expect(ottHeader).toMatch(/^[A-Za-z0-9_-]{32}$/);
     expect(
@@ -882,7 +904,9 @@ it("one_time_token automatic header and create veto", { timeout: 600_000 }, asyn
 
   await runPair(oneTimeTokenProfile, async (s) => {
     const origin = s.profile.origin;
-    const created = await signUp(s.a, origin, "ott-no-header");
+    const created = await signUp(s.a, origin, "ott-no-header", {
+      liveHttp: true,
+    });
     expect(created.response.headers.get("set-ott")).toBeNull();
     expect(
       created.response.headers.get("access-control-expose-headers"),
@@ -892,7 +916,7 @@ it("one_time_token automatic header and create veto", { timeout: 600_000 }, asyn
   await runPair(oneTimeTokenOttHeaderVetoProfile, async (s) => {
     const origin = s.profile.origin;
     const emits = s.pairing.a === "upstream" || s.pairing.bloodMode === "embedded";
-    const created = await signUp(s.a, origin, "ott-veto");
+    const created = await signUp(s.a, origin, "ott-veto", { liveHttp: true });
     if (emits) {
       expect(created.response.headers.get("set-ott")).toBeNull();
       expect(
@@ -953,7 +977,7 @@ it("one_time_token automatic header and create veto", { timeout: 600_000 }, asyn
 it("one_time_token and bearer disabled sibling absence", { timeout: 600_000 }, async () => {
   await runPair(oneTimeTokenDisabledProfile, async (s) => {
     const origin = s.profile.origin;
-    const created = await signUp(s.a, origin, "disabled");
+    const created = await signUp(s.a, origin, "disabled", { liveHttp: true });
     expect(created.response.headers.get("set-auth-token")).toBeNull();
     expect(created.response.headers.get("set-ott")).toBeNull();
     const login = await signIn(s.a, origin, created.email, created.password);
@@ -999,7 +1023,9 @@ it("one_time_token and bearer disabled sibling absence", { timeout: 600_000 }, a
 
   await runPair(bearerOnlyProfile, async (s) => {
     const origin = s.profile.origin;
-    const created = await signUp(s.a, origin, "bearer-only");
+    const created = await signUp(s.a, origin, "bearer-only", {
+      liveHttp: true,
+    });
     expect(created.response.headers.get("set-auth-token")).toBeTruthy();
     const login = await signIn(s.a, origin, created.email, created.password);
     const cookie = sessionCookieFromResponse(login.response);
@@ -1009,7 +1035,7 @@ it("one_time_token and bearer disabled sibling absence", { timeout: 600_000 }, a
 
   await runPair(oneTimeTokenNoBearerProfile, async (s) => {
     const origin = s.profile.origin;
-    const created = await signUp(s.a, origin, "no-bearer");
+    const created = await signUp(s.a, origin, "no-bearer", { liveHttp: true });
     expect(created.response.headers.get("set-auth-token")).toBeNull();
     const login = await signIn(s.a, origin, created.email, created.password);
     const cookie = sessionCookieFromResponse(login.response);

@@ -36,12 +36,12 @@ DEALINGS IN THE SOFTWARE.
 
 ---
 
-## 2. Blood Toolchain & Standard Packages (`v0.0.25`)
+## 2. Blood Toolchain & Standard Packages (`v0.0.26`)
 
-- **Upstream Repository:** <https://github.com/anomalyco/blood/tree/v0.0.25>
-- **Pinned Commit (`package.lock`):** `427981f4d5a53da52eaa1f70b75170bd23c2de46`
+- **Upstream Repository:** <https://github.com/anomalyco/blood/tree/v0.0.26>
+- **Pinned Commit (`package.lock`):** `5e39bf1df33b6f948a10ad29dc8060682bf0233d`
 - **Locked Packages (`package.lock`):** `html`, `http`, `pg`, `pool`, `schedule`, `sql`, `sql.pg`, `tls`, `tls.io`, `toml`
-- **Source License File:** Blood `v0.0.25` distribution `LICENSE` (and upstream third-party attributions in Blood's `THIRD-PARTY-NOTICES.md`, including Unicode License V3 data tables, Project Wycheproof Apache-2.0 test vectors, Zstandard BSD-3-Clause deflate planner, and libdeflate MIT match search).
+- **Source License File:** Blood `v0.0.26` distribution `LICENSE` (and upstream third-party attributions in Blood's `THIRD-PARTY-NOTICES.md`, including Unicode License V3 data tables, Project Wycheproof Apache-2.0 test vectors, Zstandard BSD-3-Clause deflate planner, and libdeflate MIT match search).
 
 ```text
 MIT License

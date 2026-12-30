@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
+import {
+  canFastSeedProfile,
+  seedAuthenticatedUser,
+} from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { migrateReference } from "../harness/peer.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
@@ -168,6 +172,7 @@ async function signUpUser(
     emailColumn?: string;
     verifiedColumn?: string;
     roleColumn?: string;
+    liveHttp?: boolean;
   } = {},
 ): Promise<{
   email: string;
@@ -176,6 +181,32 @@ async function signUpUser(
   userId: string;
   signupBody: Record<string, unknown>;
 }> {
+  if (!options.liveHttp && canFastSeedProfile(s.profile)) {
+    const seeded = await seedAuthenticatedUser(s, {
+      label,
+      name: options.name,
+      email: options.email,
+      emailVerified: true,
+      schema: options.schema,
+      userTable: options.userTable,
+      emailColumn: options.emailColumn,
+      verifiedColumn: options.verifiedColumn,
+      roleColumn: options.roleColumn,
+      createSession: options.signIn !== false,
+    });
+    return {
+      email: seeded.email,
+      password: seeded.password,
+      cookie: seeded.cookie,
+      userId: seeded.userId,
+      signupBody: {
+        id: seeded.userId,
+        email: seeded.email,
+        name: seeded.name,
+        emailVerified: true,
+      },
+    };
+  }
   const email =
     options.email ?? `${label}-${randomBytes(6).toString("hex")}@example.test`;
   const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
@@ -228,6 +259,21 @@ async function makeAdminViaDb(
   roleColumn = "role",
   schema = "public",
 ): Promise<{ email: string; password: string; cookie: string; userId: string }> {
+  if (canFastSeedProfile(s.profile)) {
+    const seeded = await seedAuthenticatedUser(s, {
+      label,
+      emailVerified: true,
+      role: "admin",
+      roleColumn,
+      schema,
+    });
+    return {
+      email: seeded.email,
+      password: seeded.password,
+      cookie: seeded.cookie,
+      userId: seeded.userId,
+    };
+  }
   const created = await signUpUser(s, side, label, { signIn: false });
   await s.db.query(
     `UPDATE "${schema}"."user" SET "${roleColumn}" = $1 WHERE "id" = $2`,
@@ -358,7 +404,10 @@ scenario("admin", async (s) => {
   expect(adminId.length).toBeGreaterThan(0);
 
   // Default role and admin fields in signup/sign-in output.
-  const target = await signUpUser(s, s.a, "target", { name: "Zulu Target" });
+  const target = await signUpUser(s, s.a, "target", {
+    name: "Zulu Target",
+    liveHttp: true,
+  });
   const nonAdmin = await signUpUser(s, s.a, "non-admin");
   expect(target.signupBody.role).toBe("user");
   expect(target.signupBody.banned).toBe(false);
@@ -2144,7 +2193,7 @@ it("admin edge option values match pinned semantics", { timeout: 600_000 }, asyn
   await runPair(adminEdgeProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
-    const actor = await signUpUser(s, s.a, "edge-actor");
+    const actor = await signUpUser(s, s.a, "edge-actor", { liveHttp: true });
     expect(actor.signupBody.role).toBe("user,admin");
     const hp = await postJson(
       s.a,

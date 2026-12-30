@@ -38,6 +38,7 @@ export type SideClient = {
   get(path: string): Promise<Response>;
   post(path: string, body: object): Promise<Response>;
   request(path: string, init: RequestInit): Promise<Response>;
+  setCookie(setCookieHeader: string): void;
 };
 
 export type TestProxy = {
@@ -305,6 +306,9 @@ function createSideClient(
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
+    },
+    setCookie(setCookieHeader) {
+      jar.store(new URL(proxyOrigin), [setCookieHeader]);
     },
   };
 }

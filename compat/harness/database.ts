@@ -14,6 +14,7 @@ import { closeReferencePool, livePeers } from "./peer.js";
 import {
   POSTGRES_IMAGE,
   POSTGRES_SERVER_ARGS,
+  postgresTmpfsArgs,
   SHARED_PG_INFO_ENV,
 } from "./postgres-image.js";
 
@@ -138,6 +139,8 @@ async function launchContainer(): Promise<FixtureContainer> {
           "--detach",
           "--publish",
           "127.0.0.1::5432",
+          "--shm-size=512m",
+          ...postgresTmpfsArgs(),
           "--env",
           "POSTGRES_PASSWORD",
           "--env",
@@ -237,10 +240,10 @@ function sharedFixtureInfo(): SharedPgInfo | null {
 }
 
 async function validateSharedContainer(info: SharedPgInfo): Promise<void> {
-  const identity = await docker([
+  const inspected = await docker([
     "inspect",
     "--format",
-    '{{.Id}}\n{{.State.Running}}\n{{index .Config.Labels "bloody-auth.compat.shared"}}\n{{index .Config.Labels "bloody-auth.compat.run"}}',
+    '{{.Id}}\n{{.State.Running}}\n{{index .Config.Labels "bloody-auth.compat.shared"}}\n{{index .Config.Labels "bloody-auth.compat.run"}}\n{{json .NetworkSettings.Ports}}',
     info.containerId,
   ]).catch((error: unknown) => {
     throw new Error(
@@ -248,7 +251,7 @@ async function validateSharedContainer(info: SharedPgInfo): Promise<void> {
       { cause: error },
     );
   });
-  const [id, running, sharedLabel, runLabel] = identity.split("\n");
+  const [id, running, sharedLabel, runLabel, portsRaw] = inspected.split("\n");
   if (
     id !== info.containerId ||
     running !== "true" ||
@@ -259,13 +262,7 @@ async function validateSharedContainer(info: SharedPgInfo): Promise<void> {
       "Shared PostgreSQL fixture container identity does not match metadata",
     );
   }
-  const portsRaw = await docker([
-    "inspect",
-    "--format",
-    "{{json .NetworkSettings.Ports}}",
-    info.containerId,
-  ]);
-  const ports = JSON.parse(portsRaw) as Record<
+  const ports = JSON.parse(portsRaw ?? "{}") as Record<
     string,
     Array<{ HostIp?: string; HostPort?: string }> | null
   >;
@@ -287,7 +284,7 @@ async function connectSharedFixture(
   await validateSharedContainer(info);
   const adminPool = new Pool({
     connectionString: connectionUrl(info.password, info.port, "postgres"),
-    max: 4,
+    max: 12,
   });
   adminPool.on("error", () => {});
   try {
@@ -460,7 +457,7 @@ export async function withDatabase<T>(
         );
         cloneLocked = true;
         await cloneClient.query(
-          `CREATE DATABASE "${database}" TEMPLATE "${templateName}"`,
+          `CREATE DATABASE "${database}" TEMPLATE "${templateName}" STRATEGY FILE_COPY`,
         );
         ownedDatabases.add(database);
         cloned = true;

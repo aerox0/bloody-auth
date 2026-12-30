@@ -3,7 +3,7 @@
 This document defines the threat model, pure-Blood runtime dependency audit, security controls, residual risks, and independent specialist review record for **Bloody Auth**.
 
 > **CRITICAL PRE-ALPHA CRYPTOGRAPHY & TLS WARNING:**
-> Bloody Auth targets **Blood `0.0.25`**, whose official documentation explicitly warns that its standard-library cryptography and TLS implementations are **unaudited pre-alpha software** (see [Blood v0.0.25 `pkg/README.md`](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/README.md)). In addition, Bloody Auth implements several Better Auth wire codecs and protocols in minimal pure Blood over `std` primitives (`AES-256-CBC` / `A256CBC-HS512`, `XChaCha20-Poly1305`, `RS256` / `PS256` / `ES256` / `ES512` / `EdDSA` JOSE helpers, `HMAC-SHA-1` TOTP, WebAuthn/CBOR verification, EIP-191/secp256k1 SIWE recovery, SAML XML canonicalization/XMLDSig/XML Encryption/DEFLATE, and Unicode NFKC/SpecialCasing). **Independent specialist security review is currently `Pending`.** Passing compatibility tests proves behavioral parity against controlled fixtures—it does **not** establish production security parity.
+> Bloody Auth targets **Blood `0.0.26`**, whose official documentation explicitly warns that its standard-library cryptography and TLS implementations are **unaudited pre-alpha software** (see [Blood v0.0.26 `pkg/README.md`](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/README.md)). In addition, Bloody Auth implements several Better Auth wire codecs and protocols in minimal pure Blood over `std` primitives (`AES-256-CBC` / `A256CBC-HS512`, `XChaCha20-Poly1305`, `RS256` / `PS256` / `ES256` / `ES512` / `EdDSA` JOSE helpers, `HMAC-SHA-1` TOTP, WebAuthn/CBOR verification, EIP-191/secp256k1 SIWE recovery, SAML XML canonicalization/XMLDSig/XML Encryption/DEFLATE, and Unicode NFKC/SpecialCasing). **Independent specialist security review is currently `Pending`.** Passing compatibility tests proves behavioral parity against controlled fixtures—it does **not** establish production security parity.
 
 ---
 
@@ -16,6 +16,7 @@ Every member of `workspace.blood` has a distinct deployment role and capability 
 | `src/` | `bloody_auth` (library) | Embedded pure-Blood auth library (`configure`, `handle`, `call`, `inspect_schema`, `preview`, `apply`, `declarations`) | None (host-provided) | Server-only `Policy.Trusted` / `Visibility.Private` operations require explicit `TrustedContext { trusted: true }`; never exposed via HTTP router |
 | `settings/` | `bloody_auth_settings` (library) | TOML config loader, environment-reference resolver, fail-closed startup validator | None | Reads `[server]`/`[auth]` settings and env vars; rejects inline secrets where env references are required |
 | `server/` | `bloody_auth_server` (`bloody_auth_server.main`) | Production standalone HTTP host (`serve <config.toml>`) | Separate public auth listener (`[server] host:port`) + private readiness listener (`[server] ready_host:ready_port`) | Supplies `ProbeDirect.None` — zero test fixtures, zero probe hooks, zero runtime DDL |
+| `server_runtime/` | `bloody_auth_server_runtime` (library) | Shared HTTP server/sidecar host runtime library imported by `server/` and `compat/probes/` | Provided by caller (`serve` / `sidecar`) | No `entry` root; standalone caller wires `ProbeDirect.None` |
 | `tools/` | `bloody_auth_schema` (`bloody_auth_schema.main`), `bloody_auth_types` (`bloody_auth_types.main`), `bloody_auth_admin` (`bloody_auth_admin.main`) | Operational CLIs: schema `check`/`preview`/`apply`, strict `.d.ts` generation, privileged `secret`/`check`/`create-admin` | None | `bloody_auth_admin create-admin` reads JSON from private stdin only (`MAX_STDIN_BYTES = 65_536`), never CLI argv, and never binds HTTP |
 | `compat/probes/` | `bloody_auth_probe` (`main`, `transport`, `formats`, `schema`) | **Test-only** harness binary (`fixture_login`, hook/delivery capture, direct-call IPC) | Localhost test harness only | **Never linked** into `src/`, `settings/`, `server/`, or `tools/` |
 
@@ -25,25 +26,25 @@ Every member of `workspace.blood` has a distinct deployment role and capability 
 
 ### Pure-Blood Runtime Verification
 
-- **Zero native crypto wrappers, zero FFI, zero Node.js runtime service.** All production targets compile strictly under Blood `0.0.25` with zero C/Rust/OpenSSL/Node runtime bindings.
+- **Zero native crypto wrappers, zero FFI, zero Node.js runtime service.** All production targets compile strictly under Blood `0.0.26` with zero C/Rust/OpenSSL/Node runtime bindings.
 - All JavaScript/TypeScript packages in `compat/package.json` (`better-auth@1.7.31`, `pg`, `tough-cookie`, `vitest`, `playwright`, `typescript`, `esbuild`, framework bindings) live **exclusively** in the external compatibility test harness and are never compiled into or shipped with any Blood binary.
 
 ### Locked Runtime Dependencies (`package.lock`)
 
-All 10 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.25` monorepo tag at commit `427981f4d5a53da52eaa1f70b75170bd23c2de46` with verified BLAKE3 content hashes:
+All 10 locked dependencies in `package.lock` resolve to the pinned Blood `v0.0.26` monorepo tag at commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d` with verified BLAKE3 content hashes:
 
 | Locked Package | Path in `anomalyco/blood` | Pinned Ref / Commit | BLAKE3 Hash | Transitive Deps | Declared Capabilities |
 | --- | --- | --- | --- | --- | --- |
-| `html` | `pkg/html` | `427981f4d5a53da52eaa1f70b75170bd23c2de46` | `blake3:e81883ec...e5fa0f7` | none | none |
-| `http` | `pkg/http` | `refs/tags/v0.0.25` (`427981f4...`) | `blake3:3b9ff866...ef9ee95` | `html`, `schedule`, `tls`, `tls.io` | `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler` |
-| `pg` | `pkg/pg` | `refs/tags/v0.0.25` (`427981f4...`) | `blake3:854971af...c4e1f7af` | `tls`, `tls.io` | `.Clock`, `.Fs`, `.Net`, `.Random` |
-| `pool` | `pkg/pool` | `427981f4d5a53da52eaa1f70b75170bd23c2de46` | `blake3:9ce12f36...805b652e0` | none | none |
-| `schedule` | `pkg/schedule` | `427981f4d5a53da52eaa1f70b75170bd23c2de46` | `blake3:71475867...b8b6c7c6b` | none | `.Clock` |
-| `sql` | `pkg/sql` | `refs/tags/v0.0.25` (`427981f4...`) | `blake3:66e20123...155a67a0` | none | `.Clock` |
-| `sql.pg` | `pkg/sql/pg` | `refs/tags/v0.0.25` (`427981f4...`) | `blake3:b7d3026a...c00429` | `pg`, `pool`, `sql`, `tls` | `.Clock`, `.Fs`, `.Net`, `.Random` |
-| `tls` | `pkg/tls` | `refs/tags/v0.0.25` (`427981f4...`) | `blake3:d93e44a6...d1a4136` | none | `.Fs` |
-| `tls.io` | `pkg/tls/io` | `427981f4d5a53da52eaa1f70b75170bd23c2de46` | `blake3:3fcfe596...3d69c` | `tls` | `.Fs`, `.Net` |
-| `toml` | `pkg/toml` | `refs/tags/v0.0.25` (`427981f4...`) | `blake3:8544f6e7...32c179c` | none | none |
+| `html` | `pkg/html` | `5e39bf1df33b6f948a10ad29dc8060682bf0233d` | `blake3:16460216...7702b20` | none | none |
+| `http` | `pkg/http` | `refs/tags/v0.0.26` (`5e39bf1d...`) | `blake3:4132cdf3...8dc4b4b` | `html`, `schedule`, `tls`, `tls.io` | `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler` |
+| `pg` | `pkg/pg` | `refs/tags/v0.0.26` (`5e39bf1d...`) | `blake3:22bdfe90...3cb6505` | `tls`, `tls.io` | `.Clock`, `.Fs`, `.Net`, `.Random` |
+| `pool` | `pkg/pool` | `5e39bf1df33b6f948a10ad29dc8060682bf0233d` | `blake3:9ce12f36...5b652e0` | none | none |
+| `schedule` | `pkg/schedule` | `5e39bf1df33b6f948a10ad29dc8060682bf0233d` | `blake3:6c4a1890...0acd288` | none | `.Clock` |
+| `sql` | `pkg/sql` | `refs/tags/v0.0.26` (`5e39bf1d...`) | `blake3:50749264...e6b935e` | none | `.Clock` |
+| `sql.pg` | `pkg/sql/pg` | `refs/tags/v0.0.26` (`5e39bf1d...`) | `blake3:4cf99976...f236444` | `pg`, `pool`, `sql`, `tls` | `.Clock`, `.Fs`, `.Net`, `.Random` |
+| `tls` | `pkg/tls` | `refs/tags/v0.0.26` (`5e39bf1d...`) | `blake3:51a776da...dbda80f` | none | `.Fs` |
+| `tls.io` | `pkg/tls/io` | `5e39bf1df33b6f948a10ad29dc8060682bf0233d` | `blake3:0c1048d3...7b6f929` | `tls` | `.Fs`, `.Net` |
+| `toml` | `pkg/toml` | `refs/tags/v0.0.26` (`5e39bf1d...`) | `blake3:8a6e9b43...0174becc` | none | none |
 
 ### Workspace Capability Grants (`workspace.blood`)
 
@@ -86,7 +87,7 @@ Package-level capability scopes:
 - **JOSE / OIDC / WebAuthn / SIWE / SAML:** Pure-Blood `EdDSA` (Ed25519), `ES256` (P-256), `ES512` (P-521), `PS256` (RSA-PSS), `RS256` (RSA PKCS#1 v1.5), WebAuthn attestation verification (unsupported vendor trust-anchor formats `tpm`/`android-key`/`android-safetynet`/`apple` fail closed), EIP-191/secp256k1 low-s recovery, and SAML XMLDSig/XML Encryption.
 - **Webhook raw-byte verification:** Stripe webhooks verify HMAC signatures strictly over raw wire bytes with timestamp tolerance before any JSON mutation or DB write.
 - **TLS & outbound verification:** Outbound HTTPS (`pg`/`sql.pg`, OAuth/OIDC/JWKS/CIMD/CAPTCHA/HIBP/delivery webhooks) uses Blood's `tls` / `tls.io` with certificate and hostname validation; private-IP SSRF protections fail closed unless explicitly overridden in test-only profiles.
-- **Unaudited status:** All Blood `0.0.25` `std.crypto`/`tls` primitives and pure-Blood codecs remain **unaudited pre-alpha** and require independent specialist cryptographic review before any production security claim.
+- **Unaudited status:** All Blood `0.0.26` `std.crypto`/`tls` primitives and pure-Blood codecs remain **unaudited pre-alpha** and require independent specialist cryptographic review before any production security claim.
 
 ### 3.4 Trusted Forwarding, Origin & CSRF Protection
 
@@ -117,9 +118,9 @@ Package-level capability scopes:
 
 | Assessment Scope | Status | Independent Reviewer | Review Date(s) | Version / Commit Scope | Finding Dispositions |
 | --- | --- | --- | --- | --- | --- |
-| Pure-Blood Cryptography & Blood `0.0.25` `std.crypto`/`tls` Review | **Pending** | _Unassigned — requires independent specialist_ | _Pending_ | _Pending (target: Better Auth `v1.7.31` / Blood `0.0.25`)_ | _Pending_ |
-| Auth Protocol, Session, OAuth/OIDC, SAML, SCIM, WebAuthn & HTTP Surface Review | **Pending** | _Unassigned — requires independent specialist_ | _Pending_ | _Pending (target: Better Auth `v1.7.31` / Blood `0.0.25`)_ | _Pending_ |
-| Runtime Dependency & Capability Audit (`workspace.blood` + `package.lock`) | **Completed (Internal Baseline)** | Repository maintainers (automated + manual inspection) | `2026-12-29` | Blood `0.0.25` (`427981f4d5a53da52eaa1f70b75170bd23c2de46`), `package.lock` | 0 external non-Blood runtime deps; Blood `0.0.25` pre-alpha crypto/TLS risk explicitly open |
+| Pure-Blood Cryptography & Blood `0.0.26` `std.crypto`/`tls` Review | **Pending** | _Unassigned — requires independent specialist_ | _Pending_ | _Pending (target: Better Auth `v1.7.31` / Blood `0.0.26`)_ | _Pending_ |
+| Auth Protocol, Session, OAuth/OIDC, SAML, SCIM, WebAuthn & HTTP Surface Review | **Pending** | _Unassigned — requires independent specialist_ | _Pending_ | _Pending (target: Better Auth `v1.7.31` / Blood `0.0.26`)_ | _Pending_ |
+| Runtime Dependency & Capability Audit (`workspace.blood` + `package.lock`) | **Completed (Internal Baseline)** | Repository maintainers (automated + manual inspection) | `2026-12-30` | Blood `0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d`), `package.lock` | 0 external non-Blood runtime deps; Blood `0.0.26` pre-alpha crypto/TLS risk explicitly open |
 
 ### Finding Disposition Legend
 

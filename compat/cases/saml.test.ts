@@ -10,6 +10,7 @@ import { expect, it } from "vitest";
 import * as jose from "jose";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { createSamlFixture, samlPostBody } from "../harness/saml-fixture.js";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { parseSsoConfig, withOrigin } from "../harness/profile.js";
 import { ensureSchemaTool } from "../harness/probes.js";
@@ -80,6 +81,19 @@ async function signUp(
   label: string,
 ): Promise<{ id: string; email: string; password: string; cookie: string }> {
   const email = uniqueEmail(label);
+  const seeded = await seedAuthenticatedUserForSide(side, {
+    label,
+    name: `SAML ${label}`,
+    email,
+  });
+  if (seeded) {
+    return {
+      id: seeded.userId,
+      email: seeded.email,
+      password: seeded.password,
+      cookie: seeded.cookie,
+    };
+  }
   const password = syntheticPassword();
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `SAML ${label}`,

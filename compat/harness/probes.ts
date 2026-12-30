@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   open,
@@ -39,15 +40,15 @@ type ProbeDefinition = {
 
 const PROBES: Record<ProbeName, ProbeDefinition> = {
   transport: {
-    entry: "bloody_auth_probe.transport",
+    entry: "bloody_auth_probe.transport.main",
     output: ".blood/transport",
   },
   formats: {
-    entry: "bloody_auth_probe.formats",
+    entry: "bloody_auth_probe.formats.main",
     output: ".blood/formats",
   },
   schema: {
-    entry: "bloody_auth_probe.schema",
+    entry: "bloody_auth_probe.schema.main",
     output: ".blood/schema-probe",
   },
 };
@@ -188,6 +189,7 @@ export async function probeFingerprint(name: BuildTargetName): Promise<string> {
     "package.lock",
     ...(await collectSourceFiles(REPO_ROOT, "src")),
     ...(await collectSourceFiles(REPO_ROOT, "server")),
+    ...(await collectSourceFiles(REPO_ROOT, "server_runtime")),
     ...(await collectSourceFiles(REPO_ROOT, "settings")),
     ...(await collectSourceFiles(REPO_ROOT, "tools")),
     ...(await collectSourceFiles(REPO_ROOT, "compat/probes")),
@@ -463,6 +465,24 @@ export async function ensureProbe(
 export async function ensureBloodHosts(
   options?: EnsureProbeOptions,
 ): Promise<{ server: string; probe: string }> {
+  if (options === undefined && process.env.BLOODY_PREBUILT_HOSTS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.BLOODY_PREBUILT_HOSTS_JSON) as {
+        server?: unknown;
+        probe?: unknown;
+      };
+      if (
+        typeof parsed.server === "string" &&
+        typeof parsed.probe === "string" &&
+        existsSync(parsed.server) &&
+        existsSync(parsed.probe)
+      ) {
+        return { server: parsed.server, probe: parsed.probe };
+      }
+    } catch {
+      // Fall through to full fingerprint verification.
+    }
+  }
   const server = await ensureTarget("bloody-auth", BLOOD_HOSTS["bloody-auth"], options);
   const probe = await ensureTarget("probe", BLOOD_HOSTS.probe, options);
   return { server, probe };

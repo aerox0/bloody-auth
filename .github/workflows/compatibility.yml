@@ -21,58 +21,93 @@ concurrency:
 env:
   BETTER_AUTH_VERSION: "1.7.31"
   BETTER_AUTH_COMMIT: "4428f08025f4183537a6c29fc924d994a9f974a1"
-  BLOOD_VERSION: "0.0.25"
-  BLOOD_LINUX_X86_64_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_LINUX_X86_64_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
   POSTGRES_IMAGE: "postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084"
   BLOOD_NO_VERDICT_CACHE: "1"
   BLOOD_JOBS: "1"
   BLOODY_PAIR_MODE: "all"
+  PLAYWRIGHT_SKIP_BROWSER_GC: "1"
 
 jobs:
   blood-build-and-unit:
-    name: Blood clean build & unit tests
+    name: Blood build, unit tests & prebuilt hosts
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout bloody-auth
         uses: actions/checkout@v4
+        with:
+          path: bloody-auth
 
-      - name: Install and verify Blood 0.0.25 toolchain
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Cache Blood toolchain and package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('bloody-auth/package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install and verify Blood 0.0.26 toolchain
         run: |
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y clang lld
           fi
-          clang --version
-          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "$tmpdir"' EXIT
-          curl -fsSL "$url" -o "$tmpdir/$archive"
-          echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmpdir}/${archive}" | sha256sum -c -
-          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
-          tar -xzf "$tmpdir/$archive" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
-          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
-          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
-          if [ -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then
-            ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+            tmpdir="$(mktemp -d)"
+            trap 'rm -rf "$tmpdir"' EXIT
+            curl -fsSL "$url" -o "$tmpdir/$archive"
+            echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmpdir}/${archive}" | sha256sum -c -
+            mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
+            tar -xzf "$tmpdir/$archive" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+            ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+            ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+            if [ -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then
+              ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+            fi
           fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
       - name: Fetch locked Blood packages
+        working-directory: bloody-auth
         run: blood pkg fetch
 
       - name: Blood workspace check
+        working-directory: bloody-auth
         run: blood check
 
       - name: Blood unit tests
+        working-directory: bloody-auth
         run: blood test
 
-  compat-qualification:
-    name: Compatibility suite, probes, bindings & coverage aggregation
+      - name: Prebuild Blood hosts, probes, and CLI tools once for all shards
+        working-directory: bloody-auth/compat
+        run: bun --smol harness/prebuild.ts
+
+      - name: Upload prebuilt Blood binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-blood-binaries
+          path: |
+            bloody-auth/.blood/*
+            !bloody-auth/.blood/unicode/**
+            !bloody-auth/.blood/store-*/**
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  prepare-deps:
+    name: Prepare reference & compat dependency caches
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: blood-build-and-unit
+    timeout-minutes: 15
     steps:
       - name: Checkout bloody-auth
         uses: actions/checkout@v4
@@ -92,91 +127,216 @@ jobs:
           actual="$(git rev-parse HEAD)"
           test "$actual" = "$BETTER_AUTH_COMMIT"
 
+      - name: Cache built Better Auth reference
+        id: ref-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            better-auth/node_modules
+            better-auth/packages/*/node_modules
+            better-auth/packages/*/dist
+            better-auth/packages/*/.turbo
+          key: better-auth-built-${{ runner.os }}-node26-${{ env.BETTER_AUTH_COMMIT }}
+
+      - name: Cache compat dependencies and Playwright Chromium
+        id: compat-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            bloody-auth/compat/node_modules
+            ~/.cache/ms-playwright
+          key: compat-deps-${{ runner.os }}-node26-${{ hashFiles('bloody-auth/compat/pnpm-lock.yaml') }}
+
       - name: Setup Node.js 26
+        if: steps.ref-cache.outputs.cache-hit != 'true' || steps.compat-cache.outputs.cache-hit != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "26"
 
       - name: Setup pnpm 12.23.0
+        if: steps.ref-cache.outputs.cache-hit != 'true' || steps.compat-cache.outputs.cache-hit != 'true'
         uses: pnpm/action-setup@v4
         with:
           version: "12.23.0"
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Provision oxlint for compat lint
-        run: |
-          bun add -g oxlint
-          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.bun/bin:$PATH"
-          command -v oxlint
-
-      - name: Install Blood 0.0.25 toolchain and pre-pull pinned PostgreSQL 16 image
-        run: |
-          if ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y clang lld
-          fi
-          clang --version
-          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "$tmpdir"' EXIT
-          curl -fsSL "$url" -o "$tmpdir/$archive"
-          echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmpdir}/${archive}" | sha256sum -c -
-          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
-          tar -xzf "$tmpdir/$archive" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
-          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
-          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
-          if [ -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then
-            ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
-          fi
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
-          docker pull "$POSTGRES_IMAGE"
-          pg_version="$(docker run --rm "$POSTGRES_IMAGE" postgres -V | sed 's/^postgres (PostgreSQL) //')"
-          echo "POSTGRES_VERSION=$pg_version" >> "$GITHUB_ENV"
-          echo "Pinned PostgreSQL server_version: $pg_version"
-
-      - name: Fetch locked Blood packages
-        working-directory: bloody-auth
-        run: blood pkg fetch
-
       - name: Install and build pinned Better Auth reference
+        if: steps.ref-cache.outputs.cache-hit != 'true'
         working-directory: better-auth
         run: |
           pnpm install --frozen-lockfile
           pnpm build
 
       - name: Install compat dependencies and Chromium
+        if: steps.compat-cache.outputs.cache-hit != 'true'
         working-directory: bloody-auth/compat
         run: |
           pnpm install --frozen-lockfile
-          pnpm exec playwright install --with-deps chromium
+          pnpm exec playwright install chromium
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
 
       - name: Lint and typecheck compat harness
         working-directory: bloody-auth/compat
         run: |
+          bun add -g oxlint
+          export PATH="$HOME/.bun/bin:$PATH"
           bun run lint
           bun run typecheck
 
-      - name: Run contract, qualification, coverage, inventory, and trace checks
+  compat-shard:
+    name: Compat shard ${{ matrix.shard }}/12
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs:
+      - blood-build-and-unit
+      - prepare-deps
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - name: Checkout bloody-auth
+        uses: actions/checkout@v4
+        with:
+          path: bloody-auth
+
+      - name: Checkout pinned Better Auth reference
+        uses: actions/checkout@v4
+        with:
+          repository: better-auth/better-auth
+          ref: 4428f08025f4183537a6c29fc924d994a9f974a1
+          path: better-auth
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Restore Blood toolchain cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('bloody-auth/package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Restore built Better Auth reference cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            better-auth/node_modules
+            better-auth/packages/*/node_modules
+            better-auth/packages/*/dist
+            better-auth/packages/*/.turbo
+          key: better-auth-built-${{ runner.os }}-node26-${{ env.BETTER_AUTH_COMMIT }}
+
+      - name: Restore compat dependencies and Playwright Chromium cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            bloody-auth/compat/node_modules
+            ~/.cache/ms-playwright
+          key: compat-deps-${{ runner.os }}-node26-${{ hashFiles('bloody-auth/compat/pnpm-lock.yaml') }}
+
+      - name: Download prebuilt Blood binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-blood-binaries
+          path: bloody-auth/.blood
+
+      - name: Prepare Blood PATH, Playwright OS deps, and pinned PostgreSQL 16 image
         working-directory: bloody-auth/compat
         run: |
-          bun run test cases/qualification.test.ts cases/coverage.test.ts cases/report_emitter.test.ts cases/inventory.test.ts cases/trace.test.ts
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+          sudo chown "$(id -un)" /etc/hosts
+          for f in ../.blood/*; do
+            if [ -f "$f" ]; then
+              case "$f" in
+                *.json|*.lock) ;;
+                *) chmod +x "$f" ;;
+              esac
+            fi
+          done
+          docker pull "$POSTGRES_IMAGE" &
+          ./node_modules/.bin/playwright install-deps chromium &
+          wait
 
-      - name: Run full compatibility suite
+      - name: Run compatibility test shard ${{ matrix.shard }}/12
         working-directory: bloody-auth/compat
-        env:
-          BLOODY_EMIT_PUBLIC_REPORTS: reports/public-reports
         run: |
-          bun run test
+          bun run test --shard=${{ matrix.shard }}/12 --emit-raw-dir=reports/raw-shard-${{ matrix.shard }}
 
-      - name: Aggregate redacted compatibility coverage report
+      - name: Upload shard raw execution evidence
         if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-raw-shard-${{ matrix.shard }}
+          path: bloody-auth/compat/reports/raw-shard-${{ matrix.shard }}
+          retention-days: 1
+
+  qualify:
+    name: Aggregate coverage & release qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ !cancelled() && needs.blood-build-and-unit.result == 'success' && needs.prepare-deps.result == 'success' }}
+    needs:
+      - blood-build-and-unit
+      - prepare-deps
+      - compat-shard
+    steps:
+      - name: Checkout bloody-auth
+        uses: actions/checkout@v4
+        with:
+          path: bloody-auth
+
+      - name: Checkout pinned Better Auth reference
+        uses: actions/checkout@v4
+        with:
+          repository: better-auth/better-auth
+          ref: 4428f08025f4183537a6c29fc924d994a9f974a1
+          path: better-auth
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Restore compat dependencies cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            bloody-auth/compat/node_modules
+            ~/.cache/ms-playwright
+          key: compat-deps-${{ runner.os }}-node26-${{ hashFiles('bloody-auth/compat/pnpm-lock.yaml') }}
+
+      - name: Resolve pinned PostgreSQL version
+        run: |
+          docker pull "$POSTGRES_IMAGE"
+          pg_version="$(docker run --rm "$POSTGRES_IMAGE" postgres -V | sed 's/^postgres (PostgreSQL) //')"
+          echo "POSTGRES_VERSION=$pg_version" >> "$GITHUB_ENV"
+
+      - name: Download all shard raw execution evidence
+        uses: actions/download-artifact@v4
+        with:
+          pattern: compat-raw-shard-*
+          path: bloody-auth/compat/reports/raw-shards
+
+      - name: Merge shard evidence into redacted public reports
         working-directory: bloody-auth/compat
         run: |
           mkdir -p reports/public-reports
+          bun harness/report-emitter.ts \
+            --raw-root reports/raw-shards \
+            --out-dir reports/public-reports
+
+      - name: Aggregate redacted compatibility coverage report
+        working-directory: bloody-auth/compat
+        run: |
           bun harness/coverage.ts \
             --inventory contracts/1.7.31.json \
             --reports-dir reports/public-reports \
@@ -187,10 +347,8 @@ jobs:
             --out reports/coverage-summary.json
 
       - name: Emit redacted release qualification report (informational artifact)
-        if: always()
         working-directory: bloody-auth/compat
         run: |
-          mkdir -p reports/public-reports
           bun harness/qualify.ts \
             --inventory contracts/1.7.31.json \
             --interactions contracts/interactions.json \

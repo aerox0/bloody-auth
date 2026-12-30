@@ -74,6 +74,11 @@ export type Pair = {
 };
 
 let sdkBundlePromise: Promise<string> | null = null;
+const sidePairs = new WeakMap<Side, Pair>();
+
+export function pairForSide(side: Side): Pair | undefined {
+  return sidePairs.get(side);
+}
 
 function isProfile(value: unknown): value is Profile {
   if (typeof value !== "object" || value === null) return false;
@@ -154,6 +159,10 @@ export async function profileForCase(casePath: string): Promise<Profile> {
 export async function loadSdkBundle(): Promise<string> {
   if (!sdkBundlePromise) {
     sdkBundlePromise = (async () => {
+      const prebundledPath = process.env.BLOODY_SDK_BUNDLE_PATH?.trim();
+      if (prebundledPath && existsSync(prebundledPath)) {
+        return readFileSync(prebundledPath, "utf8");
+      }
       const sdkEntry = await resolveCompatSdkEntry("better-auth/client");
       const result = await build({
         entryPoints: [sdkEntry],
@@ -587,6 +596,8 @@ async function runPairing(
             },
           };
           attachPairRecorder(pair, recorder);
+          sidePairs.set(pair.a, pair);
+          sidePairs.set(pair.b, pair);
           await run(pair);
         } catch (error) {
           bodyFailed = true;

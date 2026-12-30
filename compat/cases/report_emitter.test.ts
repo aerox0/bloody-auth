@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,7 +44,7 @@ const TEST_PROVENANCE: LiveProvenance = {
   },
   repositoryCommit: "2ee4661996335f4cfc66ff6749408f9c42e1c440",
   blood: {
-    version: "0.0.25",
+    version: "0.0.26",
     commit: "",
   },
   serverVersion: "16.16 (Debian 16.16-1.pgdg13+1)",
@@ -416,13 +416,100 @@ describe("live public report emission", () => {
       expect(parsed.decision.provenance.betterAuthCommit).toBe(
         "4428f08025f4183537a6c29fc924d994a9f974a1",
       );
-      expect(parsed.decision.provenance.bloodVersion).toBe("0.0.25");
+      expect(parsed.decision.provenance.bloodVersion).toBe("0.0.26");
       expect(parsed.decision.provenance.postgresVersion).toMatch(/^16/);
       expect(parsed.decision.securityParity).toBe(false);
       expect(parsed.decision.productionReady).toBe(false);
       expect(qualifyRun.stdout).not.toMatch(/postgresql:\/\//i);
     } finally {
       await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges multi-shard raw JUnit and pairing ledger directories across shard boundaries", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "bloody-shard-merge-"));
+    try {
+      const shard1 = join(workDir, "raw", "shard-1");
+      const shard2 = join(workDir, "raw", "shard-2");
+      const outDir = join(workDir, "out");
+      await mkdir(join(shard1, "ledger"), { recursive: true });
+      await mkdir(join(shard2, "ledger"), { recursive: true });
+
+      // Split the 3 files required for `ok` across 2 separate shards
+      await writeFile(
+        join(shard1, "junit.xml"),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" failures="0" skipped="0">
+  <testsuite name="cases/hosts.test.ts" file="cases/hosts.test.ts" tests="1" failures="0" skipped="0" />
+  <testsuite name="cases/policy.test.ts" file="cases/policy.test.ts" tests="1" failures="0" skipped="0" />
+</testsuites>`,
+        "utf8",
+      );
+      await writeFile(
+        join(shard2, "junit.xml"),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="1" failures="0" skipped="0">
+  <testsuite name="cases/control.test.ts" file="cases/control.test.ts" tests="1" failures="0" skipped="0" />
+</testsuites>`,
+        "utf8",
+      );
+      await writeFile(
+        join(shard1, "ledger", "w1.ndjson"),
+        `${JSON.stringify({ caseFile: "compat/cases/hosts.test.ts", profileId: "hosts", host: "embedded", pairing: "blood/blood:embedded", passed: true })}\n`,
+        "utf8",
+      );
+      await writeFile(
+        join(shard2, "ledger", "w2.ndjson"),
+        `${JSON.stringify({ caseFile: "compat/cases/control.test.ts", profileId: "control", host: "standalone", pairing: "blood/blood:standalone", passed: true })}\n`,
+        "utf8",
+      );
+
+      const mergeRun = spawnSync(
+        "bun",
+        [
+          "harness/report-emitter.ts",
+          "--raw-root",
+          join(workDir, "raw"),
+          "--out-dir",
+          outDir,
+        ],
+        {
+          cwd: COMPAT_ROOT,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            POSTGRES_VERSION: "16.16 (Debian 16.16-1.pgdg13+1)",
+          },
+        },
+      );
+      expect(mergeRun.status, mergeRun.stderr).toBe(0);
+
+      const qualifyRun = spawnSync(
+        "bun",
+        [
+          "harness/qualify.ts",
+          "--reports-dir",
+          outDir,
+          "--require-hosts",
+          "embedded,standalone",
+          "--allow-partial",
+        ],
+        {
+          cwd: COMPAT_ROOT,
+          encoding: "utf8",
+        },
+      );
+      expect(qualifyRun.status, qualifyRun.stderr).toBe(0);
+      const parsed = JSON.parse(qualifyRun.stdout) as { decision: Decision };
+      expect(parsed.decision.releaseScope.staleCount).toBe(0);
+      expect(parsed.decision.releaseScope.hosts).toEqual([
+        "embedded",
+        "standalone",
+      ]);
+      // Cross-shard `ok` + `secondary_storage+postgres_authority_required` + `csrf_and_origin_checks` + host:embedded + host:standalone = 5
+      expect(parsed.decision.releaseScope.coveredRows).toBe(5);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
     }
   });
 });

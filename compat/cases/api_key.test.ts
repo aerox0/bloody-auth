@@ -4,6 +4,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
+import {
+  seedAuthenticatedUserForSide,
+  seedSessionForEmail,
+} from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
 import { referenceProfile, type Profile } from "../harness/profile.js";
@@ -118,6 +122,23 @@ async function signUp(
   response: Response;
 }> {
   const email = uniqueEmail(label);
+  const seeded = await seedAuthenticatedUserForSide(side, {
+    label,
+    name: `API Key ${label}`,
+    email,
+    createSession: false,
+  });
+  if (seeded) {
+    return {
+      email: seeded.email,
+      password: seeded.password,
+      userId: seeded.userId,
+      response: new Response(
+        JSON.stringify({ user: { id: seeded.userId, email: seeded.email } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    };
+  }
   const password = syntheticPassword();
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `API Key ${label}`,
@@ -135,6 +156,26 @@ async function signIn(
   email: string,
   password: string,
 ): Promise<{ response: Response; cookie: string; userId: string }> {
+  const seeded = await seedSessionForEmail(side, email);
+  if (seeded) {
+    return {
+      response: new Response(
+        JSON.stringify({
+          token: seeded.token,
+          user: { id: seeded.userId, email },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "set-cookie": seeded.setCookieHeader,
+          },
+        },
+      ),
+      cookie: seeded.cookie,
+      userId: seeded.userId,
+    };
+  }
   const response = await postJson(side, origin, "/sign-in/email", {
     email,
     password,

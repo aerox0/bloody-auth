@@ -651,7 +651,7 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
   if (cryptoTlsReview !== "completed") {
     blockingReasons.push(`crypto_tls_review_${cryptoTlsReview}`);
     residualRisks.push(
-      "Blood 0.0.25 standard-library cryptography and TLS remain unaudited pre-alpha; pure-Blood cryptographic and TLS implementations have not completed independent specialist review.",
+      "Blood 0.0.26 standard-library cryptography and TLS remain unaudited pre-alpha; pure-Blood cryptographic and TLS implementations have not completed independent specialist review.",
     );
   }
 
@@ -962,7 +962,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
         "<redacted>",
       ),
       bloodToolchain: sanitizeBaselineValue(
-        "0.0.25",
+        "0.0.26",
         SAFE_VERSION,
         "<redacted>",
       ),

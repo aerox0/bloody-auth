@@ -711,6 +711,9 @@ class Recorder implements PairRecorder {
       request(path, init) {
         return run(init.method ?? "GET", path, () => client.request(path, init));
       },
+      setCookie(setCookieHeader) {
+        client.setCookie(setCookieHeader);
+      },
     };
   }
 
