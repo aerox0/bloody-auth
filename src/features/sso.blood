@@ -1825,6 +1825,152 @@ pub fn sso_dns_parse_txt_response(
     Result.Ok(records)
 }
 
+pub const SSO_MAX_DNS_TCP_BYTES: u64 = 32_768u64
+
+pub fn sso_dns_is_truncated(message: [u8], expected_id: u16) -> bool {
+    if message.len < 12u64 {
+        return false
+    }
+    let response_id: u16 = (message[0u64].to_u16() << 8u16) | message[1u64].to_u16()
+    if response_id != expected_id {
+        return false
+    }
+    let flags: u16 = (message[2u64].to_u16() << 8u16) | message[3u64].to_u16()
+    (flags & 0x8000u16) != 0u16 && (flags & 0x0200u16) != 0u16
+}
+
+/// RFC 1035 §4.2.2 TCP DNS framing: prepend 2-byte big-endian message length.
+pub fn sso_dns_tcp_frame(query: [u8]) -> Result<Vec<u8>, AuthError> {
+    if query.len == 0u64 || query.len > SSO_MAX_DNS_TCP_BYTES {
+        return Result.Err(sso_dns_failure("DNS TCP query length out of bounds".clone()))
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(query.len + 2u64)
+    out.push_u16_be(query.len.to_u16())
+    let i: u64 = 0u64
+    while i < query.len {
+        out.push_byte(query[i])
+        i += 1u64
+    }
+    Result.Ok(out.into_vec())
+}
+
+/// RFC 1035 §4.2.2 TCP DNS unframing: parse 2-byte big-endian length prefix and
+/// return the framed DNS payload when complete and within `SSO_MAX_DNS_TCP_BYTES`.
+pub fn sso_dns_tcp_unframe(stream: [u8]) -> Result<Vec<u8>, AuthError> {
+    if stream.len < 2u64 {
+        return Result.Err(sso_dns_failure("DNS TCP response too short".clone()))
+    }
+    let expected_len: u64 = ((stream[0u64].to_u16() << 8u16) | stream[1u64].to_u16()).to_u64()
+    if expected_len < 12u64 || expected_len > SSO_MAX_DNS_TCP_BYTES {
+        return Result.Err(sso_dns_failure("DNS TCP response length invalid".clone()))
+    }
+    if stream.len < 2u64 + expected_len {
+        return Result.Err(sso_dns_failure("DNS TCP response truncated".clone()))
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(expected_len)
+    let i: u64 = 0u64
+    while i < expected_len {
+        payload.push(stream[2u64 + i])
+        i += 1u64
+    }
+    Result.Ok(payload)
+}
+
+priv fn sso_dns_lookup_tcp(
+    ipv4: std.sys.Ipv4Addr,
+    resolver_port: u16,
+    query: Vec<u8>,
+    transaction_id: u16,
+    trimmed_name: str,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { AuthError } {
+    let framed: Vec<u8> = match sso_dns_tcp_frame(query.view_of()) {
+        .Ok(bytes) => bytes,
+        .Err(err) => fail err,
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(ipv4, resolver_port), Option.None)?
+    } catch {
+        _ => fail sso_dns_failure("DNS TCP fallback connection failed".clone()),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let sent_ok: bool = try {
+        std.sys.Net.send(fd, framed.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !sent_ok {
+        fail sso_dns_failure("DNS TCP fallback send failed".clone())
+    }
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => fail sso_dns_failure("DNS TCP fallback poll failed".clone()),
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let token: std.sys.Token = std.sys.Token { raw: 8u64 }
+    let registered: bool = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            token,
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+    if !registered {
+        fail sso_dns_failure("DNS TCP fallback poll register failed".clone())
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let mut_reads: u64 = 0u64
+    let mut_target: u64 = 0u64
+    while mut_reads < 64u64 {
+        let count: u64 = try {
+            std.sys.Poll.wait(
+                mut poller,
+                mut ready,
+                .Some(SSO_DNS_TIMEOUT_MS * 1_000_000u64),
+            )?
+        } catch {
+            _ => fail sso_dns_failure("DNS TCP fallback wait failed".clone()),
+        }
+        if count == 0u64 {
+            fail sso_dns_failure("DNS TCP fallback timed out".clone())
+        }
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut stream, 4096u64)?
+        } catch {
+            _ => fail sso_dns_failure("DNS TCP fallback read failed".clone()),
+        }
+        if n == 0u64 {
+            break
+        }
+        if mut_target == 0u64 && stream.len() >= 2u64 {
+            let view: [u8] = stream.view_of()
+            let msg_len: u64 = ((view[0u64].to_u16() << 8u16) | view[1u64].to_u16()).to_u64()
+            if msg_len < 12u64 || msg_len > SSO_MAX_DNS_TCP_BYTES {
+                fail sso_dns_failure("DNS TCP response length invalid".clone())
+            }
+            mut_target = 2u64 + msg_len
+        }
+        if mut_target > 0u64 && stream.len() >= mut_target {
+            break
+        }
+        if stream.len() > SSO_MAX_DNS_TCP_BYTES + 2u64 {
+            fail sso_dns_failure("DNS TCP response exceeded limit".clone())
+        }
+        mut_reads += 1u64
+    }
+    let payload: Vec<u8> = match sso_dns_tcp_unframe(stream.view_of()) {
+        .Ok(bytes) => bytes,
+        .Err(err) => fail err,
+    }
+    sso_dns_parse_txt_response(payload.view_of(), transaction_id, trimmed_name)?
+}
+
 priv fn sso_dns_lookup_live(
     name: str,
     resolver: Option<str>,
@@ -1954,6 +2100,15 @@ priv fn sso_dns_lookup_live(
     };
     if received == 0u64 || received > 4096u64 {
         fail sso_dns_failure("DNS lookup failed".clone())
+    }
+    if sso_dns_is_truncated(response.view_of(), transaction_id) {
+        return sso_dns_lookup_tcp(
+            ipv4,
+            resolver_port,
+            query,
+            transaction_id,
+            trimmed_name,
+        )?
     }
     sso_dns_parse_txt_response(
         response.view_of(),

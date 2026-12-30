@@ -450,3 +450,74 @@ test "sso_callback_link_error_mapping_preserves_upstream_spaced_codes" {
         sso_err(400u16, "unable_to_create_user".clone(), "".clone()),
     )) == "/dashboard?error=unable+to+create+user"
 }
+
+test "sso_dns_tcp_fallback_framing_and_secondary_storage_domain_verification" {
+    // 1. TC=1 truncation detection triggers TCP fallback only when response ID matches.
+    let truncated_udp: Vec<u8> = sso_test_txt_response(
+        0x1234u16,
+        "_better-auth-token-acme.example.com".clone(),
+        16u16,
+        1u16,
+        0x8380u16, // QR=1, TC=1, RD=1, RA=1
+    )
+    assert sso_dns_is_truncated(truncated_udp.view_of(), 0x1234u16)
+    assert !sso_dns_is_truncated(truncated_udp.view_of(), 0x9999u16)
+
+    let normal_resp: Vec<u8> = sso_test_txt_response(
+        0x1234u16,
+        "_better-auth-token-acme.example.com".clone(),
+        16u16,
+        1u16,
+        0x8180u16, // QR=1, TC=0
+    )
+    assert !sso_dns_is_truncated(normal_resp.view_of(), 0x1234u16)
+
+    // 2. RFC 1035 §4.2.2 TCP 2-byte big-endian framing round-trips and parses TXT cleanly.
+    let framed: Vec<u8> = sso_dns_tcp_frame(normal_resp.view_of())?
+    assert framed.len() == normal_resp.len() + 2u64
+    let unframed: Vec<u8> = sso_dns_tcp_unframe(framed.view_of())?
+    assert unframed == normal_resp
+    let records: Vec<str> = sso_dns_parse_txt_response(
+        unframed.view_of(),
+        0x1234u16,
+        "_better-auth-token-acme.example.com".clone(),
+    )?
+    assert records.len() == 1u64
+    assert records[0u64] == "token=abc"
+
+    // Truncated TCP stream rejected fail-closed.
+    assert sso_dns_tcp_unframe(framed.view_of()[0u64..framed.len() - 1u64]) is Result.Err { .. }
+
+    // 3. SSO domain verification tokens use SecondaryStorage when enabled!
+    let mut_cfg: Config = sso_test_base_config()
+    mut_cfg.secondary_storage.enabled = true
+    mut_cfg.verification.store_in_database = false
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        SecondaryStorage.Memory,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+    } {
+        let saved: Option<Verification> = save_verification_with_config(
+            mut_cfg.clone(),
+            Verification {
+                id: "".clone(),
+                identifier: "_better-auth-token-okta-1".clone(),
+                value: "verify-tok-secondary-123".clone(),
+                expires_at: "2099-01-01T00:00:00.000Z".clone(),
+                created_at: "".clone(),
+                updated_at: "".clone(),
+            },
+        )?
+        assert saved is Option.Some { .. }
+        let found: Option<Verification> = find_verification_with_config(
+            mut_cfg,
+            "_better-auth-token-okta-1".clone(),
+        )?
+        match found {
+            .Some(row) => assert row.value == "verify-tok-secondary-123",
+            .None => assert false,
+        }
+    }
+}
