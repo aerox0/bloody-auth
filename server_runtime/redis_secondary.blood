@@ -517,3 +517,334 @@ pub layer RedisSecondaryStorage(
         redis_run_increment(handle.mutex, config.clone(), "${key_prefix}${key}", ttl_seconds)?
     }
 }
+
+@derive(Eq)
+priv struct HostMemSecondaryEntry {
+    pub key: str,
+    pub value: str,
+    pub expires_at_ms: Option<i64>,
+}
+
+priv fn host_mem_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn host_mem_live(entry: HostMemSecondaryEntry, now_ms: i64) -> bool {
+    match entry.expires_at_ms {
+        .None => true,
+        .Some(exp) => now_ms < exp,
+    }
+}
+
+priv fn host_mem_sweep(mut entries: Vec<HostMemSecondaryEntry>, now_ms: i64) {
+    let live: Vec<HostMemSecondaryEntry> = Vec.new<HostMemSecondaryEntry>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if host_mem_live(entries[i].clone(), now_ms) {
+            live.push(entries[i].clone())
+        }
+        i += 1u64
+    }
+    entries = live
+}
+
+priv fn host_mem_find(entries: Vec<HostMemSecondaryEntry>, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn host_mem_remove(mut entries: Vec<HostMemSecondaryEntry>, idx: u64) {
+    let out: Vec<HostMemSecondaryEntry> = Vec.with_capacity<HostMemSecondaryEntry>(
+        std.u64.saturating_sub(entries.len(), 1u64),
+    )
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i != idx {
+            out.push(entries[i].clone())
+        }
+        i += 1u64
+    }
+    entries = out
+}
+
+priv fn host_mem_parse_i64(text: str) -> Option<i64> {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let start: u64 = 0u64
+    let negative: bool = false
+    if trimmed.byte(0u64) == 45u8 {
+        negative = true
+        start = 1u64
+    }
+    if start >= trimmed.len {
+        return .None
+    }
+    let acc: i64 = 0i64
+    let i: u64 = start
+    while i < trimmed.len {
+        let b: u8 = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    .Some(if negative { 0i64 - acc } else { acc })
+}
+
+priv fn host_sec_open_redis(
+    enabled: bool,
+    redis_cfg: Option<redis.Config>,
+) -> Option<RedisPoolHandle> fails { bloody_auth.SecondaryStorageError } {
+    if !enabled {
+        return .None
+    }
+    match redis_cfg {
+        .Some(_) => .Some(RedisPoolHandle.open()?),
+        .None => .None,
+    }
+}
+
+priv fn host_sec_close_redis(
+    move handle: Option<RedisPoolHandle>,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    match move handle {
+        .Some(h) => RedisPoolHandle.close(move h),
+        .None => (),
+    }
+}
+
+priv fn host_sec_open_mem(
+    enabled: bool,
+    redis_cfg: Option<redis.Config>,
+) -> Option<std.sync.Shared<std.sync.Mutex<Vec<HostMemSecondaryEntry>>>> {
+    if enabled && redis_cfg is .None {
+        .Some(std.sync.Shared.new_mutex<Vec<HostMemSecondaryEntry>>(
+            Vec.new<HostMemSecondaryEntry>(),
+        ))
+    } else {
+        .None
+    }
+}
+
+priv fn host_sec_close_mem(
+    move store: Option<std.sync.Shared<std.sync.Mutex<Vec<HostMemSecondaryEntry>>>>,
+) {
+    match move store {
+        .Some(s) => std.sync.Shared.release_mutex<Vec<HostMemSecondaryEntry>>(move s),
+        .None => (),
+    }
+}
+
+/// Unified host `SecondaryStorage` layer covering disabled (`.None`),
+/// in-process memory (`enabled && redis_cfg is .None`), and pooled Redis
+/// (`enabled && redis_cfg is .Some`) under one concrete layer type so the
+/// compiler monomorphizes `bloody_auth` once instead of 3x per database backend.
+pub layer HostSecondaryStorage(
+    enabled: bool,
+    redis_cfg: Option<redis.Config>,
+    key_prefix: str,
+): bloody_auth.SecondaryStorage needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { bloody_auth.SecondaryStorageError } {
+    let redis_handle: Option<RedisPoolHandle> = host_sec_open_redis(enabled, redis_cfg)?
+    defer host_sec_close_redis(move redis_handle)
+    let mem_store: Option<std.sync.Shared<std.sync.Mutex<Vec<HostMemSecondaryEntry>>>> =
+        host_sec_open_mem(enabled, redis_cfg)
+    defer host_sec_close_mem(move mem_store)
+
+    fn is_enabled() -> bool { enabled }
+
+    fn get(key: str) -> Option<str> fails { bloody_auth.SecondaryStorageError } {
+        if !enabled {
+            return .None
+        }
+        match redis_cfg {
+            .Some(cfg) => match redis_handle {
+                .Some(h) => redis_run_get(h.mutex, cfg.clone(), "${key_prefix}${key}")?,
+                .None => .None,
+            },
+            .None => match mem_store {
+                .Some(store) => {
+                    let now_ms: i64 = host_mem_now_ms()
+                    std.sync.Shared.with_mutex<Vec<HostMemSecondaryEntry>, Option<str>>(
+                        store,
+                        |mut entries: Vec<HostMemSecondaryEntry>| -> Option<str> {
+                            host_mem_sweep(mut entries, now_ms)
+                            match host_mem_find(entries.clone(), key.clone()) {
+                                .Some(idx) => .Some(entries[idx].value.clone()),
+                                .None => .None,
+                            }
+                        },
+                    )
+                },
+                .None => .None,
+            },
+        }
+    }
+
+    fn set(key: str, value: str, ttl_seconds: Option<u64>) -> () fails { bloody_auth.SecondaryStorageError } {
+        if !enabled {
+            return
+        }
+        match redis_cfg {
+            .Some(cfg) => match redis_handle {
+                .Some(h) => redis_run_set(h.mutex, cfg.clone(), "${key_prefix}${key}", value, ttl_seconds)?,
+                .None => (),
+            },
+            .None => match mem_store {
+                .Some(store) => {
+                    let now_ms: i64 = host_mem_now_ms()
+                    let expires_at_ms: Option<i64> = match ttl_seconds {
+                        .Some(ttl) => if ttl > 0u64 {
+                            .Some(now_ms + std.u64.saturating_mul(ttl, 1000u64).to_i64())
+                        } else {
+                            .None
+                        },
+                        .None => .None,
+                    }
+                    std.sync.Shared.with_mutex<Vec<HostMemSecondaryEntry>, ()>(
+                        store,
+                        |mut entries: Vec<HostMemSecondaryEntry>| {
+                            host_mem_sweep(mut entries, now_ms)
+                            let next: HostMemSecondaryEntry = HostMemSecondaryEntry {
+                                key: key.clone(),
+                                value: value.clone(),
+                                expires_at_ms: expires_at_ms,
+                            }
+                            match host_mem_find(entries.clone(), key.clone()) {
+                                .Some(idx) => entries[idx] = next,
+                                .None => entries.push(next),
+                            }
+                        },
+                    )
+                },
+                .None => (),
+            },
+        }
+    }
+
+    fn delete(key: str) -> () fails { bloody_auth.SecondaryStorageError } {
+        if !enabled {
+            return
+        }
+        match redis_cfg {
+            .Some(cfg) => match redis_handle {
+                .Some(h) => redis_run_delete(h.mutex, cfg.clone(), "${key_prefix}${key}")?,
+                .None => (),
+            },
+            .None => match mem_store {
+                .Some(store) => {
+                    let now_ms: i64 = host_mem_now_ms()
+                    std.sync.Shared.with_mutex<Vec<HostMemSecondaryEntry>, ()>(
+                        store,
+                        |mut entries: Vec<HostMemSecondaryEntry>| {
+                            host_mem_sweep(mut entries, now_ms)
+                            match host_mem_find(entries.clone(), key.clone()) {
+                                .Some(idx) => host_mem_remove(mut entries, idx),
+                                .None => (),
+                            }
+                        },
+                    )
+                },
+                .None => (),
+            },
+        }
+    }
+
+    fn get_and_delete(key: str) -> Option<str> fails { bloody_auth.SecondaryStorageError } {
+        if !enabled {
+            return .None
+        }
+        match redis_cfg {
+            .Some(cfg) => match redis_handle {
+                .Some(h) => redis_run_get_and_delete(h.mutex, cfg.clone(), "${key_prefix}${key}")?,
+                .None => .None,
+            },
+            .None => match mem_store {
+                .Some(store) => {
+                    let now_ms: i64 = host_mem_now_ms()
+                    std.sync.Shared.with_mutex<Vec<HostMemSecondaryEntry>, Option<str>>(
+                        store,
+                        |mut entries: Vec<HostMemSecondaryEntry>| -> Option<str> {
+                            host_mem_sweep(mut entries, now_ms)
+                            match host_mem_find(entries.clone(), key.clone()) {
+                                .Some(idx) => {
+                                    let found: str = entries[idx].value.clone()
+                                    host_mem_remove(mut entries, idx)
+                                    .Some(found)
+                                },
+                                .None => .None,
+                            }
+                        },
+                    )
+                },
+                .None => .None,
+            },
+        }
+    }
+
+    fn increment(key: str, ttl_seconds: u64) -> i64 fails { bloody_auth.SecondaryStorageError } {
+        if !enabled {
+            fail bloody_auth.SecondaryStorageError.Unavailable("secondary storage is not configured".clone())
+        }
+        match redis_cfg {
+            .Some(cfg) => match redis_handle {
+                .Some(h) => redis_run_increment(h.mutex, cfg.clone(), "${key_prefix}${key}", ttl_seconds)?,
+                .None => fail bloody_auth.SecondaryStorageError.Unavailable("redis secondary storage unavailable".clone()),
+            },
+            .None => match mem_store {
+                .Some(store) => {
+                    let now_ms: i64 = host_mem_now_ms()
+                    let window_ms: i64 = std.u64.saturating_mul(
+                        if ttl_seconds == 0u64 { 1u64 } else { ttl_seconds },
+                        1000u64,
+                    ).to_i64()
+                    std.sync.Shared.with_mutex<Vec<HostMemSecondaryEntry>, i64>(
+                        store,
+                        |mut entries: Vec<HostMemSecondaryEntry>| -> i64 {
+                            host_mem_sweep(mut entries, now_ms)
+                            match host_mem_find(entries.clone(), key.clone()) {
+                                .Some(idx) => {
+                                    let next_count: i64 = match host_mem_parse_i64(entries[idx].value.clone()) {
+                                        .Some(v) => v + 1i64,
+                                        .None => 1i64,
+                                    }
+                                    entries[idx] = HostMemSecondaryEntry {
+                                        key: entries[idx].key.clone(),
+                                        value: "${next_count}",
+                                        expires_at_ms: entries[idx].expires_at_ms,
+                                    }
+                                    next_count
+                                },
+                                .None => {
+                                    entries.push(HostMemSecondaryEntry {
+                                        key: key.clone(),
+                                        value: "1".clone(),
+                                        expires_at_ms: .Some(now_ms + window_ms),
+                                    })
+                                    1i64
+                                },
+                            }
+                        },
+                    )
+                },
+                .None => fail bloody_auth.SecondaryStorageError.Unavailable("memory secondary storage unavailable".clone()),
+            },
+        }
+    }
+}
