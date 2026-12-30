@@ -34,7 +34,7 @@ const PINNED_BETTER_AUTH_VERSION = "1.7.31";
 const PINNED_LOCKFILE_SHA256 =
   "438ac013c7b69588b8db05c9d12544c7fbd0d30e92cb45fc6694895a1eef6c37";
 const SYNTHETIC_REPO_COMMIT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const SYNTHETIC_BLOOD_VERSION = "0.0.25";
+const SYNTHETIC_BLOOD_VERSION = "0.0.26";
 const SYNTHETIC_BLOOD_COMMIT = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SYNTHETIC_POSTGRES_VERSION = "16.4 (Debian 16.4-1.pgdg120+1)";
 
@@ -315,7 +315,7 @@ describe("release qualification assessment", () => {
     expect(
       decision.residualRisks.some(
         (risk) =>
-          risk.includes("0.0.25") &&
+          risk.includes("0.0.26") &&
           risk.toLowerCase().includes("unaudited pre-alpha"),
       ),
     ).toBe(true);
@@ -788,7 +788,7 @@ describe("release qualification assessment", () => {
         ),
       ]);
 
-    expect(securityDoc).toContain("0.0.25");
+    expect(securityDoc).toContain("0.0.26");
     expect(securityDoc).toContain("pre-alpha");
     expect(securityDoc).toContain("Pending");
     expect(securityDoc).toContain("package.lock");

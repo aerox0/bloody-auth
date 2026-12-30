@@ -40,15 +40,15 @@ type ProbeDefinition = {
 
 const PROBES: Record<ProbeName, ProbeDefinition> = {
   transport: {
-    entry: "bloody_auth_probe.transport",
+    entry: "bloody_auth_probe.transport.main",
     output: ".blood/transport",
   },
   formats: {
-    entry: "bloody_auth_probe.formats",
+    entry: "bloody_auth_probe.formats.main",
     output: ".blood/formats",
   },
   schema: {
-    entry: "bloody_auth_probe.schema",
+    entry: "bloody_auth_probe.schema.main",
     output: ".blood/schema-probe",
   },
 };
@@ -189,6 +189,7 @@ export async function probeFingerprint(name: BuildTargetName): Promise<string> {
     "package.lock",
     ...(await collectSourceFiles(REPO_ROOT, "src")),
     ...(await collectSourceFiles(REPO_ROOT, "server")),
+    ...(await collectSourceFiles(REPO_ROOT, "server_runtime")),
     ...(await collectSourceFiles(REPO_ROOT, "settings")),
     ...(await collectSourceFiles(REPO_ROOT, "tools")),
     ...(await collectSourceFiles(REPO_ROOT, "compat/probes")),
