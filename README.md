@@ -48,6 +48,8 @@ Measured sequentially against **Better Auth `v1.7.31`** on the same PostgreSQL 1
 | Idle RSS | **14.5 MB** | 58.6 MB | 109.5 MB | **4.04× less than Bun · 7.55× less than Node** |
 | Peak RSS (under scrypt) | **150.4 MB** | 215.2 MB | 413.8 MB | **1.43× less than Bun · 2.75× less than Node** |
 
+**Benchmark legend:** `1p` / `4p` = server process count (`SO_REUSEPORT` / round-robin on 4-process Bun/Node; Bloody Auth scales across cores inside 1 process via `http.WorkerPool`) · `RPS` = requests per second (higher is better) · `p50` = median response latency (lower is better) · `RSS` = resident set size memory footprint (lower is better) · `scrypt` = Better Auth's RFC 7914 password KDF (`N=16384, r=16, p=1`, 32 MiB/hash).
+
 ---
 
 ## Compatibility with Better Auth `v1.7.31`
@@ -68,6 +70,8 @@ Bloody Auth covers **495 / 844** upstream Better Auth AST inventory rows (**100%
 | **Frontend SDKs** | Supported | Wire-compatible with official `better-auth@1.7.31` clients (Vanilla JS/TS, React, Vue, Svelte, Solid, SSR) + `bloody_auth_types` `.d.ts` generator |
 | **JS/npm Server Plugins & Arbitrary JS Callbacks** | **Withheld by design** | Pure Blood provides no JS runtime or npm server exports; callbacks map to typed declarative Blood config or DI services (`needs { ... }`) |
 | **Experimental OpenTelemetry JS Instrumentation** | **Withheld by design** | Non-experimental `AuthTelemetry`, `AuthLogger`, and `BackgroundTasks` DI services are supported natively |
+
+**Compatibility status legend:** **Supported** = implemented in pure Blood and verified by automated compatibility/unit tests against Better Auth `v1.7.31` · **Not supported** = unavailable due to missing pure-Blood upstream drivers · **Withheld by design** = JavaScript/npm-only runtime exports, arbitrary JS callbacks, or experimental JS instrumentation explicitly excluded by Bloody Auth's pure-Blood architecture (mapped to typed declarative Blood config or DI services where applicable).
 
 ---
 

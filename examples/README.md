@@ -4,7 +4,7 @@ Runnable examples covering the most common authentication setups in Blood and wi
 
 ## Embedded Blood Library Examples
 
-All `.blood` examples live in the `bloody_auth_examples` workspace member and use pure-Blood in-memory SQLite (`sql.sqlite.Memory`), so you can run them locally with zero external services:
+All `.blood` examples live in the `bloody_auth_examples` workspace member and use `bloody_auth.Defaults` plus pure-Blood in-memory SQLite (`sql.sqlite.Memory`), so you can run them locally with zero external services:
 
 | Example | What it demonstrates | Run command |
 | --- | --- | --- |

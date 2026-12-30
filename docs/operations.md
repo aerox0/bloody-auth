@@ -2,7 +2,7 @@
 
 This runbook covers preflight verification, additive schema ownership, staged mixed-traffic rollout, key rotation, graceful drain, immediate traffic reversal (rollback), and isolated rehearsal for **Bloody Auth** (`bloody_auth` embedded library and `bloody_auth_server` standalone host) sharing a PostgreSQL 16 authority with upstream Better Auth `v1.7.31`.
 
-> **Security Status Notice:** Consistent with [compatibility.md](compatibility.md), Blood `0.0.25` standard-library cryptography and TLS remain **unaudited pre-alpha** software and have not undergone independent specialist security review. Treat compatibility and rollback rehearsals as fixture-verified operational proof rather than a production security certification.
+> **Security Status Notice:** Consistent with [compatibility.md](compatibility.md) and [security.md](security.md), Blood `0.0.28` default standard-library cryptography and TLS (`crypto.Unaudited` / `tls.Unaudited`) remain **unaudited pre-alpha** software and have not undergone independent specialist security review (downstream apps may swap in statically linked AWS-LC via `crypto.awslc` / `tls.awslc` DI without modifying `bloody_auth`). Treat compatibility and rollback rehearsals as fixture-verified operational proof rather than a production security certification.
 
 ---
 
@@ -12,7 +12,8 @@ Complete every check below before shifting live traffic or deploying a new host 
 
 1. **Prove PostgreSQL Session Authority**
    - Verify `[auth] authority = "postgres"` in every host configuration.
-   - Do not enable secondary in-memory/Redis session stores or rely on cookie-cache trust for revocation-sensitive routes. Bloody Auth resolves sessions authoritatively against PostgreSQL (`disableCookieCache = true`) so revoked sessions fail closed immediately across all hosts.
+   - Do not rely on cookie-cache trust for revocation-sensitive routes. Bloody Auth resolves sessions authoritatively against PostgreSQL (`disableCookieCache = true`) so revoked sessions fail closed immediately across all hosts (while suppressing redundant `Set-Cookie: session_data` re-emission on fresh non-sensitive middleware checks for wire parity with Better Auth).
+   - If using optional Redis secondary storage (`[auth.secondary_storage] kind = "redis"`, backed by pure-Blood `pkg/redis` via Blood `SecondaryStorage` DI), verify `REDIS_URL` connectivity and TLS settings across all cohorts; otherwise leave secondary storage disabled so PostgreSQL remains the sole session store.
    - Confirm PostgreSQL 16 connectivity and `SHOW server_version;` matches the qualified baseline.
 
 2. **Verify Matched Configuration & Key Rings Across All Cohorts**
@@ -70,9 +71,9 @@ PostgreSQL schema changes must be explicit, deterministic, and strictly decouple
 ### Host Topologies
 
 - **Standalone Host (`bloody_auth_server serve <config.toml>`):** Binds two separate listeners:
-  - Public auth listener (`[server] host`, `port`) serving `base_path` (e.g., `/api/auth/*`) behind your TLS-terminating reverse proxy.
+  - Public auth listener (`[server] host`, `port`, optional `reuseport`, `workers`, `max_in_flight`, `password_kdf_budget_bytes`) serving `base_path` (e.g., `/api/auth/*`) behind your TLS-terminating reverse proxy. `GET <base_path>/ok` runs inline on the HTTP reactor while auth routes run concurrently on Blood's bounded `http.WorkerPool` sharing one `sql.pg.Pool` (with `503 Retry-After: 1` load shedding when `max_in_flight` is exceeded).
   - Private readiness listener (`[server] ready_host`, `ready_port`) serving `GET /ready` and `GET /healthz`. Keep `ready_host` on loopback or an internal control network—never expose `/ready` through the public reverse proxy (public requests to `<base_path>/ready` return `404`).
-- **Embedded Host (`bloody_auth` library):** Integrates directly inside a Blood application server using the same PostgreSQL authority, `sql.pg.Open(pool_cfg)`, and startup schema check.
+- **Embedded Host (`bloody_auth` library):** Integrates directly inside a Blood application server using the same PostgreSQL authority (`sql.pg.Pool.open(pool_cfg)` + `sql.pg.Pooled(pg_pool)`), flat default service wiring (`bloody_auth.Defaults` or `bloody_auth.DefaultsWithKdfBudget(...)`, or `bloody_auth.Runtime` / `RuntimeWithKdfBudget(...)` when providing custom hook layers separately), and startup schema check.
 
 ### Connection Pool Sizing & Pressure Handling
 
