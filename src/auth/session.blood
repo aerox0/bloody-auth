@@ -393,6 +393,118 @@ priv fn session_ok_reply(
 /// database for missing/expired/revoked/mismatched caches, refreshes due
 /// remembered sessions with a guarded update that can never recreate a
 /// deleted row, and mirrors deferred GET/POST refresh semantics.
+priv fn session_json_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Number { value: x }, .Number { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if !session_json_values_equal(xs[i].clone(), ys[i].clone()) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            if ak.len() != bk.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < ak.len() {
+                let key: str = ak[i].clone()
+                let found: bool = false
+                let j: u64 = 0u64
+                while j < bk.len() {
+                    if bk[j] == key {
+                        if !session_json_values_equal(av[i].clone(), bv[j].clone()) {
+                            return false
+                        }
+                        found = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !found {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn session_cache_cookie_is_fresh(
+    call: Call,
+    config: Config,
+    session_data_cookie: Option<str>,
+    token: str,
+    live_session_json: str,
+    live_user_json: str,
+    now_ms: i64,
+) -> bool needs { sql.Db, std.sys.Clock, CacheSigner } {
+    let raw: str = match session_data_cookie {
+        .Some(v) if !v.is_empty() => v,
+        _ => return false,
+    }
+    let decoded: DecodedSessionCache = match decode_session_cache_value(call, config, raw, now_ms) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    if decoded.session_token != token {
+        return false
+    }
+    let expected_version: str = if config.session_cache.version.is_empty() {
+        "1".clone()
+    } else {
+        config.session_cache.version.clone()
+    }
+    let cookie_version: str = if decoded.version.is_empty() {
+        "1".clone()
+    } else {
+        decoded.version.clone()
+    }
+    if cookie_version != expected_version
+        || decoded.expires_at_ms < now_ms
+        || decoded.session_expires_at_ms < now_ms
+    {
+        return false
+    }
+    let parsed_cs: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(decoded.session_json)?)
+    } catch {
+        _ => .None,
+    }
+    let parsed_ls: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(live_session_json)?)
+    } catch {
+        _ => .None,
+    }
+    let parsed_cu: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(decoded.user_json)?)
+    } catch {
+        _ => .None,
+    }
+    let parsed_lu: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(live_user_json)?)
+    } catch {
+        _ => .None,
+    }
+    match (parsed_cs, parsed_ls, parsed_cu, parsed_lu) {
+        (.Some(cs), .Some(ls), .Some(cu), .Some(lu)) =>
+            session_json_values_equal(cs, ls) && session_json_values_equal(cu, lu),
+        _ => false,
+    }
+}
+
 pub fn get_session(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
@@ -400,7 +512,7 @@ pub fn get_session(call: Call) -> Reply needs {
     CacheSigner,
     SecondaryStorage,
 } {
-    get_session_with_flags(call, false, false, false)
+    get_session_with_flags(call, false, false, false, false)
 }
 
 priv fn get_session_with_flags(
@@ -408,6 +520,7 @@ priv fn get_session_with_flags(
     force_get: bool,
     force_disable_cache: bool,
     force_disable_refresh: bool,
+    suppress_redundant_cache: bool,
 ) -> Reply needs {
     sql.Db,
     std.sys.Clock,
@@ -959,40 +1072,68 @@ priv fn get_session_with_flags(
         return append_headers(with_old, cookies)
     }
 
-    let cache_outcome: Result<Vec<Header>, AuthError> = try {
-        match precomputed_json {
-            .Some(pair) => Result.Ok(set_session_cache_headers_from_json(
+    let skip_cache_cookie: bool = if suppress_redundant_cache && cache_enabled {
+        let live_pair: Option<(str, str)> = match precomputed_json.clone() {
+            .Some(pair) => .Some(pair),
+            .None => try {
+                let s_txt: str = session_json_text(call.config, session.clone())?
+                let u_txt: str = public_user_json_text(call.config, user.clone())?
+                .Some((s_txt, u_txt))
+            } catch {
+                _ => .None,
+            },
+        }
+        match live_pair {
+            .Some(pair) => session_cache_cookie_is_fresh(
                 call,
                 call.config,
-                session.user_id,
+                session_data_cookie.clone(),
+                token.clone(),
                 pair.0,
                 pair.1,
                 now_ms_value,
-                dont_remember,
-                headers.clone(),
-            )?),
-            .None => Result.Ok(set_session_cache_headers(
-                call,
-                call.config,
-                session,
-                user,
-                now_ms_value,
-                dont_remember,
-                headers.clone(),
-            )?),
+            ),
+            .None => false,
         }
-    } catch {
-        err => Result.Err(err),
+    } else {
+        false
     }
-    match cache_outcome {
-        .Ok(list) => {
-            let ci: u64 = 0u64
-            while ci < list.len() {
-                headers.push(list[ci].clone())
-                ci += 1u64
+    if !skip_cache_cookie {
+        let cache_outcome: Result<Vec<Header>, AuthError> = try {
+            match precomputed_json {
+                .Some(pair) => Result.Ok(set_session_cache_headers_from_json(
+                    call,
+                    call.config,
+                    session.user_id,
+                    pair.0,
+                    pair.1,
+                    now_ms_value,
+                    dont_remember,
+                    headers.clone(),
+                )?),
+                .None => Result.Ok(set_session_cache_headers(
+                    call,
+                    call.config,
+                    session,
+                    user,
+                    now_ms_value,
+                    dont_remember,
+                    headers.clone(),
+                )?),
             }
-        },
-        .Err(_) => return session_internal_error_reply(),
+        } catch {
+            err => Result.Err(err),
+        }
+        match cache_outcome {
+            .Ok(list) => {
+                let ci: u64 = 0u64
+                while ci < list.len() {
+                    headers.push(list[ci].clone())
+                    ci += 1u64
+                }
+            },
+            .Err(_) => return session_internal_error_reply(),
+        }
     }
     let reply: Reply = match precomputed_json {
         .Some(pair) => session_json_reply(
@@ -1384,7 +1525,7 @@ priv fn resolve_session_context_inner(
             Vec.new<Header>(),
         )
     }
-    let reply: Reply = get_session_with_flags(call, true, true, disable_refresh)
+    let reply: Reply = get_session_with_flags(call, true, true, disable_refresh, true)
     let headers: Vec<Header> = session_context_set_cookie_headers(reply.clone())
     if reply.status != 200u16 {
         return (Option.None, Vec.new<Header>())

@@ -92,6 +92,60 @@ priv fn secondary_session_merged_json(
     }
 }
 
+priv fn session_preserved_additional_json(
+    config: Config,
+    old: Session,
+    secondary_on: bool,
+    store_in_db: bool,
+) -> Option<str> needs { sql.Db, SecondaryStorage } fails { AuthError } {
+    if secondary_on && !store_in_db {
+        return match secondary_find_session_json(old.token.clone())? {
+            .Some(raw) => {
+                let projected: str = project_canonical_additional_output(
+                    raw,
+                    "session".clone(),
+                    config,
+                )?
+                if projected == "{}" || projected.is_empty() {
+                    .None
+                } else {
+                    .Some(projected)
+                }
+            },
+            .None => .None,
+        }
+    }
+    if old.id.trim().is_empty() {
+        return .None
+    }
+    let id_bind: sql.Val = bind_field_text(
+        config.clone(),
+        "session".clone(),
+        "id".clone(),
+        old.id.clone(),
+    )?
+    match fetch_public_additional_row(
+        config.clone(),
+        "session".clone(),
+        "id".clone(),
+        id_bind,
+    )? {
+        .Some(row) => {
+            let projected: str = project_additional_output(
+                row,
+                "session".clone(),
+                config,
+            )?
+            if projected == "{}" || projected.is_empty() {
+                .None
+            } else {
+                .Some(projected)
+            }
+        },
+        .None => .None,
+    }
+}
+
 /// Insert a session row inside the current transaction, atomically merging
 /// optional additional fields (`extra_fields_json`) before `project_create_row`
 /// while preserving generated standard session columns (`core_json` wins).
@@ -151,7 +205,7 @@ pub fn insert_session_with_fields_in_tx(
     let ip_address: Option<str> = match preserved_session.clone() {
         .Some(old) => old.ip_address.clone(),
         .None => if call.remote_addr.trim().is_empty() {
-            .None
+            .Some("".clone())
         } else {
             .Some(call.remote_addr.clone())
         },
@@ -159,9 +213,9 @@ pub fn insert_session_with_fields_in_tx(
     let user_agent: Option<str> = match preserved_session.clone() {
         .Some(old) => old.user_agent.clone(),
         .None => match call.user_agent {
-            .None => .None,
+            .None => .Some("".clone()),
             .Some(value) => if value.trim().is_empty() {
-                .None
+                .Some("".clone())
             } else {
                 .Some(value.clone())
             },
@@ -181,7 +235,23 @@ pub fn insert_session_with_fields_in_tx(
         session.clone(),
         explicit_session_id is Option.Some { .. },
     )
-    let row_json: str = match extra_fields_json.clone() {
+    let resolved_extra_fields: Option<str> = match extra_fields_json.clone() {
+        .Some(extra) => .Some(extra),
+        .None => match preserved_session.clone() {
+            .Some(old) => if has_any_additional(config.clone(), "session".clone()) {
+                session_preserved_additional_json(
+                    config.clone(),
+                    old,
+                    secondary_on,
+                    store_in_db,
+                )?
+            } else {
+                .None
+            },
+            .None => .None,
+        },
+    }
+    let row_json: str = match resolved_extra_fields.clone() {
         .Some(extra) => merge_json_objects(extra, core_json)?,
         .None => core_json,
     }
@@ -210,7 +280,7 @@ pub fn insert_session_with_fields_in_tx(
         let session_full: str = secondary_session_merged_json(
             config.clone(),
             final_session.clone(),
-            extra_fields_json,
+            resolved_extra_fields,
         )?
         let user_json: str = secondary_session_user_json(config, user_id)?
         secondary_store_session(final_session.clone(), session_full, user_json)?
