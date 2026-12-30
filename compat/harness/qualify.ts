@@ -8,6 +8,7 @@ import {
   publishUncovered,
   qualify,
   requiredCases,
+  withheldCases,
   type ExpectedProvenance,
   type Verdict,
 } from "./coverage.js";
@@ -20,6 +21,8 @@ const REPO_ROOT = resolve(COMPAT_ROOT, "..");
 export type SpecialistReviewStatus = "pending" | "completed";
 export type CryptoTlsReviewStatus =
   | "unaudited_pre_alpha"
+  | "upstream_blood_audit_pending"
+  | "provider_swapped_awslc"
   | "pending"
   | "completed";
 export type DependencyAuditStatus = "pending" | "completed";
@@ -62,6 +65,7 @@ export type ReleaseScope = {
   kind: ReleaseScopeKind;
   coveredRows: number;
   totalRows: number;
+  withheldCount: number;
   gapsCount: number;
   skippedCount: number;
   failedCount: number;
@@ -121,6 +125,8 @@ export type QualificationReport = {
     productionInterop: boolean;
     securityParity: boolean;
     coveredMatrixRows: number;
+    withheldMatrixRows: number;
+    uncoveredMatrixRows: number;
     totalInventoryRows: number;
   };
   coverageSummary: ReturnType<typeof publishUncovered>["summary"];
@@ -428,10 +434,16 @@ function buildReleaseScope(
   verdict: Verdict,
   kind: ReleaseScopeKind,
 ): ReleaseScope {
+  const withheldCount = Array.isArray(verdict.withheld)
+    ? verdict.withheld.length
+    : typeof verdict.testedScope.withheld === "number"
+      ? verdict.testedScope.withheld
+      : 0;
   return {
     kind,
     coveredRows: verdict.testedScope.matched,
     totalRows: verdict.testedScope.required,
+    withheldCount,
     gapsCount: verdict.gaps.length,
     skippedCount: verdict.skipped.length,
     failedCount: verdict.failed.length,
@@ -454,6 +466,7 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
         kind: "blocked",
         coveredRows: 0,
         totalRows: 0,
+        withheldCount: 0,
         gapsCount: 0,
         skippedCount: 0,
         failedCount: 0,
@@ -575,9 +588,13 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
   const cryptoTlsReview: CryptoTlsReviewStatus =
     evidence.cryptoTlsReview === "completed"
       ? "completed"
-      : evidence.cryptoTlsReview === "pending"
-        ? "pending"
-        : "unaudited_pre_alpha";
+      : evidence.cryptoTlsReview === "provider_swapped_awslc"
+        ? "provider_swapped_awslc"
+        : evidence.cryptoTlsReview === "upstream_blood_audit_pending"
+          ? "upstream_blood_audit_pending"
+          : evidence.cryptoTlsReview === "pending"
+            ? "pending"
+            : "unaudited_pre_alpha";
   const dependencyAudit: DependencyAuditStatus =
     evidence.dependencyAudit === "completed" ? "completed" : "pending";
 
@@ -648,10 +665,14 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
     reviewerInfo.valid &&
     reviewDate !== null;
 
-  if (cryptoTlsReview !== "completed") {
+  const cryptoTlsSatisfied =
+    cryptoTlsReview === "completed" ||
+    cryptoTlsReview === "provider_swapped_awslc";
+
+  if (!cryptoTlsSatisfied) {
     blockingReasons.push(`crypto_tls_review_${cryptoTlsReview}`);
     residualRisks.push(
-      "Blood 0.0.26 standard-library cryptography and TLS remain unaudited pre-alpha; pure-Blood cryptographic and TLS implementations have not completed independent specialist review.",
+      "Blood 0.0.28 standard-library cryptography and TLS remain unaudited pre-alpha by default (upstream Blood stdlib audit is owned by the Blood maintainers); downstream consumers may swap crypto.Unaudited/tls.Unaudited for crypto.awslc/tls.awslc at main() via Blood DI, while pure-Blood auth codecs require independent specialist review.",
     );
   }
 
@@ -705,7 +726,7 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
     compatibilityComplete &&
     specialistReview === "completed" &&
     hasValidReviewerAttestation &&
-    cryptoTlsReview === "completed" &&
+    cryptoTlsSatisfied &&
     dependencyAudit === "completed" &&
     findingsArrayValid &&
     malformedFindings === 0 &&
@@ -896,6 +917,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
   const interactions = loadInteractions(interactionsPath);
   const matrix = JSON.parse(matrixRaw) as MatrixFile;
   const required = requiredCases(inventory, interactions);
+  const withheld = withheldCases(inventory);
 
   const reports: PublicReport[] = [];
   if (reportsDir !== undefined) {
@@ -933,12 +955,19 @@ async function runCli(argv: readonly string[]): Promise<void> {
     required,
     reports,
     hasExpected ? expected : undefined,
+    withheld,
   );
   const decision = assess(verdict, evidence);
   const published = publishUncovered(verdict);
 
   const coveredMatrixRows = Array.isArray(matrix.rows)
     ? matrix.rows.filter((row) => row.status === "covered").length
+    : 0;
+  const withheldMatrixRows = Array.isArray(matrix.rows)
+    ? matrix.rows.filter((row) => row.status === "withheld").length
+    : 0;
+  const uncoveredMatrixRows = Array.isArray(matrix.rows)
+    ? matrix.rows.filter((row) => row.status === "uncovered").length
     : 0;
   const totalInventoryRows = inventory.rows.length;
 
@@ -962,7 +991,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
         "<redacted>",
       ),
       bloodToolchain: sanitizeBaselineValue(
-        "0.0.26",
+        "0.0.28",
         SAFE_VERSION,
         "<redacted>",
       ),
@@ -977,6 +1006,8 @@ async function runCli(argv: readonly string[]): Promise<void> {
         matrix.claimBoundary?.securityParity === true &&
         decision.securityParity,
       coveredMatrixRows,
+      withheldMatrixRows,
+      uncoveredMatrixRows,
       totalInventoryRows,
     },
     coverageSummary: published.summary,

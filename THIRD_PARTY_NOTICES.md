@@ -36,12 +36,12 @@ DEALINGS IN THE SOFTWARE.
 
 ---
 
-## 2. Blood Toolchain & Standard Packages (`v0.0.26`)
+## 2. Blood Toolchain & Standard Packages (`v0.0.28`)
 
-- **Upstream Repository:** <https://github.com/anomalyco/blood/tree/v0.0.26>
-- **Pinned Commit (`package.lock`):** `5e39bf1df33b6f948a10ad29dc8060682bf0233d`
-- **Locked Packages (`package.lock`):** `html`, `http`, `pg`, `pool`, `schedule`, `sql`, `sql.pg`, `tls`, `tls.io`, `toml`
-- **Source License File:** Blood `v0.0.26` distribution `LICENSE` (and upstream third-party attributions in Blood's `THIRD-PARTY-NOTICES.md`, including Unicode License V3 data tables, Project Wycheproof Apache-2.0 test vectors, Zstandard BSD-3-Clause deflate planner, and libdeflate MIT match search).
+- **Upstream Repository:** <https://github.com/anomalyco/blood/tree/v0.0.28>
+- **Pinned Commit (`package.lock`):** `c3b7430d145ebedb7248e0b92a86780d14c8c211`
+- **Locked Packages (`package.lock`):** `crypto`, `html`, `http`, `pg`, `pool`, `schedule`, `sql`, `sql.pg`, `tls`, `tls.io`, `toml`
+- **Source License File:** Blood `v0.0.28` distribution `LICENSE` (and upstream third-party attributions in Blood's `THIRD-PARTY-NOTICES.md`, including Unicode License V3 data tables, Project Wycheproof Apache-2.0 test vectors, Zstandard BSD-3-Clause deflate planner, and libdeflate MIT match search; optional downstream AWS-LC provider packages `crypto.awslc` / `tls.awslc` are not linked by `bloody-auth` itself and may be opted into by consumers at their `main()` entrypoint).
 
 ```text
 MIT License

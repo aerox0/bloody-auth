@@ -11,7 +11,7 @@ This playbook defines the required procedure for upgrading the pinned **Better A
 | Upstream Better Auth checkout | `v1.7.31` at commit `4428f08025f4183537a6c29fc924d994a9f974a1` | `git -C ../better-auth rev-parse HEAD` |
 | Upstream `pnpm-lock.yaml` SHA-256 | `438ac013c7b69588b8db05c9d12544c7fbd0d30e92cb45fc6694895a1eef6c37` | `sha256sum ../better-auth/pnpm-lock.yaml` |
 | Independent consumer SDK | `better-auth@1.7.31` in `compat/node_modules/better-auth` | `node -p "require('./compat/node_modules/better-auth/package.json').version"` |
-| Blood toolchain & locked pkgs | `0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d` in `package.lock`) | `blood --version` |
+| Blood toolchain & locked pkgs | `0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211` in `package.lock`) | `blood --version` |
 | PostgreSQL container image | `postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084` | `docker run --rm "$POSTGRES_IMAGE" postgres -V` |
 | Suite contract version | `1.7.31-compat.1` (`compat/contracts/interactions.json`) | `cat compat/contracts/interactions.json` |
 
@@ -104,7 +104,7 @@ Before changing any published compatibility claim:
 
 ## 3. Blood Toolchain Upgrade Checklist
 
-When upgrading Blood beyond `0.0.26`:
+When upgrading Blood beyond `0.0.28`:
 
 1. Update `toolchain` in `workspace.blood` and re-lock packages (`blood pkg lock`), verifying every BLAKE3 hash and capability grant in `package.lock` and updating `docs/security.md` and `THIRD_PARTY_NOTICES.md`.
 2. Re-check Blood's upstream `pkg/README.md` security status for `std.crypto` and `tls` — never remove the pre-alpha warning unless upstream declares audited stability **and** independent specialist review completes for the new toolchain version.
@@ -114,7 +114,7 @@ When upgrading Blood beyond `0.0.26`:
 
 ## 4. Reproducible Local Build Instructions
 
-All commands below run from the repository root (`bloody-auth/`) with Blood `0.0.26` on `PATH` and `BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=1`.
+All commands below run from the repository root (`bloody-auth/`) with Blood `0.0.28` on `PATH` and `BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=1`.
 
 ### Environment Setup
 

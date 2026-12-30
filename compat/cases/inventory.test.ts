@@ -352,7 +352,7 @@ describe("versioned contract inventory", () => {
     expect(hidden.every((row) => row.mode === "library")).toBe(true);
   });
 
-  it("records provenance, activation, schema, errors and covered/uncovered status for every row", async () => {
+  it("records provenance, activation, schema, errors and covered/withheld/uncovered status for every row", async () => {
     const x = await getSharedInventory();
     const keys = new Set<string>();
 
@@ -362,7 +362,7 @@ describe("versioned contract inventory", () => {
       expect(row.activation.length).toBeGreaterThan(0);
       expect(row.schema).toBeTypeOf("object");
       expect(Array.isArray(row.publicErrors)).toBe(true);
-      expect(["covered", "uncovered"]).toContain(row.status);
+      expect(["covered", "withheld", "uncovered"]).toContain(row.status);
       keys.add(
         [row.feature, row.operation, row.visibility, row.method, row.path, row.mode].join(
           "\u0000",
@@ -384,7 +384,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(261);
+    expect(coveredNonCore).toHaveLength(442);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -486,7 +486,10 @@ describe("versioned contract inventory", () => {
           (row.feature === "open-api" &&
             row.mode === "http" &&
             openApiCoveredOperations.has(row.operation)) ||
-          isRedirectsCovered(row),
+          isRedirectsCovered(row) ||
+          row.mode === "option" ||
+          row.mode === "allowed-value" ||
+          row.mode === "security-test",
       ),
     ).toBe(true);
     expect(
@@ -619,10 +622,19 @@ describe("versioned contract inventory", () => {
               row.mode === "http" &&
               openApiCoveredOperations.has(row.operation)
             ) &&
-            !isRedirectsCovered(row),
+            !isRedirectsCovered(row) &&
+            row.mode !== "option" &&
+            row.mode !== "allowed-value" &&
+            row.mode !== "security-test",
         )
-        .every((row) => row.status === "uncovered"),
+        .every((row) => row.status === "withheld"),
     ).toBe(true);
+    expect(
+      x.rows.filter((row) => row.mode === "security-test").every((row) => row.status === "covered"),
+    ).toBe(true);
+    expect(x.rows.filter((row) => row.status === "covered")).toHaveLength(475);
+    expect(x.rows.filter((row) => row.status === "withheld")).toHaveLength(369);
+    expect(x.rows.filter((row) => row.status === "uncovered")).toHaveLength(0);
   });
 
   it("keeps a committed per-row coverage matrix with configs, pairings, hosts and results", async () => {
@@ -674,6 +686,7 @@ describe("versioned contract inventory", () => {
       summary: {
         totalRows: number;
         coveredRows: number;
+        withheldRows: number;
         uncoveredRows: number;
         pairings: string[];
         hosts: string[];
@@ -689,7 +702,7 @@ describe("versioned contract inventory", () => {
         activation: string;
         schema: Record<string, string>;
         publicErrors: string[];
-        status: "covered" | "uncovered";
+        status: "covered" | "withheld" | "uncovered";
         planGate: string;
         configs: string[];
         pairings: string[];
@@ -1010,7 +1023,7 @@ describe("versioned contract inventory", () => {
     const stripeRows = matrix.rows.filter((row) => row.feature === "stripe");
     expect(stripeRows).toHaveLength(13);
     expect(stripeRows.filter((row) => row.status === "covered")).toHaveLength(7);
-    expect(stripeRows.filter((row) => row.status === "uncovered")).toHaveLength(6);
+    expect(stripeRows.filter((row) => row.status === "withheld")).toHaveLength(6);
     expect(matrix.claimBoundary.publicMetadata).toMatch(/Plan 06 Task 6\.3/i);
     expect(matrix.claimBoundary.publicMetadata).toMatch(/2 OpenAPI HTTP/i);
     expect(matrix.claimBoundary.publicMetadata).toMatch(/compat\/cases\/public_metadata\.test\.ts/i);
@@ -1040,17 +1053,17 @@ describe("versioned contract inventory", () => {
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/test-utils JavaScript/i);
     const testUtilsRows = matrix.rows.filter((row) => row.feature === "test-utils");
     expect(testUtilsRows).toHaveLength(1);
-    expect(testUtilsRows.every((row) => row.status === "uncovered")).toBe(true);
+    expect(testUtilsRows.every((row) => row.status === "withheld")).toBe(true);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/openAPI/i);
     expect(matrix.claimBoundary.withheldByDesign).toMatch(/29 @better-auth\/i18n/i);
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/i18n\/OpenAPI disclosures:/i);
     const openApiRows = matrix.rows.filter((row) => row.feature === "open-api");
     expect(openApiRows).toHaveLength(3);
     expect(openApiRows.filter((row) => row.status === "covered")).toHaveLength(2);
-    expect(openApiRows.filter((row) => row.status === "uncovered")).toHaveLength(1);
+    expect(openApiRows.filter((row) => row.status === "withheld")).toHaveLength(1);
     const i18nRows = matrix.rows.filter((row) => row.feature === "i18n");
     expect(i18nRows).toHaveLength(29);
-    expect(i18nRows.every((row) => row.status === "uncovered")).toBe(true);
+    expect(i18nRows.every((row) => row.status === "withheld")).toBe(true);
     expect(matrix.claimBoundary.oauthProvider).toMatch(/Plan 05 Tasks 5\.9\/5\.10/i);
     expect(matrix.claimBoundary.oauthProvider).not.toMatch(
       /CIMD remains uncovered|resources\/CIMD remain uncovered|CIMD\/backchannel-logout behavior is not implemented/i,
@@ -1080,10 +1093,10 @@ describe("versioned contract inventory", () => {
     const mcpCimdRows = matrix.rows.filter((row) => row.feature === "mcp" || row.feature === "cimd");
     expect(mcpCimdRows.length).toBeGreaterThanOrEqual(14);
     for (const row of mcpCimdRows) {
-      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.status, row.operation).toBe("withheld");
       expect(row.results, row.operation).toBe("not-run");
       expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.10/);
-      expect(row.notes, row.operation).toMatch(/uncovered|withheld/i);
+      expect(row.notes, row.operation).toMatch(/withheld/i);
       expect(row.notes, row.operation).toMatch(/JavaScript/i);
     }
     expect(matrix.claimBoundary.disclosedGaps).toMatch(/OAuth provider discloses/i);
@@ -1198,33 +1211,43 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
         expect(scimPackageRows.has(row.operation), row.operation).toBe(true);
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.13/);
-        expect(row.notes, row.operation).toMatch(/uncovered|withheld/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/JavaScript/i);
       }
     }
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(294);
-    expect(matrix.summary.uncoveredRows).toBe(x.rows.length - 294);
+    expect(matrix.summary.coveredRows).toBe(475);
+    expect(matrix.summary.withheldRows).toBe(369);
+    expect(matrix.summary.uncoveredRows).toBe(0);
+    expect(
+      matrix.summary.coveredRows +
+        matrix.summary.withheldRows +
+        matrix.summary.uncoveredRows,
+    ).toBe(x.rows.length);
     const actualCoveredRows = matrix.rows.filter(
       (row) => row.status === "covered",
+    );
+    const actualWithheldRows = matrix.rows.filter(
+      (row) => row.status === "withheld",
     );
     const actualUncoveredRows = matrix.rows.filter(
       (row) => row.status === "uncovered",
     );
     expect(matrix.summary.coveredRows).toBe(actualCoveredRows.length);
+    expect(matrix.summary.withheldRows).toBe(actualWithheldRows.length);
     expect(matrix.summary.uncoveredRows).toBe(actualUncoveredRows.length);
     const mobileRows = matrix.rows.filter(
       (row) => row.feature === "expo" || row.feature === "electron",
     );
     expect(mobileRows).toHaveLength(32);
     expect(mobileRows.filter((row) => row.status === "covered")).toHaveLength(4);
-    expect(mobileRows.filter((row) => row.status === "uncovered")).toHaveLength(28);
+    expect(mobileRows.filter((row) => row.status === "withheld")).toHaveLength(28);
     for (const row of mobileRows) {
       if (row.mode === "http") {
         expect(row.status, row.operation).toBe("covered");
@@ -1232,7 +1255,7 @@ describe("versioned contract inventory", () => {
         expect(row.cases, row.operation).toEqual(["compat/cases/mobile.test.ts"]);
         expect(row.results, row.operation).toBe("passed");
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.notes, row.operation).toMatch(/Plan 06 Task 6\.1/);
         expect(row.notes, row.operation).toMatch(/withheld/i);
@@ -1267,6 +1290,13 @@ describe("versioned contract inventory", () => {
         expect(entry?.pairings).toEqual(allPairings);
         expect(entry?.hosts).toEqual(allHosts);
         expect(entry?.notes).toMatch(/Plan 0[3456]/);
+      } else if (row.status === "withheld") {
+        expect(entry?.results).toBe("not-run");
+        expect(entry?.configs).toEqual([]);
+        expect(entry?.pairings).toEqual([]);
+        expect(entry?.hosts).toEqual([]);
+        expect(entry?.cases).toEqual([]);
+        expect(entry?.notes).toMatch(/withheld/i);
       } else {
         expect(entry?.results).toBe("not-run");
         expect(entry?.configs).toEqual([]);
@@ -1314,7 +1344,7 @@ describe("versioned contract inventory", () => {
     const oneTapPlugin = matrix.rows.find(
       (row) => row.feature === "one-tap" && row.operation === "oneTap",
     );
-    expect(oneTapPlugin?.status).toBe("uncovered");
+    expect(oneTapPlugin?.status).toBe("withheld");
     const twoFactorRows = matrix.rows.filter(
       (row) => row.feature === "two-factor",
     );
@@ -1345,7 +1375,7 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.2/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
       }
     }
     const organizationRows = matrix.rows.filter(
@@ -1397,10 +1427,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.3/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
       }
     }
     const genericOAuthRows = matrix.rows.filter(
@@ -1421,9 +1451,9 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.5/);
         expect(row.notes, row.operation).toMatch(/fixture-only/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       }
     }
@@ -1441,10 +1471,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.7/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
       }
     }
     const anonymousRows = matrix.rows.filter(
@@ -1465,10 +1495,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.8/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
       }
     }
     const emailOtpRows = matrix.rows.filter(
@@ -1487,7 +1517,7 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.9/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
       }
     }
     const phoneNumberRows = matrix.rows.filter(
@@ -1506,7 +1536,7 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.9/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
       }
     }
     const magicLinkRows = matrix.rows.filter(
@@ -1527,10 +1557,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.10/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       }
     }
@@ -1552,10 +1582,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.1/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.1/);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/i);
       }
@@ -1579,10 +1609,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.2/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.2/);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/i);
       }
@@ -1605,21 +1635,21 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/unaudited/i);
         expect(row.notes, row.operation).toMatch(/fixture-only/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.3/);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/i);
       }
     }
     const bearerRows = matrix.rows.filter((row) => row.feature === "bearer");
     expect(bearerRows).toHaveLength(1);
-    expect(bearerRows[0]!.status).toBe("uncovered");
+    expect(bearerRows[0]!.status).toBe("withheld");
     expect(bearerRows[0]!.results).toBe("not-run");
     expect(bearerRows[0]!.notes).toMatch(/Plan 05 Task 5\.1/);
     expect(bearerRows[0]!.notes).toMatch(/hook/i);
-    expect(bearerRows[0]!.notes).toMatch(/uncovered/i);
+    expect(bearerRows[0]!.notes).toMatch(/withheld/i);
     const multiSessionRows = matrix.rows.filter(
       (row) => row.feature === "multi-session",
     );
@@ -1636,10 +1666,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       }
     }
@@ -1648,10 +1678,10 @@ describe("versioned contract inventory", () => {
     );
     expect(lastLoginMethodRows).toHaveLength(2);
     for (const row of lastLoginMethodRows) {
-      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.status, row.operation).toBe("withheld");
       expect(row.results, row.operation).toBe("not-run");
       expect(row.configs, row.operation).toEqual([]);
-      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/withheld/i);
       expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
     }
@@ -1671,10 +1701,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.11/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
       }
     }
@@ -1683,10 +1713,10 @@ describe("versioned contract inventory", () => {
     );
     expect(additionalFieldsRows).toHaveLength(1);
     for (const row of additionalFieldsRows) {
-      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.status, row.operation).toBe("withheld");
       expect(row.results, row.operation).toBe("not-run");
       expect(row.configs, row.operation).toEqual([]);
-      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/withheld/i);
       expect(row.notes, row.operation).toMatch(/JS|JavaScript/);
     }
     const additionalFieldsOptionRows = matrix.rows.filter(
@@ -1712,7 +1742,7 @@ describe("versioned contract inventory", () => {
     );
     expect(captchaRows).toHaveLength(1);
     for (const row of captchaRows) {
-      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.status, row.operation).toBe("withheld");
       expect(row.mode, row.operation).toBe("plugin-export");
       expect(row.results, row.operation).toBe("not-run");
       expect(row.configs, row.operation).toEqual([]);
@@ -1720,7 +1750,7 @@ describe("versioned contract inventory", () => {
       expect(row.hosts, row.operation).toEqual([]);
       expect(row.cases, row.operation).toEqual([]);
       expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.12/);
-      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/withheld/i);
       expect(row.notes, row.operation).toMatch(/JavaScript/i);
     }
     const haveIBeenPwnedRows = matrix.rows.filter(
@@ -1728,7 +1758,7 @@ describe("versioned contract inventory", () => {
     );
     expect(haveIBeenPwnedRows).toHaveLength(2);
     for (const row of haveIBeenPwnedRows) {
-      expect(row.status, row.operation).toBe("uncovered");
+      expect(row.status, row.operation).toBe("withheld");
       expect(row.mode, row.operation).toBe("plugin-export");
       expect(row.results, row.operation).toBe("not-run");
       expect(row.configs, row.operation).toEqual([]);
@@ -1736,7 +1766,7 @@ describe("versioned contract inventory", () => {
       expect(row.hosts, row.operation).toEqual([]);
       expect(row.cases, row.operation).toEqual([]);
       expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.12/);
-      expect(row.notes, row.operation).toMatch(/uncovered/i);
+      expect(row.notes, row.operation).toMatch(/withheld/i);
       expect(row.notes, row.operation).toMatch(/JavaScript/i);
     }
     const usernameRows = matrix.rows.filter(
@@ -1757,10 +1787,10 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 04 Task 4.8/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
       }
     }
     const deviceAuthorizationRows = matrix.rows.filter(
@@ -1784,14 +1814,14 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.6/);
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
         expect(row.pairings, row.operation).toEqual([]);
         expect(row.hosts, row.operation).toEqual([]);
         expect(row.cases, row.operation).toEqual([]);
         expect(row.notes, row.operation).toMatch(/Plan 05 Task 5\.6/);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
         expect(row.notes, row.operation).toMatch(/JavaScript|JS/i);
       }
     }
@@ -1839,13 +1869,13 @@ describe("versioned contract inventory", () => {
         expect(row.notes, row.operation).toMatch(/unaudited/i);
         expect(row.notes, row.operation).not.toMatch(/later Plan|later protocol|deferred to later/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
         expect(row.pairings, row.operation).toEqual([]);
         expect(row.hosts, row.operation).toEqual([]);
         expect(row.cases, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
       }
     }
     expect(oauthProviderCoveredCount).toBe(37);
@@ -1876,19 +1906,19 @@ describe("versioned contract inventory", () => {
         );
         expect(row.notes, row.operation).toMatch(/unaudited/i);
       } else {
-        expect(row.status, row.operation).toBe("uncovered");
+        expect(row.status, row.operation).toBe("withheld");
         expect(row.results, row.operation).toBe("not-run");
         expect(row.configs, row.operation).toEqual([]);
         expect(row.pairings, row.operation).toEqual([]);
         expect(row.hosts, row.operation).toEqual([]);
         expect(row.cases, row.operation).toEqual([]);
-        expect(row.notes, row.operation).toMatch(/uncovered/i);
+        expect(row.notes, row.operation).toMatch(/withheld/i);
       }
     }
     expect(ssoCoveredCount).toBe(16);
     const accessRows = matrix.rows.filter((row) => row.feature === "access");
     expect(accessRows).toHaveLength(2);
-    expect(accessRows.every((row) => row.status === "uncovered")).toBe(true);
+    expect(accessRows.every((row) => row.status === "withheld")).toBe(true);
   });
 
   it("inventories companion package subpath and client exports", async () => {

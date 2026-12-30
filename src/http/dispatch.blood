@@ -672,6 +672,215 @@ pub fn execute_operation(
     session_after_reply(hook_call, base_reply, Option.None)
 }
 
+priv fn dynamic_ascii_lower(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lower)
+        i += 1u64
+    }
+    out
+}
+
+priv fn dynamic_strip_host_prefix_and_path(raw: str) -> str {
+    let s: str = dynamic_ascii_lower(raw.trim().clone())
+    let no_proto: str = if s.starts_with("https://") {
+        s[8u64..s.len].clone()
+    } else if s.starts_with("http://") {
+        s[7u64..s.len].clone()
+    } else {
+        s
+    }
+    let slash: u64 = 0u64
+    while slash < no_proto.len && no_proto.byte(slash) != 47u8 {
+        slash += 1u64
+    }
+    no_proto[0u64..slash].clone()
+}
+
+priv fn dynamic_is_loopback_host(raw: str) -> bool {
+    let host: str = dynamic_strip_host_prefix_and_path(raw)
+    if host.is_empty() {
+        return false
+    }
+    let hostname: str = if host.byte(0u64) == 91u8 {
+        let close: u64 = 1u64
+        while close < host.len && host.byte(close) != 93u8 {
+            close += 1u64
+        }
+        if close < host.len {
+            host[0u64..close + 1u64].clone()
+        } else {
+            host.clone()
+        }
+    } else {
+        let colon: u64 = 0u64
+        while colon < host.len && host.byte(colon) != 58u8 {
+            colon += 1u64
+        }
+        host[0u64..colon].clone()
+    }
+    hostname == "localhost"
+        || hostname == "127.0.0.1"
+        || hostname == "[::1]"
+        || hostname == "::1"
+        || hostname.starts_with("127.")
+}
+
+priv fn dynamic_matches_host_pattern(host: str, pattern: str) -> bool {
+    let norm_host: str = dynamic_strip_host_prefix_and_path(host)
+    let norm_pat: str = dynamic_strip_host_prefix_and_path(pattern)
+    if norm_host.is_empty() || norm_pat.is_empty() {
+        return false
+    }
+    if norm_pat.contains("*") || norm_pat.contains("?") {
+        wildcard_match(norm_pat, norm_host)
+    } else {
+        norm_host == norm_pat
+    }
+}
+
+priv fn dynamic_valid_host_header(raw: str) -> bool {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() || trimmed.len > 255u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len {
+        let b: u8 = trimmed.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 47u8 || b == 64u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dynamic_fallback_origin(fallback: str) -> Option<str> {
+    if fallback.is_empty() {
+        return Option.None
+    }
+    let parsed: Option<str> = try {
+        let u: std.url.Url = std.url.parse(fallback)?
+        Option.Some(u.origin())
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(origin_str) => if origin_str.starts_with("http://") || origin_str.starts_with("https://") {
+            Option.Some(origin_str)
+        } else {
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn expand_dynamic_base_url_trusted_origins(config: Config) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let proto: str = config.base_url_protocol.clone()
+    for host in config.base_url_allowed_hosts {
+        if host.contains("://") {
+            if !out.contains(host.clone()) {
+                out.push(host.clone())
+            }
+        } else {
+            if proto.is_empty() || proto == "https" || proto == "auto" {
+                let https_origin: str = "https://${host}"
+                if !out.contains(https_origin.clone()) {
+                    out.push(https_origin)
+                }
+            }
+            if proto == "http" || proto == "auto" || dynamic_is_loopback_host(host.clone()) {
+                let http_origin: str = "http://${host}"
+                if !out.contains(http_origin.clone()) {
+                    out.push(http_origin)
+                }
+            }
+        }
+    }
+    match dynamic_fallback_origin(config.base_url_fallback.clone()) {
+        .Some(fb_origin) => if !out.contains(fb_origin.clone()) {
+            out.push(fb_origin)
+        },
+        .None => (),
+    }
+    for existing in config.trusted_origins {
+        if !out.contains(existing.clone()) {
+            out.push(existing.clone())
+        }
+    }
+    out
+}
+
+priv fn resolve_dynamic_request_origin(
+    config: Config,
+    host_header: Option<str>,
+    forwarded_host: Option<str>,
+    forwarded_proto: Option<str>,
+) -> Option<str> {
+    let mut_host: Option<str> = Option.None
+    if config.trusted_proxy_headers {
+        match forwarded_host {
+            .Some(fh) => if dynamic_valid_host_header(fh.clone()) {
+                mut_host = Option.Some(fh.trim().clone())
+            },
+            .None => (),
+        }
+    }
+    if mut_host is .None {
+        match host_header {
+            .Some(h) => if dynamic_valid_host_header(h.clone()) {
+                mut_host = Option.Some(h.trim().clone())
+            },
+            .None => (),
+        }
+    }
+    match mut_host {
+        .Some(host) => {
+            let mut_allowed: bool = false
+            for pattern in config.base_url_allowed_hosts {
+                if dynamic_matches_host_pattern(host.clone(), pattern.clone()) {
+                    mut_allowed = true
+                    break
+                }
+            }
+            if mut_allowed {
+                let proto: str = if config.base_url_protocol == "http" {
+                    "http".clone()
+                } else if config.base_url_protocol == "https" {
+                    "https".clone()
+                } else {
+                    let mut_resolved_proto: str = "".clone()
+                    if config.trusted_proxy_headers {
+                        match forwarded_proto {
+                            .Some(fp) => {
+                                let lower_fp: str = dynamic_ascii_lower(fp.trim().clone())
+                                if lower_fp == "http" || lower_fp == "https" {
+                                    mut_resolved_proto = lower_fp
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    if !mut_resolved_proto.is_empty() {
+                        mut_resolved_proto
+                    } else if dynamic_is_loopback_host(host.clone()) {
+                        "http".clone()
+                    } else {
+                        "https".clone()
+                    }
+                }
+                return Option.Some("${proto}://${host}")
+            }
+            dynamic_fallback_origin(config.base_url_fallback.clone())
+        },
+        .None => dynamic_fallback_origin(config.base_url_fallback.clone()),
+    }
+}
+
 pub fn dispatch_handle(
     auth: Auth,
     req: http.Request,
@@ -698,7 +907,8 @@ pub fn dispatch_handle(
     let raw_path: str = std.bytes.to_str(req.path()) ?? ""
     let metadata_query: str = std.bytes.to_str(req.query()) ?? ""
     let full_path: str = normalize_path(raw_path.clone())
-    let lookup_path: str = if raw_path.len > 1u64
+    let lookup_path: str = if !auth.config.skip_trailing_slashes
+        && raw_path.len > 1u64
         && raw_path.byte(raw_path.len - 1u64) == 47u8
     {
         raw_path.clone()
@@ -706,31 +916,61 @@ pub fn dispatch_handle(
         full_path.clone()
     }
 
-    if auth.config.features.oauth_provider && auth.config.oauth_provider.enabled {
-        match oauth_provider_well_known_reply(auth.config.clone(), method, full_path.clone()) {
+    let effective_config: Config = if auth.config.base_url_allowed_hosts.len() > 0u64 {
+        match resolve_dynamic_request_origin(
+            auth.config.clone(),
+            req.header("Host"),
+            req.header("X-Forwarded-Host"),
+            req.header("X-Forwarded-Proto"),
+        ) {
+            .Some(resolved_origin) => Config {
+                origin: resolved_origin,
+                ..auth.config.clone()
+            },
+            .None => return http.Response.status(500u16),
+        }
+    } else {
+        auth.config.clone()
+    }
+
+    if effective_config.features.oauth_provider && effective_config.oauth_provider.enabled {
+        match oauth_provider_well_known_reply(effective_config.clone(), method, full_path.clone()) {
             .Some(reply) => return reply_to_response(move reply),
             .None => (),
         }
-        if auth.config.features.mcp && auth.config.mcp.enabled {
+        if effective_config.features.mcp && effective_config.mcp.enabled {
             let mcp_request_path: str = if raw_path.is_empty() {
                 "/".clone()
             } else {
                 raw_path.clone()
             };
-            match mcp_metadata_reply(auth.config.clone(), method, mcp_request_path) {
+            match mcp_metadata_reply(effective_config.clone(), method, mcp_request_path) {
                 .Some(reply) => return reply_to_response(move reply),
                 .None => (),
             }
         }
-        match oauth_provider_protected_resource_metadata_reply(auth.config.clone(), method, full_path.clone(), metadata_query.clone()) {
+        match oauth_provider_protected_resource_metadata_reply(effective_config.clone(), method, full_path.clone(), metadata_query.clone()) {
             .Some(reply) => return reply_to_response(move reply),
             .None => (),
         }
     }
 
+    for dp in effective_config.disabled_paths {
+        if join_path(effective_config.base_path.clone(), dp.clone()) == full_path {
+            return reply_to_response(Reply {
+                status: 404u16,
+                body: std.bytes.of_str("Not Found"),
+                headers: [Header {
+                    name: "Content-Type".clone(),
+                    value: "text/plain;charset=UTF-8".clone(),
+                }],
+            })
+        }
+    }
+
     for d in auth.registry.disabled_paths {
         if d.method == method
-            && join_path(auth.config.base_path.clone(), d.path.clone()) == full_path
+            && join_path(effective_config.base_path.clone(), d.path.clone()) == full_path
         {
             return http.Response.status(404u16)
         }
@@ -738,7 +978,7 @@ pub fn dispatch_handle(
 
     let route_path: str = relative_path(
         full_path.clone(),
-        auth.config.base_path.clone(),
+        effective_config.base_path.clone(),
     )
     let matched: Option<(Operation, Vec<RouteParam>)> = match_public_operation(
         auth,
@@ -780,7 +1020,7 @@ pub fn dispatch_handle(
         allowed_media_types_for_path(route_path.clone())
     }
     let request_policy: RequestPolicy = RequestPolicy.from_config(
-        auth.config.clone(),
+        effective_config.clone(),
         allowed_types,
         route_max_body,
         route_rate_max,
@@ -806,7 +1046,7 @@ pub fn dispatch_handle(
             .None => false,
         }
     let ip_header_values: Vec<Option<str>> = Vec.new<Option<str>>()
-    for header_name in auth.config.ip_address_headers {
+    for header_name in effective_config.ip_address_headers {
         ip_header_values.push(req.header(header_name.clone()))
     }
     let policy_value: Policy = match op_opt {
@@ -821,7 +1061,7 @@ pub fn dispatch_handle(
         origin: req.header("Origin"),
         method: method,
         path: full_path.clone(),
-        base_path: auth.config.base_path.clone(),
+        base_path: effective_config.base_path.clone(),
         query: query,
         host: req.header("Host") ?? "",
         remote_addr: "",
@@ -839,7 +1079,7 @@ pub fn dispatch_handle(
         ip_header_values: ip_header_values,
         request_policy: request_policy,
         pending_headers: Vec.new<Header>(),
-        config: auth.config.clone(),
+        config: effective_config.clone(),
         route_params: route_params,
         headers: request_headers_from_raw(req.rx.view_of()),
         raw_body: raw_body,

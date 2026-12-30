@@ -173,6 +173,15 @@ type HostPolicyOptions = {
   disableOriginCheck: boolean;
   disableCsrfCheck: boolean;
   trustedProxyHeaders: boolean;
+  appName: string;
+  disabledPaths: string[];
+  skipTrailingSlashes: boolean;
+  defaultFindManyLimit: number;
+  crossSubDomainAdditionalCookies: string[];
+  databaseCasing: "camel" | "snake";
+  baseUrlAllowedHosts: string[];
+  baseUrlFallback: string;
+  baseUrlProtocol: "" | "auto" | "http" | "https";
 };
 
 function hostPolicyOptions(profile: Profile): HostPolicyOptions {
@@ -190,6 +199,10 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     "rateLimit",
     "advanced",
     "onAPIError",
+    "appName",
+    "disabledPaths",
+    "baseURL",
+    "database",
   ];
   for (const key of Object.keys(options)) {
     if (key === "plugins") continue;
@@ -211,7 +224,106 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     disableOriginCheck: false,
     disableCsrfCheck: false,
     trustedProxyHeaders: false,
+    appName: "Better Auth",
+    disabledPaths: [],
+    skipTrailingSlashes: false,
+    defaultFindManyLimit: 100,
+    crossSubDomainAdditionalCookies: [],
+    databaseCasing: "camel",
+    baseUrlAllowedHosts: [],
+    baseUrlFallback: "",
+    baseUrlProtocol: "",
   };
+
+  if (options.appName !== undefined) {
+    if (
+      typeof options.appName !== "string" ||
+      options.appName.length > 256 ||
+      /[\u0000-\u001f\u007f]/.test(options.appName)
+    ) {
+      throw new Error("options.appName must be a bounded printable string");
+    }
+    if (options.appName.length > 0) {
+      result.appName = options.appName;
+    }
+  }
+
+  if (options.disabledPaths !== undefined) {
+    const paths = stringArray(options.disabledPaths, "options.disabledPaths");
+    for (const p of paths) {
+      if (!p.startsWith("/") || /[\s\u0000-\u001f\u007f]/.test(p)) {
+        throw new Error(`options.disabledPaths entry is invalid: ${p}`);
+      }
+    }
+    result.disabledPaths = paths;
+  }
+
+  if (profile.databaseCasing !== undefined) {
+    if (
+      profile.databaseCasing !== "camel" &&
+      profile.databaseCasing !== "snake"
+    ) {
+      throw new Error("options.database.casing must be camel or snake");
+    }
+    result.databaseCasing = profile.databaseCasing;
+  } else if (options.database !== undefined) {
+    const database = requireRecord(options.database, "options.database");
+    rejectUnknownKeys(database, ["casing"], "options.database");
+    if (database.casing !== undefined) {
+      if (database.casing !== "camel" && database.casing !== "snake") {
+        throw new Error("options.database.casing must be camel or snake");
+      }
+      result.databaseCasing = database.casing;
+    }
+  }
+
+  const rawDynamicBaseURL =
+    profile.dynamicBaseURL !== undefined
+      ? profile.dynamicBaseURL
+      : options.baseURL !== undefined && typeof options.baseURL !== "string"
+        ? options.baseURL
+        : undefined;
+  if (rawDynamicBaseURL !== undefined) {
+    const baseURL = requireRecord(rawDynamicBaseURL, "options.baseURL");
+    rejectUnknownKeys(
+      baseURL,
+      ["allowedHosts", "fallback", "protocol"],
+      "options.baseURL",
+    );
+    const allowedHosts = stringArray(
+      baseURL.allowedHosts,
+      "options.baseURL.allowedHosts",
+    );
+    if (allowedHosts.length === 0) {
+      throw new Error("options.baseURL.allowedHosts cannot be empty");
+    }
+    result.baseUrlAllowedHosts = allowedHosts;
+    if (baseURL.fallback !== undefined) {
+      if (
+        typeof baseURL.fallback !== "string" ||
+        baseURL.fallback.length === 0
+      ) {
+        throw new Error("options.baseURL.fallback must be a non-empty URL");
+      }
+      const parsed = new URL(baseURL.fallback);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("options.baseURL.fallback must use http or https");
+      }
+      result.baseUrlFallback = baseURL.fallback;
+    }
+    if (baseURL.protocol !== undefined) {
+      if (
+        baseURL.protocol !== "auto" &&
+        baseURL.protocol !== "http" &&
+        baseURL.protocol !== "https"
+      ) {
+        throw new Error(
+          "options.baseURL.protocol must be auto, http, or https",
+        );
+      }
+      result.baseUrlProtocol = baseURL.protocol;
+    }
+  }
 
   if (options.trustedOrigins !== undefined) {
     result.trustedOrigins = stringArray(
@@ -318,16 +430,51 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
         "defaultCookieAttributes",
         "crossSubDomainCookies",
         "trustedProxyHeaders",
+        "skipTrailingSlashes",
       ],
       "options.advanced",
     );
+    if (advanced.skipTrailingSlashes !== undefined) {
+      if (typeof advanced.skipTrailingSlashes !== "boolean") {
+        throw new Error(
+          "options.advanced.skipTrailingSlashes must be a boolean",
+        );
+      }
+      result.skipTrailingSlashes = advanced.skipTrailingSlashes;
+    }
+    if (advanced.crossSubDomainCookies !== undefined) {
+      const cross = requireRecord(
+        advanced.crossSubDomainCookies,
+        "options.advanced.crossSubDomainCookies",
+      );
+      if (cross.additionalCookies !== undefined) {
+        const additional = stringArray(
+          cross.additionalCookies,
+          "options.advanced.crossSubDomainCookies.additionalCookies",
+        );
+        for (const name of additional) {
+          if (/[;\s\u0000-\u001f\u007f]/.test(name)) {
+            throw new Error(
+              `options.advanced.crossSubDomainCookies.additionalCookies entry is invalid: ${name}`,
+            );
+          }
+        }
+        result.crossSubDomainAdditionalCookies = additional;
+      }
+    }
     if (advanced.database !== undefined) {
       const database = requireRecord(advanced.database, "options.advanced.database");
       rejectUnknownKeys(
         database,
-        ["generateId"],
+        ["generateId", "defaultFindManyLimit"],
         "options.advanced.database",
       );
+      if (database.defaultFindManyLimit !== undefined) {
+        result.defaultFindManyLimit = positiveInteger(
+          database.defaultFindManyLimit,
+          "options.advanced.database.defaultFindManyLimit",
+        );
+      }
     }
     if (advanced.disableOriginCheck !== undefined) {
       if (typeof advanced.disableOriginCheck !== "boolean") {
@@ -2048,6 +2195,21 @@ function hostCookieSettings(
       throw new Error("options.advanced.useSecureCookies must be a boolean");
     }
     secure = advanced.useSecureCookies;
+  } else {
+    const dynamicProto =
+      profile.dynamicBaseURL?.protocol ??
+      (typeof (profile.options as Record<string, unknown>).baseURL ===
+        "object" &&
+      (profile.options as Record<string, unknown>).baseURL !== null
+        ? (
+            (profile.options as Record<string, unknown>).baseURL as Record<
+              string,
+              unknown
+            >
+          ).protocol
+        : undefined);
+    if (dynamicProto === "https") secure = true;
+    else if (dynamicProto === "http") secure = false;
   }
   let crossDomainEnabled = false;
   let crossDomain: string | null = null;
@@ -2058,7 +2220,7 @@ function hostCookieSettings(
     );
     rejectUnknownKeys(
       cross,
-      ["enabled", "domain"],
+      ["enabled", "domain", "additionalCookies"],
       "options.advanced.crossSubDomainCookies",
     );
     if (cross.enabled !== undefined) {
@@ -3661,6 +3823,15 @@ function hostConfigToml(
     `disable_ip_tracking = ${policy.disableIpTracking ? "true" : "false"}`,
     `disable_origin_check = ${policy.disableOriginCheck ? "true" : "false"}`,
     `disable_csrf_check = ${policy.disableCsrfCheck ? "true" : "false"}`,
+    `app_name = ${tomlString(policy.appName)}`,
+    `disabled_paths = ${JSON.stringify(policy.disabledPaths)}`,
+    `skip_trailing_slashes = ${policy.skipTrailingSlashes ? "true" : "false"}`,
+    `default_find_many_limit = ${policy.defaultFindManyLimit}`,
+    `cross_sub_domain_additional_cookies = ${JSON.stringify(policy.crossSubDomainAdditionalCookies)}`,
+    `database_casing = ${tomlString(policy.databaseCasing)}`,
+    `base_url_allowed_hosts = ${JSON.stringify(policy.baseUrlAllowedHosts)}`,
+    `base_url_fallback = ${tomlString(policy.baseUrlFallback)}`,
+    `base_url_protocol = ${tomlString(policy.baseUrlProtocol)}`,
     ...ruleLines,
     ...(idOptions.generator
       ? [

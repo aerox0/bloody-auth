@@ -1,6 +1,7 @@
 import {
   ensureAdminTool,
   ensureAllProbes,
+  ensureAwslcConsumerServer,
   ensureBloodHosts,
   ensureSchemaTool,
   ensureTypesTool,
@@ -12,7 +13,8 @@ async function main(): Promise<void> {
   await ensureSchemaTool();
   await ensureTypesTool();
   await ensureAdminTool();
-  console.log("Prebuilt all Blood hosts, probes, and CLI tools.");
+  await ensureAwslcConsumerServer();
+  console.log("Prebuilt all Blood hosts, probes, CLI tools, and AWS-LC DI consumer.");
 }
 
 await main();

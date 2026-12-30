@@ -1349,12 +1349,20 @@ export type ProfileTestUtilsConfig = {
   captureOTP?: boolean;
 };
 
+export type ProfileDynamicBaseURLConfig = {
+  allowedHosts: string[];
+  fallback?: string;
+  protocol?: "auto" | "http" | "https";
+};
+
 export type Profile = {
   id: string;
   proxyHost?: "127.0.0.1" | "localhost";
   origin: string;
   basePath: string;
   schema: string;
+  databaseCasing?: "camel" | "snake";
+  dynamicBaseURL?: ProfileDynamicBaseURLConfig;
   keys: SyntheticKeys;
   options: ProfileOptions;
   delivery?: ProfileDeliveryConfig;
@@ -1423,6 +1431,8 @@ const PROFILE_KEYS = new Set([
   "origin",
   "basePath",
   "schema",
+  "databaseCasing",
+  "dynamicBaseURL",
   "keys",
   "options",
   "delivery",
@@ -1472,6 +1482,8 @@ const REFERENCE_PROFILE_KEYS = new Set([
   "origin",
   "basePath",
   "schema",
+  "databaseCasing",
+  "dynamicBaseURL",
   "keys",
   "options",
   "delivery",
@@ -12843,6 +12855,22 @@ export function referenceProfile(profile: Profile): ReferenceProfile {
     origin: profile.origin,
     basePath: profile.basePath,
     schema: profile.schema,
+    ...(profile.databaseCasing !== undefined
+      ? { databaseCasing: profile.databaseCasing }
+      : {}),
+    ...(profile.dynamicBaseURL !== undefined
+      ? {
+          dynamicBaseURL: {
+            allowedHosts: [...profile.dynamicBaseURL.allowedHosts],
+            ...(profile.dynamicBaseURL.fallback !== undefined
+              ? { fallback: profile.dynamicBaseURL.fallback }
+              : {}),
+            ...(profile.dynamicBaseURL.protocol !== undefined
+              ? { protocol: profile.dynamicBaseURL.protocol }
+              : {}),
+          },
+        }
+      : {}),
     keys: parseSyntheticKeys(profile.keys, "Profile"),
     options: cloneOptions(profile.options),
     ...(profile.nodeEnv !== undefined ? { nodeEnv: profile.nodeEnv } : {}),
@@ -13248,12 +13276,15 @@ export function referenceAuthOptions(
               : (keys.legacySecret ?? ""),
         }
       : { secret: keys.secret };
+  const dynamicBaseURL = profile.dynamicBaseURL;
   return {
     ...resolvedOptions,
     ...keyOptions,
-    baseURL: profile.origin,
+    baseURL: dynamicBaseURL ?? profile.origin,
     basePath: profile.basePath,
-    trustedOrigins: [...new Set([profile.origin, ...additional])],
+    trustedOrigins: dynamicBaseURL
+      ? [...new Set(additional)]
+      : [...new Set([profile.origin, ...additional])],
     database,
   };
 }
