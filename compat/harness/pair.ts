@@ -154,6 +154,10 @@ export async function profileForCase(casePath: string): Promise<Profile> {
 export async function loadSdkBundle(): Promise<string> {
   if (!sdkBundlePromise) {
     sdkBundlePromise = (async () => {
+      const prebundledPath = process.env.BLOODY_SDK_BUNDLE_PATH?.trim();
+      if (prebundledPath && existsSync(prebundledPath)) {
+        return readFileSync(prebundledPath, "utf8");
+      }
       const sdkEntry = await resolveCompatSdkEntry("better-auth/client");
       const result = await build({
         entryPoints: [sdkEntry],

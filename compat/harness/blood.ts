@@ -6622,18 +6622,45 @@ export async function startBlood(
 
   let hostUrl = "";
   try {
-    await writeFile(configPath, hostConfigToml(profile), {
+    const fullToml = hostConfigToml(profile);
+    await writeFile(configPath, fullToml, {
       encoding: "utf8",
       mode: 0o600,
     });
     if (mode === "standalone") {
       // The shipped standalone binary rejects probe-only hook/effect fixtures;
-      // the probe sidecar still receives the full profile config.
+      // the probe sidecar still receives the full profile config (started
+      // lazily on first direct() call so standalone pairings that never invoke
+      // direct() avoid spawning a second Blood process and DB pool).
       await writeFile(standaloneConfigPath, hostConfigToml(profile, false), {
         encoding: "utf8",
         mode: 0o600,
       });
     }
+    let sidecarStartPromise: Promise<SpawnedProcess> | null = null;
+    const ensureStandaloneSidecar = async (): Promise<SpawnedProcess> => {
+      if (closed) throw new Error("Blood peer is closed");
+      if (probe && !probe.isExited()) return probe;
+      if (!sidecarStartPromise) {
+        sidecarStartPromise = (async () => {
+          const spawned = spawnProcess(
+            hosts.probe,
+            ["sidecar", configPath],
+            env,
+            true,
+            redact,
+          );
+          processes.push(spawned);
+          await spawned.waitForReady(READY_TIMEOUT_MS);
+          attachProbeMessages(spawned);
+          probe = spawned;
+          return spawned;
+        })().finally(() => {
+          sidecarStartPromise = null;
+        });
+      }
+      return await sidecarStartPromise;
+    };
     if (mode === "embedded") {
       probe = spawnProcess(
         hosts.probe,
@@ -6657,27 +6684,14 @@ export async function startBlood(
         redact,
       );
       processes.push(publicHost);
-      probe = spawnProcess(
-        hosts.probe,
-        ["sidecar", configPath],
-        env,
-        true,
-        redact,
-      );
-      processes.push(probe);
-      const [serverReady] = await Promise.all([
-        publicHost.waitForReady(READY_TIMEOUT_MS),
-        probe.waitForReady(READY_TIMEOUT_MS),
-      ]);
+      const serverReady = await publicHost.waitForReady(READY_TIMEOUT_MS);
       hostUrl = parseLoopbackOrigin(
         serverReady.url,
         "Blood public origin",
       ).origin;
       parseLoopbackOrigin(serverReady.readyUrl, "Blood readiness origin", true);
-      attachProbeMessages(probe);
       await waitForReadiness(serverReady.readyUrl, READY_TIMEOUT_MS, redact);
     }
-    const resolvedProbe = probe;
     const resolvedHost = publicHost;
     const peer: Peer = {
       url: hostUrl,
@@ -6689,7 +6703,10 @@ export async function startBlood(
           throw new TypeError("direct input must be an object");
         }
         if (closed) throw new Error("Blood peer is closed");
-        if (!resolvedProbe || resolvedProbe.isExited()) {
+        const activeProbe =
+          mode === "standalone" ? await ensureStandaloneSidecar() : probe;
+        if (closed) throw new Error("Blood peer is closed");
+        if (!activeProbe || activeProbe.isExited()) {
           throw new Error("Blood probe host is closed");
         }
         const id = nextId++;
@@ -6704,7 +6721,7 @@ export async function startBlood(
             reject: rejectDirect,
             timer,
           });
-          void resolvedProbe
+          void activeProbe
             .writeLine(
               JSON.stringify({
                 kind: "direct",
@@ -6739,6 +6756,10 @@ export async function startBlood(
           closed = true;
           effectListeners.clear();
           rejectPending(new Error("Blood peer is closed"));
+          if (sidecarStartPromise) {
+            await sidecarStartPromise.catch(() => {});
+          }
+          const resolvedProbe = probe;
           const stopTasks: Array<Promise<void>> = [];
           if (resolvedProbe && !resolvedProbe.isExited()) {
             stopTasks.push(

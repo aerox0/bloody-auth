@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   mkdir,
   open,
@@ -463,6 +464,24 @@ export async function ensureProbe(
 export async function ensureBloodHosts(
   options?: EnsureProbeOptions,
 ): Promise<{ server: string; probe: string }> {
+  if (options === undefined && process.env.BLOODY_PREBUILT_HOSTS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.BLOODY_PREBUILT_HOSTS_JSON) as {
+        server?: unknown;
+        probe?: unknown;
+      };
+      if (
+        typeof parsed.server === "string" &&
+        typeof parsed.probe === "string" &&
+        existsSync(parsed.server) &&
+        existsSync(parsed.probe)
+      ) {
+        return { server: parsed.server, probe: parsed.probe };
+      }
+    } catch {
+      // Fall through to full fingerprint verification.
+    }
+  }
   const server = await ensureTarget("bloody-auth", BLOOD_HOSTS["bloody-auth"], options);
   const probe = await ensureTarget("probe", BLOOD_HOSTS.probe, options);
   return { server, probe };

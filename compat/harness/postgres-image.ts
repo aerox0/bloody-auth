@@ -3,6 +3,14 @@ export const POSTGRES_IMAGE =
 
 export const SHARED_PG_INFO_ENV = "BLOODY_COMPAT_SHARED_PG_INFO";
 
+// Mount PGDATA on RAM-backed tmpfs for disposable test databases unless
+// explicitly disabled, eliminating disk fsync and overlayfs copy-up overhead.
+export function postgresTmpfsArgs(): string[] {
+  if (process.env.BLOODY_PG_NO_TMPFS === "1") return [];
+  const size = process.env.BLOODY_PG_TMPFS_SIZE?.trim() || "2048m";
+  return ["--tmpfs", `/var/lib/postgresql/data:rw,size=${size}`];
+}
+
 export const POSTGRES_SERVER_ARGS = [
   "postgres",
   "-c",
@@ -22,5 +30,5 @@ export const POSTGRES_SERVER_ARGS = [
   "-c",
   "shared_buffers=128MB",
   "-c",
-  "max_connections=400",
+  "max_connections=800",
 ];

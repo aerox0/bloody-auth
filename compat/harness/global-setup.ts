@@ -10,6 +10,7 @@ import { Pool } from "pg";
 import {
   POSTGRES_IMAGE,
   POSTGRES_SERVER_ARGS,
+  postgresTmpfsArgs,
   SHARED_PG_INFO_ENV,
 } from "./postgres-image.js";
 
@@ -58,6 +59,7 @@ export async function setup(): Promise<() => Promise<void>> {
           "--publish",
           "127.0.0.1::5432",
           "--shm-size=512m",
+          ...postgresTmpfsArgs(),
           "--label",
           "bloody-auth.compat.shared=1",
           "--label",
