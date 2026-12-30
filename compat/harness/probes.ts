@@ -351,8 +351,6 @@ async function buildProbe(
           BLOOD_JOBS:
             process.env.BLOOD_JOBS ??
             String(Math.min(4, Math.max(2, availableParallelism()))),
-          BLOOD_NO_VERDICT_CACHE:
-            process.env.BLOOD_NO_VERDICT_CACHE ?? "1",
         },
       });
       let stdout = "";
@@ -661,7 +659,6 @@ async function runBloodSubprocess(
         BLOOD_JOBS:
           process.env.BLOOD_JOBS ??
           String(Math.min(4, Math.max(2, availableParallelism()))),
-        BLOOD_NO_VERDICT_CACHE: process.env.BLOOD_NO_VERDICT_CACHE ?? "1",
       },
     });
     let stdout = "";

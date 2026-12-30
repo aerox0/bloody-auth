@@ -66,11 +66,13 @@ After making edits, always verify your work before finishing:
 
 ```sh
 # 1. Typecheck all workspace packages (including library, server, tools, and examples)
-BLOOD_NO_VERDICT_CACHE=1 blood check
+blood check
 
 # 2. Run native Blood unit tests
-BLOOD_NO_VERDICT_CACHE=1 blood test
+blood test
 ```
+
+*(Pass `BLOOD_NO_VERDICT_CACHE=1` only when you explicitly need to bypass Blood's verdict cache for a cold re-check, such as after a toolchain upgrade.)*
 
 When changing HTTP/protocol behavior, configuration, schemas, or `compat/`:
 

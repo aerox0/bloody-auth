@@ -82,7 +82,6 @@ Before changing any published compatibility claim:
    Confirm zero regressions on the current baseline, including mixed-host rollback rehearsal:
    ```sh
    export PATH="/root/.cache/kd-swift/usr/bin:/root/.blood/bin:$PATH"
-   export BLOOD_NO_VERDICT_CACHE=1
    export BLOOD_JOBS=1
 
    blood check
@@ -114,13 +113,12 @@ When upgrading Blood beyond `0.0.28`:
 
 ## 4. Reproducible Local Build Instructions
 
-All commands below run from the repository root (`bloody-auth/`) with Blood `0.0.28` on `PATH` and `BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=1`.
+All commands below run from the repository root (`bloody-auth/`) with Blood `0.0.28` on `PATH` and `BLOOD_JOBS=1` (pass `BLOOD_NO_VERDICT_CACHE=1` if you want to force a cold re-check after a toolchain upgrade).
 
 ### Environment Setup
 
 ```sh
 export PATH="/root/.cache/kd-swift/usr/bin:/root/.blood/bin:$PATH"
-export BLOOD_NO_VERDICT_CACHE=1
 export BLOOD_JOBS=1
 blood --version
 ```

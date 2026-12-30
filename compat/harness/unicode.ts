@@ -819,10 +819,6 @@ function runChecked(
     input: options.input,
     timeout: options.timeout,
     maxBuffer: options.maxBuffer,
-    env: {
-      ...process.env,
-      BLOOD_NO_VERDICT_CACHE: process.env.BLOOD_NO_VERDICT_CACHE ?? "1",
-    },
   });
   if (run.error) {
     throw new Error(`${command} could not run: ${run.error.message}`);
