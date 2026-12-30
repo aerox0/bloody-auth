@@ -1,0 +1,207 @@
+name: Release
+
+# Manual-only release workflow (owner-only).
+# Run from GitHub Actions -> Release -> Run workflow:
+#   - tag:            SemVer tag to create & publish (e.g. v0.1.0)
+#   - build_binaries: true (default) builds 4 Linux x86_64 --release binaries + SHA256SUMS.txt;
+#                     false skips binary builds and publishes a source/tag release immediately.
+#   - prerelease:     false (default) publishes a proper release; true marks it as pre-release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      build_binaries:
+        description: "Build and attach standalone Linux x86_64 --release binaries + SHA256SUMS.txt"
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: "Mark GitHub Release as a pre-release (off = proper release)"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Create GitHub Release as a draft"
+        required: false
+        type: boolean
+        default: false
+      release_notes:
+        description: "Optional extra release notes prepended above auto-generated notes"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_LINUX_X86_64_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  BETTER_AUTH_VERSION: "1.7.31"
+  BLOOD_JOBS: "4"
+
+jobs:
+  build-binaries:
+    name: Build release binaries (linux-x86_64)
+    if: github.actor == github.repository_owner && inputs.build_binaries == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout bloody-auth
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain and package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-release-${{ hashFiles('package.lock', 'package.blood', 'src/**/*.blood', 'settings/**/*.blood', 'server/**/*.blood', 'server_runtime/**/*.blood', 'tools/**/*.blood') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-release-
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+          save-always: true
+
+      - name: Install and verify Blood 0.0.28 toolchain
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang lld
+          fi
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+            tmpdir="$(mktemp -d)"
+            trap 'rm -rf "$tmpdir"' EXIT
+            curl -fsSL "$url" -o "$tmpdir/$archive"
+            echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmpdir}/${archive}" | sha256sum -c -
+            mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
+            tar -xzf "$tmpdir/$archive" -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+            ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+            ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+            if [ -x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then
+              ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+            fi
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch locked Blood packages and typecheck
+        run: |
+          blood pkg fetch
+          blood check
+
+      - name: Build standalone --release binaries
+        run: |
+          mkdir -p dist
+          blood build bloody_auth_server.main --release -o dist/bloody-auth-linux-x86_64
+          blood build bloody_auth_schema.main --release -o dist/bloody-auth-schema-linux-x86_64
+          blood build bloody_auth_types.main  --release -o dist/bloody-auth-types-linux-x86_64
+          blood build bloody_auth_admin.main  --release -o dist/bloody-auth-admin-linux-x86_64
+          chmod +x dist/bloody-auth*-linux-x86_64
+          ./dist/bloody-auth-admin-linux-x86_64 secret >/dev/null
+          (cd dist && sha256sum bloody-auth*-linux-x86_64 > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload release binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    name: Publish GitHub Release (${{ inputs.tag }})
+    needs:
+      - build-binaries
+    if: always() && github.actor == github.repository_owner && !cancelled() && (needs.build-binaries.result == 'success' || needs.build-binaries.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout bloody-auth
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag and create annotated tag if needed
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid tag '$TAG' (expected SemVer tag like v0.1.0)"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists on origin; publishing release for existing tag."
+          else
+            git tag -a "$TAG" -m "Bloody Auth ${TAG} (Better Auth v${BETTER_AUTH_VERSION} parity, Blood ${BLOOD_VERSION})"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: Download release binaries
+        if: inputs.build_binaries == true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          BUILD_BINARIES: ${{ inputs.build_binaries }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+
+          if [ -n "$EXTRA_NOTES" ]; then
+            printf '%s\n\n' "$EXTRA_NOTES" >> "$notes_file"
+          fi
+
+          cat >> "$notes_file" <<EOF
+          ## Bloody Auth ${TAG}
+
+          - **Upstream Better Auth baseline:** \`v${BETTER_AUTH_VERSION}\`
+          - **Blood toolchain:** \`${BLOOD_VERSION}\` (pure Blood, zero FFI in core workspace; optional AWS-LC \`crypto.awslc\` / \`tls.awslc\` DI swap)
+
+          ### Install as a Blood Library
+
+          \`\`\`sh
+          blood pkg add github:${GITHUB_REPOSITORY}@${TAG} \\
+            --name bloody_auth \\
+            --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio
+          \`\`\`
+
+          > **Security Status Notice:** Blood \`${BLOOD_VERSION}\` default standard-library cryptography and TLS (\`crypto.Unaudited\` / \`tls.Unaudited\`) are unaudited pre-alpha software, and Bloody Auth's pure-Blood codecs have not yet undergone independent specialist security review. See \`docs/security.md\` before deploying to production.
+          EOF
+
+          args=(
+            release create "$TAG"
+            --title "Bloody Auth ${TAG}"
+            --notes-file "$notes_file"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ "$DRAFT" = "true" ]; then
+            args+=(--draft)
+          fi
+          if [ "$BUILD_BINARIES" = "true" ]; then
+            args+=(dist/bloody-auth*-linux-x86_64 dist/SHA256SUMS.txt)
+          fi
+
+          gh "${args[@]}"
