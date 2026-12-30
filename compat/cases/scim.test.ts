@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { startDnsPeer } from "../harness/dns-peer.js";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { parseScimConfig, withOrigin } from "../harness/profile.js";
 import { ensureSchemaTool } from "../harness/probes.js";
@@ -108,6 +109,19 @@ async function scimSignUp(
   label: string,
 ): Promise<{ id: string; email: string; password: string; cookie: string }> {
   const email = `${label}-${randomBytes(6).toString("hex")}@example.test`;
+  const seeded = await seedAuthenticatedUserForSide(side, {
+    label,
+    name: `SCIM ${label}`,
+    email,
+  });
+  if (seeded) {
+    return {
+      id: seeded.userId,
+      email: seeded.email,
+      password: seeded.password,
+      cookie: seeded.cookie,
+    };
+  }
   const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
   const response = await postJsonScim(side, origin, "/sign-up/email", {
     name: `SCIM ${label}`,

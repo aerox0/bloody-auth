@@ -74,6 +74,11 @@ export type Pair = {
 };
 
 let sdkBundlePromise: Promise<string> | null = null;
+const sidePairs = new WeakMap<Side, Pair>();
+
+export function pairForSide(side: Side): Pair | undefined {
+  return sidePairs.get(side);
+}
 
 function isProfile(value: unknown): value is Profile {
   if (typeof value !== "object" || value === null) return false;
@@ -591,6 +596,8 @@ async function runPairing(
             },
           };
           attachPairRecorder(pair, recorder);
+          sidePairs.set(pair.a, pair);
+          sidePairs.set(pair.b, pair);
           await run(pair);
         } catch (error) {
           bodyFailed = true;

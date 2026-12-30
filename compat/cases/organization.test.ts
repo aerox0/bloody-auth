@@ -12,6 +12,10 @@ import {
   type DeliveryCertificates,
   type DeliverySink,
 } from "../harness/delivery-sink.js";
+import {
+  canFastSeedProfile,
+  seedAuthenticatedUser,
+} from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { record, type Trace } from "../harness/trace.js";
 import { migrateReference } from "../harness/peer.js";
@@ -194,6 +198,20 @@ async function signUpVerifiedUser(
   emailOverride?: string,
   options: { schema?: string; userTable?: string; emailColumn?: string; verifiedColumn?: string } = {},
 ): Promise<{ email: string; password: string; cookie: string; userId: string }> {
+  if (canFastSeedProfile(s.profile)) {
+    const seeded = await seedAuthenticatedUser(s, {
+      label,
+      email: emailOverride,
+      emailVerified: true,
+      ...options,
+    });
+    return {
+      email: seeded.email,
+      password: seeded.password,
+      cookie: seeded.cookie,
+      userId: seeded.userId,
+    };
+  }
   const email = emailOverride ?? `${label}-${randomBytes(6).toString("hex")}@example.test`;
   const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
   const signup = await postJson(side, s.profile.origin, "/sign-up/email", {
@@ -457,6 +475,19 @@ async function signUpUnverifiedUser(
   label: string,
   emailOverride?: string,
 ): Promise<{ email: string; password: string; cookie: string; userId: string }> {
+  if (canFastSeedProfile(s.profile)) {
+    const seeded = await seedAuthenticatedUser(s, {
+      label,
+      email: emailOverride,
+      emailVerified: false,
+    });
+    return {
+      email: seeded.email,
+      password: seeded.password,
+      cookie: seeded.cookie,
+      userId: seeded.userId,
+    };
+  }
   const email = emailOverride ?? `${label}-${randomBytes(6).toString("hex")}@example.test`;
   const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
   const signup = await postJson(side, s.profile.origin, "/sign-up/email", {

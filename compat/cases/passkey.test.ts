@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { addVirtualAuthenticator } from "../harness/browser-runtime.js";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
 import { referenceProfile, type Profile } from "../harness/profile.js";
@@ -147,6 +148,32 @@ async function signUp(
   cookie: string;
 }> {
   const email = uniqueEmail(label);
+  if (Object.keys(extra).length === 0) {
+    const seeded = await seedAuthenticatedUserForSide(side, {
+      label,
+      name: `Passkey ${label}`,
+      email,
+    });
+    if (seeded) {
+      const body = {
+        user: { id: seeded.userId, email: seeded.email, name: seeded.name },
+        token: seeded.token,
+      };
+      return {
+        email: seeded.email,
+        password: seeded.password,
+        response: new Response(JSON.stringify(body), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "set-cookie": seeded.setCookieHeader,
+          },
+        }),
+        body,
+        cookie: seeded.cookie,
+      };
+    }
+  }
   const password = syntheticPassword();
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `Passkey ${label}`,

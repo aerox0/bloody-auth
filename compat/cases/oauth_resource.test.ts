@@ -6,6 +6,7 @@ import * as jose from "jose";
 import { expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { referenceProfile } from "../harness/profile.js";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { ensureSchemaTool } from "../harness/probes.js";
 import {
@@ -97,6 +98,21 @@ async function signUp(
   extra: Record<string, unknown> = {},
 ): Promise<{ id: string; email: string; password: string; cookie: string }> {
   const email = emailOverride ?? uniqueEmail(label);
+  if (Object.keys(extra).length === 0) {
+    const seeded = await seedAuthenticatedUserForSide(side, {
+      label,
+      name: `Resource ${label}`,
+      email,
+    });
+    if (seeded) {
+      return {
+        id: seeded.userId,
+        email: seeded.email,
+        password: seeded.password,
+        cookie: seeded.cookie,
+      };
+    }
+  }
   const password = syntheticPassword();
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `Resource ${label}`,

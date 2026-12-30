@@ -1,5 +1,6 @@
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { expect, it } from "vitest";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { referenceProfile } from "../harness/profile.js";
@@ -74,6 +75,12 @@ async function signUp(
   origin: string,
   label: string,
 ): Promise<{ id: string; cookie: string }> {
+  const seeded = await seedAuthenticatedUserForSide(side, {
+    label,
+    name: `OAuth ${label}`,
+    email: uniqueEmail(label),
+  });
+  if (seeded) return { id: seeded.userId, cookie: seeded.cookie };
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `OAuth ${label}`,
     email: uniqueEmail(label),
@@ -1360,6 +1367,12 @@ async function signUpWithEmail(
   label: string,
   email: string,
 ): Promise<{ id: string; cookie: string }> {
+  const seeded = await seedAuthenticatedUserForSide(side, {
+    label,
+    name: `OAuth ${label}`,
+    email,
+  });
+  if (seeded) return { id: seeded.userId, cookie: seeded.cookie };
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `OAuth ${label}`,
     email,

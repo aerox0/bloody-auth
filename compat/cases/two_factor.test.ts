@@ -14,6 +14,11 @@ import {
   type DeliveryCertificates,
   type DeliverySink,
 } from "../harness/delivery-sink.js";
+import {
+  canFastSeedProfile,
+  FAST_TEST_PASSWORD,
+  seedAuthenticatedUser,
+} from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { migrateReference } from "../harness/peer.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
@@ -140,7 +145,35 @@ async function signUpAndIn(
   email: string,
   password: string,
   name = "Two Factor User",
+  options: { liveHttp?: boolean } = {},
 ): Promise<Response> {
+  if (!options.liveHttp && canFastSeedProfile(s.profile)) {
+    const seeded = await seedAuthenticatedUser(s, {
+      email,
+      password,
+      name,
+      emailVerified: false,
+      populateJar: s.a,
+    });
+    return new Response(
+      JSON.stringify({
+        token: seeded.token,
+        user: {
+          id: seeded.userId,
+          email: seeded.email,
+          name: seeded.name,
+          emailVerified: false,
+        },
+      }),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "set-cookie": seeded.setCookieHeader,
+        },
+      },
+    );
+  }
   const signup = await postJson(s.a, s.profile.origin, "/sign-up/email", {
     name,
     email,
@@ -235,7 +268,7 @@ async function clearTables(s: Pair): Promise<void> {
 scenario("two_factor", async (s) => {
   await clearTables(s);
   const email = `two-factor-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   const signIn = await signUpAndIn(s, email, password);
   expect(signIn.status).toBe(200);
 
@@ -369,7 +402,7 @@ scenario("two_factor session middleware parity", async (s) => {
     cookieValueFromHeader(cookie, "better-auth.session_token").split(".")[0]!;
   const createUser = async (label: string) => {
     const email = `${label}-${randomBytes(6).toString("hex")}@example.test`;
-    const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+    const password = FAST_TEST_PASSWORD;
     const signIn = await signUpAndIn(s, email, password);
     expect(signIn.status).toBe(200);
     const cookie = cookieHeaderFromValues(setCookieValues(signIn));
@@ -589,7 +622,7 @@ scenario("two_factor session middleware parity", async (s) => {
 scenario("two_factor otp flow and disable", async (s) => {
   await clearTables(s);
   const email = `otp-flow-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   expect((await signUpAndIn(s, email, password)).status).toBe(200);
 
   const enableOtp = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
@@ -682,7 +715,7 @@ scenario("two_factor otp flow and disable", async (s) => {
 scenario("two_factor attempts trust rotation expiry and revoke", async (s) => {
   await clearTables(s);
   const email = `trust-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   expect((await signUpAndIn(s, email, password)).status).toBe(200);
   const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
     password,
@@ -845,7 +878,7 @@ scenario("two_factor attempts trust rotation expiry and revoke", async (s) => {
 scenario("two_factor key rotation recovery", async (s) => {
   await clearTables(s);
   const email = `rotate-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   expect((await signUpAndIn(s, email, password)).status).toBe(200);
   const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
     password,
@@ -930,7 +963,7 @@ scenario("two_factor key rotation recovery", async (s) => {
 scenario("two_factor trusted facade isolation", async (s) => {
   await clearTables(s);
   const email = `facade-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   expect((await signUpAndIn(s, email, password)).status).toBe(200);
   const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
     password,
@@ -1229,8 +1262,10 @@ it(
     await runPair(twoFactorDisabledProfile, async (s) => {
       await clearTables(s);
       const email = `disabled-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
-      const login = await signUpAndIn(s, email, password);
+      const password = FAST_TEST_PASSWORD;
+      const login = await signUpAndIn(s, email, password, "Two Factor User", {
+        liveHttp: true,
+      });
       expect(login.status).toBe(200);
       const body = (await login.json()) as { twoFactorRedirect?: boolean };
       expect(body.twoFactorRedirect).toBeUndefined();
@@ -1288,7 +1323,7 @@ it(
     await runPair(twoFactorSkipProfile, async (s) => {
       await clearTables(s);
       const email = `skip-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
         password,
@@ -1326,7 +1361,7 @@ it(
     await runPair(twoFactorPasswordlessProfile, async (s) => {
       await clearTables(s);
       const email = `passwordless-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const users = await rowsFor(s, "user");
       const userId = String(users[0]!.id);
@@ -1374,7 +1409,7 @@ it(
     await runPair(twoFactorLockoutProfile, async (s) => {
       await clearTables(s);
       const email = `lockout-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
         password,
@@ -1447,7 +1482,7 @@ it(
       await runPair(profile, async (s) => {
         await clearTables(s);
         const email = `storage-${randomBytes(6).toString("hex")}@example.test`;
-        const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+        const password = FAST_TEST_PASSWORD;
         expect((await signUpAndIn(s, email, password)).status).toBe(200);
         const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
           password,
@@ -1494,7 +1529,7 @@ it(
     await runPair(twoFactorPlainBackupProfile, async (s) => {
       await clearTables(s);
       const email = `plain-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
         password,
@@ -1537,7 +1572,7 @@ it(
     await runPair(twoFactorCustomTableProfile, async (s) => {
       await clearTables(s);
       const email = `custom-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
         password,
@@ -1566,7 +1601,7 @@ it(
         'ALTER TABLE "auth_alt"."app_two_factor" ADD COLUMN IF NOT EXISTS "app_note" text DEFAULT \'keep\'',
       );
       const email = `mapped-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
         password,
@@ -1661,7 +1696,7 @@ it(
 scenario("two_factor cross-host challenge and trust", async (s) => {
   await clearTables(s);
   const email = `cross-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   expect((await signUpAndIn(s, email, password)).status).toBe(200);
   const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
     password,
@@ -1758,7 +1793,7 @@ it(
     await runPair(twoFactorShortAgeProfile, async (s) => {
       await clearTables(s);
       const email = `ages-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
         password,
@@ -2011,7 +2046,7 @@ it(
 scenario("two_factor expired challenge and cleanup", async (s) => {
   await clearTables(s);
   const email = `expired-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   expect((await signUpAndIn(s, email, password)).status).toBe(200);
   const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
     password,
@@ -2080,7 +2115,7 @@ scenario("two_factor expired challenge and cleanup", async (s) => {
 scenario("two_factor concurrent backup code conditional replace", async (s) => {
   await clearTables(s);
   const email = `conflict-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   expect((await signUpAndIn(s, email, password)).status).toBe(200);
   const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
     password,
@@ -2164,7 +2199,7 @@ it(
     await runPair(twoFactorTotpDisabledProfile, async (s) => {
       await clearTables(s);
       const email = `totp-disabled-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const enableTotp = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
         password,
@@ -2209,7 +2244,7 @@ it(
     await runPair(twoFactorNoOtpProfile, async (s) => {
       await clearTables(s);
       const email = `no-otp-${randomBytes(6).toString("hex")}@example.test`;
-      const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+      const password = FAST_TEST_PASSWORD;
       expect((await signUpAndIn(s, email, password)).status).toBe(200);
       const enableOtp = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
         password,
@@ -2255,7 +2290,7 @@ it(
 scenario("two_factor dont remember session semantics", async (s) => {
   await clearTables(s);
   const email = `remember-${randomBytes(6).toString("hex")}@example.test`;
-  const password = `Synthetic-Pass-${randomBytes(8).toString("hex")}`;
+  const password = FAST_TEST_PASSWORD;
   expect((await signUpAndIn(s, email, password)).status).toBe(200);
   const enable = await postJson(s.a, s.profile.origin, "/two-factor/enable", {
     password,

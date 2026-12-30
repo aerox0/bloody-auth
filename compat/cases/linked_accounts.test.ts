@@ -13,6 +13,10 @@ import {
 } from "../harness/delivery-sink.js";
 import { startGithubPeer, type GithubPeer } from "../harness/github-peer.js";
 import { ensureBloodHosts } from "../harness/probes.js";
+import {
+  canFastSeedProfile,
+  seedAuthenticatedUser,
+} from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { referenceProfile, type Profile } from "../harness/profile.js";
 import { GITHUB_ENV } from "../profiles/github.js";
@@ -228,6 +232,15 @@ async function createLocalUser(
   side: Side,
   email: string,
 ): Promise<{ cookie: string; userId: string }> {
+  if (canFastSeedProfile(s.profile)) {
+    const seeded = await seedAuthenticatedUser(s, {
+      email,
+      name: "Local User",
+      password: "Local-pass-1234",
+      emailVerified: false,
+    });
+    return { cookie: seeded.cookie, userId: seeded.userId };
+  }
   await signUpLocal(s, side, email);
   return await signInLocal(s, side, email);
 }

@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { renderBloodHostConfig } from "../harness/blood.js";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
 import { referenceProfile, type Profile } from "../harness/profile.js";
@@ -169,6 +170,19 @@ async function signUp(
   cookie: string;
 }> {
   const email = uniqueEmail(label);
+  const seeded = await seedAuthenticatedUserForSide(side, {
+    label,
+    name: `Device ${label}`,
+    email,
+  });
+  if (seeded) {
+    return {
+      email: seeded.email,
+      password: seeded.password,
+      body: { user: { id: seeded.userId, email: seeded.email } },
+      cookie: seeded.cookie,
+    };
+  }
   const password = syntheticPassword();
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `Device ${label}`,

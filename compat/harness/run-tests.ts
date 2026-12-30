@@ -19,15 +19,15 @@ function defaultWorkers(): string {
   return String(Math.min(6, Math.max(2, cpus)));
 }
 
-function defaultPairConcurrency(fileArgs: readonly string[]): string {
+function defaultPairConcurrency(): string {
   const raw = process.env.BLOODY_PAIR_CONCURRENCY;
   if (raw !== undefined && /^\d+$/.test(raw) && Number(raw) >= 1) {
     return raw;
   }
-  // Run all 7 pairings in one wave for focused single-file runs; use 3 per
-  // worker across multi-file parallel runs (max 18 concurrent pairings) to
-  // saturate CPU cores without starving IPC readiness/direct timeouts.
-  return fileArgs.length === 1 ? "7" : "3";
+  // Keep per-file pairing concurrency at 2 so parallel workers saturate CPU
+  // cores (e.g. 6x2=12 on 8-core boxes, 4x2=8 on 4-vCPU CI runners) without
+  // overwhelming Bun child-process stdio pipes or loopback sockets.
+  return "2";
 }
 
 function hasFlag(args: string[], prefix: string): boolean {
@@ -234,7 +234,7 @@ async function main(): Promise<void> {
         env: {
           ...process.env,
           BLOOD_JOBS: process.env.BLOOD_JOBS ?? "1",
-          BLOODY_PAIR_CONCURRENCY: defaultPairConcurrency(fileArgs),
+          BLOODY_PAIR_CONCURRENCY: defaultPairConcurrency(),
           BLOODY_REFERENCE_POOL_SIZE:
             process.env.BLOODY_REFERENCE_POOL_SIZE ?? "8",
           ...(prebuiltHostsJson

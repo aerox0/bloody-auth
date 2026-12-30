@@ -6714,7 +6714,12 @@ export async function startBlood(
         return await new Promise<unknown>((resolveDirect, rejectDirect) => {
           const timer = setTimeout(() => {
             pending.delete(id);
-            rejectDirect(new Error(`Direct operation timed out: ${operation}`));
+            const stderrTail = redact(activeProbe.stderr().trim());
+            rejectDirect(
+              new Error(
+                `Direct operation timed out: ${operation} (mode=${mode}, exited=${activeProbe.isExited()}${stderrTail ? `, stderr=${stderrTail}` : ""})`,
+              ),
+            );
           }, DIRECT_TIMEOUT_MS);
           pending.set(id, {
             resolve: resolveDirect,
