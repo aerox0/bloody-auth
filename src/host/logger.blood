@@ -1,0 +1,292 @@
+namespace bloody_auth
+
+// Structured `AuthLogger` Blood DI service matching Better Auth v1.7.31
+// `options.logger` (`disabled`, `level`: debug|info|warn|error, `disableColors`).
+// All emitted messages are passed through `redact_log_text` to guarantee that
+// database URLs, Redis credentials, Bearer tokens, cookies, and secret key-value
+// pairs can never leak into logs.
+
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub fn log_level_rank(level: LogLevel) -> u8 {
+    match level {
+        .Debug => 0u8,
+        .Info => 1u8,
+        .Warn => 2u8,
+        .Error => 3u8,
+    }
+}
+
+pub fn log_level_name(level: LogLevel) -> str {
+    match level {
+        .Debug => "debug".clone(),
+        .Info => "info".clone(),
+        .Warn => "warn".clone(),
+        .Error => "error".clone(),
+    }
+}
+
+@derive(Eq)
+pub struct LoggerSettings {
+    pub disabled: bool = false,
+    pub level: LogLevel = .Warn,
+    pub disable_colors: bool = true,
+}
+
+pub fn LoggerSettings.default() -> LoggerSettings {
+    LoggerSettings {
+        disabled: false,
+        level: .Warn,
+        disable_colors: true,
+    }
+}
+
+pub fn logger_should_publish(settings: LoggerSettings, level: LogLevel) -> bool {
+    if settings.disabled {
+        return false
+    }
+    log_level_rank(level) >= log_level_rank(settings.level)
+}
+
+@derive(Eq)
+pub struct LogRecord {
+    pub level: LogLevel,
+    pub category: str,
+    pub message: str,
+}
+
+/// Sanitize a log string: strip control characters (`\r`, `\n`, C0/DEL) and
+/// redact URL userinfo (`scheme://user:pass@host` -> `scheme://<redacted>@host`),
+/// `Bearer <token>` values, and common `secret=` / `password=` / `token=` / `cookie=`
+/// assignments.
+pub fn redact_log_text(raw: str) -> str {
+    let cleaned: str = ""
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            cleaned.push(" ")
+        } else if b >= 32u8 && b != 127u8 {
+            std.text.push_byte(mut cleaned, b)
+        }
+        i += 1u64
+    }
+    let after_urls: str = redact_url_userinfo(cleaned)
+    let after_bearer: str = redact_bearer_tokens(after_urls)
+    redact_sensitive_kv(after_bearer)
+}
+
+priv fn redact_url_userinfo(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        if i + 3u64 <= text.len
+            && text.byte(i) == 58u8
+            && text.byte(i + 1u64) == 47u8
+            && text.byte(i + 2u64) == 47u8
+        {
+            out.push("://")
+            let start: u64 = i + 3u64
+            let mut_at: Option<u64> = Option.None
+            let mut_j: u64 = start
+            while mut_j < text.len {
+                let c: u8 = text.byte(mut_j)
+                if c == 47u8 || c == 32u8 || c == 63u8 || c == 35u8 {
+                    break
+                }
+                if c == 64u8 {
+                    mut_at = Option.Some(mut_j)
+                    break
+                }
+                mut_j += 1u64
+            }
+            match mut_at {
+                .Some(at_pos) => {
+                    out.push("<redacted>@")
+                    i = at_pos + 1u64
+                },
+                .None => {
+                    i = start
+                },
+            }
+        } else {
+            std.text.push_byte(mut out, text.byte(i))
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn log_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn log_match_ci(text: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len > text.len {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < needle.len {
+        if log_ascii_lower_byte(text.byte(pos + k)) != log_ascii_lower_byte(needle.byte(k)) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn redact_bearer_tokens(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        if log_match_ci(text.clone(), i, "bearer ".clone()) {
+            out.push("Bearer <redacted>")
+            i += 7u64
+            while i < text.len {
+                let b: u8 = text.byte(i)
+                if b == 32u8 || b == 44u8 || b == 59u8 || b == 34u8 || b == 39u8 {
+                    break
+                }
+                i += 1u64
+            }
+        } else {
+            std.text.push_byte(mut out, text.byte(i))
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn redact_sensitive_kv(text: str) -> str {
+    let keys: [str; 5] = [
+        "password=".clone(),
+        "secret=".clone(),
+        "token=".clone(),
+        "cookie=".clone(),
+        "api_key=".clone(),
+    ]
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        let mut_matched_len: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 5u64 {
+            let needle: str = keys[k].clone()
+            if log_match_ci(text.clone(), i, needle.clone()) {
+                mut_matched_len = needle.len
+                break
+            }
+            k += 1u64
+        }
+        if mut_matched_len > 0u64 {
+            let end_key: u64 = i + mut_matched_len
+            let j: u64 = i
+            while j < end_key {
+                std.text.push_byte(mut out, text.byte(j))
+                j += 1u64
+            }
+            out.push("<redacted>")
+            i = end_key
+            while i < text.len {
+                let b: u8 = text.byte(i)
+                if b == 32u8 || b == 38u8 || b == 59u8 || b == 44u8 || b == 34u8 || b == 39u8 {
+                    break
+                }
+                i += 1u64
+            }
+        } else {
+            std.text.push_byte(mut out, text.byte(i))
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Pluggable structured logging service. Applications can provide
+/// `AuthLogger.None`, `AuthLogger.Stderr(settings)`, `AuthLogger.Memory(...)`,
+/// or a custom layer implementing `AuthLogger`.
+pub service AuthLogger {
+    fn is_enabled(level: LogLevel) -> bool;
+    fn emit(level: LogLevel, category: str, message: str) -> ();
+}
+
+/// Disabled no-op logger (zero overhead).
+pub layer AuthLogger.None: AuthLogger {
+    fn is_enabled(_level: LogLevel) -> bool { false }
+    fn emit(_level: LogLevel, _category: str, _message: str) -> () {}
+}
+
+/// Structured stderr logger honoring `LoggerSettings` (`disabled`, `level`,
+/// `disable_colors`) with mandatory secret redaction.
+pub layer AuthLogger.Stderr(settings: LoggerSettings): AuthLogger needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    fn is_enabled(level: LogLevel) -> bool {
+        logger_should_publish(settings.clone(), level)
+    }
+
+    fn emit(level: LogLevel, category: str, message: str) -> () {
+        if !logger_should_publish(settings.clone(), level) {
+            return
+        }
+        let ts: str = format_iso_millis(std.sys.Clock.wall())
+        let safe_cat: str = redact_log_text(category)
+        let safe_msg: str = redact_log_text(message)
+        let level_label: str = log_level_name(level)
+        if settings.disable_colors {
+            let line: str = "{\"ts\":${json_quote(ts)},\"level\":${json_quote(level_label)},\"category\":${json_quote(safe_cat)},\"message\":${json_quote(safe_msg)}}"
+            std.sys.Stdio.eprintln(line)
+        } else {
+            let color: str = match level {
+                .Debug => "\x1b[36m".clone(),
+                .Info => "\x1b[32m".clone(),
+                .Warn => "\x1b[33m".clone(),
+                .Error => "\x1b[31m".clone(),
+            }
+            let line: str = "${color}[${level_label}]\x1b[0m ${ts} ${safe_cat}: ${safe_msg}"
+            std.sys.Stdio.eprintln(line)
+        }
+    }
+}
+
+/// In-memory structured logger capturing redacted records for deterministic
+/// testing and host inspection.
+pub layer AuthLogger.Memory(
+    settings: LoggerSettings,
+    sink: std.sync.Shared<std.sync.Mutex<Vec<LogRecord>>>,
+): AuthLogger {
+    fn is_enabled(level: LogLevel) -> bool {
+        logger_should_publish(settings.clone(), level)
+    }
+
+    fn emit(level: LogLevel, category: str, message: str) -> () {
+        if !logger_should_publish(settings.clone(), level) {
+            return
+        }
+        let record: LogRecord = LogRecord {
+            level: level,
+            category: redact_log_text(category),
+            message: redact_log_text(message),
+        }
+        std.sync.Shared.with_mutex<Vec<LogRecord>, ()>(
+            sink,
+            |mut rows: Vec<LogRecord>| {
+                rows.push(record.clone())
+            },
+        )
+    }
+}
+
+/// Convenience helper to emit a redacted log entry through `AuthLogger`.
+pub fn auth_log(level: LogLevel, category: str, message: str) needs { AuthLogger } {
+    if AuthLogger.is_enabled(level) {
+        AuthLogger.emit(level, category, message)
+    }
+}

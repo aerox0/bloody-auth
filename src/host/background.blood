@@ -1,0 +1,316 @@
+namespace bloody_auth
+
+// Pluggable `BackgroundTasks` Blood DI service matching Better Auth v1.7.31
+// `options.advanced.backgroundTasks` (`handler`).
+// Supports synchronous `Inline` execution (default) and bounded `Scoped`
+// deferred execution with clean draining on shutdown (and automatic inline
+// fallback when the bounded queue is full so no work is ever dropped silently).
+
+pub const DEFAULT_BACKGROUND_MAX_PENDING: u64 = 64u64
+pub const MAX_BACKGROUND_MAX_PENDING: u64 = 4096u64
+
+@derive(Copy, Eq)
+pub enum BackgroundTaskMode {
+    Inline,
+    Scoped,
+}
+
+@derive(Eq)
+pub struct BackgroundTaskSettings {
+    pub mode: BackgroundTaskMode = .Inline,
+    pub max_pending: u64 = DEFAULT_BACKGROUND_MAX_PENDING,
+}
+
+pub fn BackgroundTaskSettings.default() -> BackgroundTaskSettings {
+    BackgroundTaskSettings {
+        mode: .Inline,
+        max_pending: DEFAULT_BACKGROUND_MAX_PENDING,
+    }
+}
+
+@derive(Eq)
+pub enum BackgroundJob {
+    NoOp { label: str },
+    DeleteExpiredApiKeys { config: Config, now_iso: str },
+    SecondaryPut { key: str, value: str, ttl_seconds: Option<u64> },
+    SecondaryDelete { key: str },
+    Log { level: LogLevel, category: str, message: str },
+}
+
+pub fn background_job_label(job: BackgroundJob) -> str {
+    match job {
+        .NoOp { label } => label.clone(),
+        .DeleteExpiredApiKeys { .. } => "delete_expired_api_keys".clone(),
+        .SecondaryPut { .. } => "secondary_put".clone(),
+        .SecondaryDelete { .. } => "secondary_delete".clone(),
+        .Log { category, .. } => "log:${category}".clone(),
+    }
+}
+
+@derive(Eq)
+pub struct BackgroundTaskEvent {
+    pub label: str,
+    pub status: str,
+}
+
+/// Execute one `BackgroundJob` cleanly, trapping errors so deferred maintenance
+/// never crashes the request path or shutdown drain.
+pub fn run_background_job(job: BackgroundJob) needs {
+    sql.Db,
+    SecondaryStorage,
+    AuthLogger,
+} {
+    match job {
+        .NoOp { .. } => (),
+        .DeleteExpiredApiKeys { config, now_iso } => {
+            let _ = try {
+                api_key_delete_expired(config, now_iso)?
+            } catch {
+                _ => auth_log(.Warn, "background_tasks".clone(), "expired api-key cleanup failed".clone()),
+            }
+        },
+        .SecondaryPut { key, value, ttl_seconds } => {
+            let _ = try {
+                SecondaryStorage.set(key, value, ttl_seconds)?
+            } catch {
+                _ => auth_log(.Warn, "background_tasks".clone(), "deferred secondary storage write failed".clone()),
+            }
+        },
+        .SecondaryDelete { key } => {
+            let _ = try {
+                SecondaryStorage.delete(key)?
+            } catch {
+                _ => auth_log(.Warn, "background_tasks".clone(), "deferred secondary storage delete failed".clone()),
+            }
+        },
+        .Log { level, category, message } => {
+            auth_log(level, category, message)
+        },
+    }
+}
+
+/// Pluggable background task runner DI service.
+/// Applications can provide `BackgroundTasks.Inline`, `BackgroundTasks.Scoped`,
+/// `BackgroundTasks.Recorded`, or a custom layer implementing `BackgroundTasks`.
+pub service BackgroundTasks {
+    /// Submit a job. Returns `true` when executed/queued normally, or `false`
+    /// if the bounded queue was full and the job fell back to inline execution.
+    fn submit(job: BackgroundJob) -> bool;
+    /// Current number of queued, not-yet-drained background jobs.
+    fn pending_count() -> u64;
+    /// Drain all queued jobs synchronously and return the number executed.
+    fn drain() -> u64;
+}
+
+/// Synchronous inline runner (default; matches Better Auth when
+/// `advanced.backgroundTasks.handler` is omitted).
+pub layer BackgroundTasks.Inline: BackgroundTasks needs {
+    sql.Db,
+    SecondaryStorage,
+    AuthLogger,
+} {
+    fn submit(job: BackgroundJob) -> bool {
+        run_background_job(job)
+        true
+    }
+
+    fn pending_count() -> u64 { 0u64 }
+
+    fn drain() -> u64 { 0u64 }
+}
+
+priv fn bg_clamp_limit(max_pending: u64) -> u64 {
+    if max_pending == 0u64 { 1u64 } else { max_pending }
+}
+
+priv fn bg_new_queue() -> std.sync.Shared<std.sync.Mutex<Vec<BackgroundJob>>> {
+    std.sync.Shared.new_mutex<Vec<BackgroundJob>>(Vec.new<BackgroundJob>())
+}
+
+priv fn bg_drain_and_release(
+    move queue: std.sync.Shared<std.sync.Mutex<Vec<BackgroundJob>>>,
+) needs { sql.Db, SecondaryStorage, AuthLogger } {
+    let remaining: Vec<BackgroundJob> = std.sync.Shared.with_mutex<Vec<BackgroundJob>, Vec<BackgroundJob>>(
+        queue,
+        |mut items: Vec<BackgroundJob>| -> Vec<BackgroundJob> {
+            let copy: Vec<BackgroundJob> = items.clone()
+            items = Vec.new<BackgroundJob>()
+            copy
+        },
+    )
+    for job in remaining {
+        run_background_job(job)
+    }
+    std.sync.Shared.release_mutex<Vec<BackgroundJob>>(move queue)
+}
+
+priv fn bg_recorded_drain_and_release(
+    move queue: std.sync.Shared<std.sync.Mutex<Vec<BackgroundJob>>>,
+    events: std.sync.Shared<std.sync.Mutex<Vec<BackgroundTaskEvent>>>,
+) needs { sql.Db, SecondaryStorage, AuthLogger } {
+    let remaining: Vec<BackgroundJob> = std.sync.Shared.with_mutex<Vec<BackgroundJob>, Vec<BackgroundJob>>(
+        queue,
+        |mut items: Vec<BackgroundJob>| -> Vec<BackgroundJob> {
+            let copy: Vec<BackgroundJob> = items.clone()
+            items = Vec.new<BackgroundJob>()
+            copy
+        },
+    )
+    for job in remaining {
+        let label: str = background_job_label(job.clone())
+        run_background_job(job)
+        std.sync.Shared.with_mutex<Vec<BackgroundTaskEvent>, ()>(
+            events,
+            |mut log: Vec<BackgroundTaskEvent>| {
+                log.push(BackgroundTaskEvent { label: label.clone(), status: "drained_on_exit".clone() })
+            },
+        )
+    }
+    std.sync.Shared.release_mutex<Vec<BackgroundJob>>(move queue)
+}
+
+/// Bounded deferred queue that collects jobs and executes them cleanly on
+/// explicit `drain()` or automatic `defer` scope exit. When `queue.len() >= limit`,
+/// falls back to synchronous inline execution so work is never dropped.
+pub layer BackgroundTasks.Scoped(max_pending: u64): BackgroundTasks needs {
+    sql.Db,
+    SecondaryStorage,
+    AuthLogger,
+} {
+    let limit: u64 = bg_clamp_limit(max_pending)
+    let queue: std.sync.Shared<std.sync.Mutex<Vec<BackgroundJob>>> = bg_new_queue()
+
+    defer bg_drain_and_release(move queue)
+
+    fn submit(job: BackgroundJob) -> bool {
+        let queued: bool = std.sync.Shared.with_mutex<Vec<BackgroundJob>, bool>(
+            queue,
+            |mut items: Vec<BackgroundJob>| -> bool {
+                if items.len() >= limit {
+                    return false
+                }
+                items.push(job.clone())
+                true
+            },
+        )
+        if !queued {
+            run_background_job(job)
+            return false
+        }
+        true
+    }
+
+    fn pending_count() -> u64 {
+        std.sync.Shared.with_mutex<Vec<BackgroundJob>, u64>(
+            queue,
+            |mut items: Vec<BackgroundJob>| -> u64 {
+                items.len()
+            },
+        )
+    }
+
+    fn drain() -> u64 {
+        let batch: Vec<BackgroundJob> = std.sync.Shared.with_mutex<Vec<BackgroundJob>, Vec<BackgroundJob>>(
+            queue,
+            |mut items: Vec<BackgroundJob>| -> Vec<BackgroundJob> {
+                let copy: Vec<BackgroundJob> = items.clone()
+                items = Vec.new<BackgroundJob>()
+                copy
+            },
+        )
+        let count: u64 = batch.len()
+        for job in batch {
+            run_background_job(job)
+        }
+        count
+    }
+}
+
+/// Recording runner for deterministic tests and host observability.
+pub layer BackgroundTasks.Recorded(
+    mode: BackgroundTaskMode,
+    max_pending: u64,
+    events: std.sync.Shared<std.sync.Mutex<Vec<BackgroundTaskEvent>>>,
+): BackgroundTasks needs {
+    sql.Db,
+    SecondaryStorage,
+    AuthLogger,
+} {
+    let limit: u64 = bg_clamp_limit(max_pending)
+    let queue: std.sync.Shared<std.sync.Mutex<Vec<BackgroundJob>>> = bg_new_queue()
+
+    defer bg_recorded_drain_and_release(move queue, events)
+
+    fn submit(job: BackgroundJob) -> bool {
+        let label: str = background_job_label(job.clone())
+        if mode is BackgroundTaskMode.Inline {
+            run_background_job(job)
+            std.sync.Shared.with_mutex<Vec<BackgroundTaskEvent>, ()>(
+                events,
+                |mut log: Vec<BackgroundTaskEvent>| {
+                    log.push(BackgroundTaskEvent { label: label.clone(), status: "inline".clone() })
+                },
+            )
+            return true
+        }
+        let queued: bool = std.sync.Shared.with_mutex<Vec<BackgroundJob>, bool>(
+            queue,
+            |mut items: Vec<BackgroundJob>| -> bool {
+                if items.len() >= limit {
+                    return false
+                }
+                items.push(job.clone())
+                true
+            },
+        )
+        if queued {
+            std.sync.Shared.with_mutex<Vec<BackgroundTaskEvent>, ()>(
+                events,
+                |mut log: Vec<BackgroundTaskEvent>| {
+                    log.push(BackgroundTaskEvent { label: label.clone(), status: "queued".clone() })
+                },
+            )
+            return true
+        }
+        run_background_job(job)
+        std.sync.Shared.with_mutex<Vec<BackgroundTaskEvent>, ()>(
+            events,
+            |mut log: Vec<BackgroundTaskEvent>| {
+                log.push(BackgroundTaskEvent { label: label.clone(), status: "overflow_inline".clone() })
+            },
+        )
+        false
+    }
+
+    fn pending_count() -> u64 {
+        std.sync.Shared.with_mutex<Vec<BackgroundJob>, u64>(
+            queue,
+            |mut items: Vec<BackgroundJob>| -> u64 {
+                items.len()
+            },
+        )
+    }
+
+    fn drain() -> u64 {
+        let batch: Vec<BackgroundJob> = std.sync.Shared.with_mutex<Vec<BackgroundJob>, Vec<BackgroundJob>>(
+            queue,
+            |mut items: Vec<BackgroundJob>| -> Vec<BackgroundJob> {
+                let copy: Vec<BackgroundJob> = items.clone()
+                items = Vec.new<BackgroundJob>()
+                copy
+            },
+        )
+        let count: u64 = batch.len()
+        for job in batch {
+            let label: str = background_job_label(job.clone())
+            run_background_job(job)
+            std.sync.Shared.with_mutex<Vec<BackgroundTaskEvent>, ()>(
+                events,
+                |mut log: Vec<BackgroundTaskEvent>| {
+                    log.push(BackgroundTaskEvent { label: label.clone(), status: "drained".clone() })
+                },
+            )
+        }
+        count
+    }
+}
