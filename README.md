@@ -358,6 +358,8 @@ provide {
 
 Bloody Auth mirrors Better Auth's configuration structure, plugin model, routes, cookies, and database tables so teams already familiar with Better Auth feel immediately at home.
 
+You can configure Bloody Auth **either in typed Blood code** (`bloody_auth.Config` when embedding the library) **or via `config.toml`** (when running the standalone `bloody_auth_server` and CLIs — `bloody_auth_settings` simply parses TOML into the exact same `bloody_auth.Config` struct).
+
 ### Configuration Comparison
 
 **Better Auth (TypeScript):**
@@ -390,7 +392,61 @@ export const auth = betterAuth({
 });
 ```
 
-**Bloody Auth (Standalone `config.toml`):**
+**Bloody Auth — In Blood Code (Embedded Library `bloody_auth.Config`):**
+
+```blood
+let cfg: bloody_auth.Config = bloody_auth.apply_organization_models(
+    bloody_auth.apply_two_factor_models(bloody_auth.Config {
+        authority: bloody_auth.Authority.postgres(),
+        origin: origin.clone(),
+        database_joins: true,
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret: secret,
+            ..bloody_auth.CookieSettings.default()
+        },
+        features: bloody_auth.Features {
+            session_cache: true,
+            two_factor: true,
+            organization: true,
+            bearer: true,
+            ..bloody_auth.Features.default()
+        },
+        session_cache: bloody_auth.SessionCacheSettings {
+            enabled: true,
+            strategy: .Compact,
+            max_age_seconds: 300u64,
+            ..bloody_auth.SessionCacheSettings.default()
+        },
+        oauth: bloody_auth.OAuthSettings {
+            github: .Some(bloody_auth.GitHubProviderConfig {
+                client_id: github_client_id,
+                client_secret: github_client_secret,
+                ..bloody_auth.GitHubProviderConfig.default()
+            }),
+            ..bloody_auth.OAuthSettings.default()
+        },
+        two_factor: bloody_auth.TwoFactorSettings {
+            enabled: true,
+            issuer: "Acme SaaS".clone(),
+            ..bloody_auth.TwoFactorSettings.default()
+        },
+        organization: bloody_auth.OrganizationSettings {
+            enabled: true,
+            teams_enabled: true,
+            ..bloody_auth.OrganizationSettings.default()
+        },
+        bearer: bloody_auth.BearerSettings {
+            enabled: true,
+            ..bloody_auth.BearerSettings.default()
+        },
+        ..bloody_auth.Config.default()
+    }),
+)
+let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+```
+
+**Bloody Auth — Declarative TOML (Standalone Server & CLIs `config.toml`):**
 
 ```toml
 [auth]
@@ -432,6 +488,7 @@ enabled = true
 
 | Aspect | Better Auth (`v1.7.31`) | Bloody Auth (`v0.1.0`) |
 | --- | --- | --- |
+| Configuration | TypeScript `betterAuth({ ... })` | Typed Blood code (`bloody_auth.Config`) **or** declarative `config.toml` (standalone & CLIs) |
 | HTTP endpoints | `/api/auth/sign-up/email`, `/api/auth/get-session`, `/api/auth/organization/*`, etc. | Identical paths, methods, status codes, JSON shapes & error codes |
 | Cookies & crypto formats | `better-auth.session_token`, `better-auth.session_data`, scrypt + NFKC, JWE/JWT/compact | Byte-for-byte interoperable across mixed upstream/Blood hosts |
 | Database schema | `user`, `session`, `account`, `verification`, plugin tables | Identical tables/columns; supports live mixed-host traffic on one PostgreSQL 16 DB |
