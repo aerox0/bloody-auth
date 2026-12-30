@@ -1,0 +1,986 @@
+namespace bloody_auth
+
+// Pure-Blood W3C WebAuthn v2/v3 vendor hardware attestation verification:
+//   - `apple`             (WebAuthn §8.8 Apple Anonymous Attestation)
+//   - `android-key`       (WebAuthn §8.4 Android Key Attestation)
+//   - `android-safetynet` (WebAuthn §8.5 Android SafetyNet Attestation)
+//   - `tpm`               (WebAuthn §8.3 TPM 2.0 Attestation)
+//
+// Plus strict X.509 certificate chain verification (`notBefore`/`notAfter`,
+// BasicConstraints CA checks, issuer/subject DN matching, parent cryptographic
+// signature verification, and optional configured trust-anchor pinning).
+// Every format fails closed on missing fields, expired certs, broken chains,
+// untrusted anchors, or cryptographic/structural mismatch.
+
+// ---------------------------------------------------------------------------
+// Shared X.509 chain & key matching helpers
+// ---------------------------------------------------------------------------
+
+priv fn pwa_att_decode_base64_pem(raw: str) -> Option<Vec<u8>> {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let body: str = if trimmed.contains("-----BEGIN CERTIFICATE-----".clone()) {
+        let lines: Vec<str> = trimmed.split("\n")
+        let acc: str = ""
+        let mut_in_block: bool = false
+        for line in lines {
+            let clean: str = line.trim().clone()
+            if clean == "-----BEGIN CERTIFICATE-----" {
+                mut_in_block = true
+                continue
+            }
+            if clean == "-----END CERTIFICATE-----" {
+                break
+            }
+            if mut_in_block {
+                acc.push(clean)
+            }
+        }
+        acc
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return Option.None
+    }
+    let raw_bytes: Vec<u8> = std.bytes.of_str(body.clone())
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(raw_bytes.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        _ => Option.None,
+    }
+    match decoded {
+        .Some(bytes) => Option.Some(bytes),
+        .None => pwa_b64url_decode(body),
+    }
+}
+
+priv fn pwa_att_hash_by_cose_alg(alg: i64, data: [u8]) -> Option<Vec<u8>> {
+    let name: str = match pwa_cose_alg_hash(alg) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if name == "sha256" {
+        return Option.Some(pwa_sha256(data))
+    }
+    if name == "sha384" {
+        let d: [u8; 48] = std.crypto.sha384(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(48u64)
+        for b in d { out.push(b) }
+        return Option.Some(out)
+    }
+    if name == "sha512" {
+        let d: [u8; 64] = std.crypto.sha512(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        for b in d { out.push(b) }
+        return Option.Some(out)
+    }
+    Option.None
+}
+
+priv fn pwa_att_hash_by_tpm_alg(name_alg: u16, data: [u8]) -> Option<Vec<u8>> {
+    // TPM_ALG_SHA256 = 0x000B, TPM_ALG_SHA384 = 0x000C, TPM_ALG_SHA512 = 0x000D
+    if name_alg == 0x000Bu16 {
+        return Option.Some(pwa_sha256(data))
+    }
+    if name_alg == 0x000Cu16 {
+        let d: [u8; 48] = std.crypto.sha384(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(48u64)
+        for b in d { out.push(b) }
+        return Option.Some(out)
+    }
+    if name_alg == 0x000Du16 {
+        let d: [u8; 64] = std.crypto.sha512(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        for b in d { out.push(b) }
+        return Option.Some(out)
+    }
+    Option.None
+}
+
+priv fn pwa_att_cert_matches_cose_key(
+    cert: ParsedCertificate,
+    credential_public_key: [u8],
+) -> bool {
+    let cose: CoseKey = match pwa_parse_cose_key(credential_public_key) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    match cose {
+        .Ec2 { crv, x, y, .. } => {
+            cert.key_kind == "ec2"
+                && cert.key_crv == crv
+                && pwa_bytes_equal(cert.key_x.view_of(), x.view_of())
+                && pwa_bytes_equal(cert.key_y.view_of(), y.view_of())
+        },
+        .Rsa { n, e, .. } => {
+            cert.key_kind == "rsa"
+                && pwa_bytes_equal(cert.key_n.view_of(), n.view_of())
+                && pwa_bytes_equal(cert.key_e.view_of(), e.view_of())
+        },
+        .Okp { .. } => false,
+    }
+}
+
+priv fn pwa_att_verify_cert_signed_by(
+    child: ParsedCertificate,
+    parent: ParsedCertificate,
+) -> bool {
+    if !parent.basic_constraints_ca {
+        return false
+    }
+    if !pwa_bytes_equal(child.issuer_der.view_of(), parent.subject_der.view_of()) {
+        return false
+    }
+    let parent_key: CoseKey = match pwa_cert_key(parent) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let check: SignatureCheck = pwa_verify_key_signature(
+        parent_key,
+        child.tbs_bytes.view_of(),
+        child.sig_bytes.view_of(),
+        Option.Some(child.key_alg),
+    )
+    check is SignatureCheck.Valid
+}
+
+/// Verify an X.509 DER certificate chain (`x5c[0]` leaf .. `x5c[n-1]`):
+/// - Non-empty, bounded length (<= 16 certs).
+/// - Every certificate is within its `[notBefore, notAfter]` validity window.
+/// - Leaf (`x5c[0]`) is NOT a CA (`basic_constraints_ca == false`).
+/// - Every adjacent link `i -> i+1` validates parent CA flag, DN linkage, and
+///   cryptographic signature over `tbsCertificate`.
+/// - When `trust_anchors` is non-empty, requires the terminal certificate to
+///   match or be cryptographically signed by a valid configured trust anchor.
+pub fn pwa_verify_x5c_chain(
+    certs_der: [Vec<u8>],
+    trust_anchors: [str],
+) -> Option<ParsedCertificate> needs { std.sys.Clock } {
+    if certs_der.len() == 0u64 || certs_der.len() > 16u64 {
+        return Option.None
+    }
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let parsed: Vec<ParsedCertificate> = Vec.with_capacity<ParsedCertificate>(certs_der.len())
+    let mut_i: u64 = 0u64
+    while mut_i < certs_der.len() {
+        let cert: ParsedCertificate = match pwa_parse_certificate(certs_der[mut_i].view_of()) {
+            .Some(c) => c,
+            .None => return Option.None,
+        }
+        if cert.not_before_ns > now_ns || cert.not_after_ns < now_ns {
+            return Option.None
+        }
+        parsed.push(cert)
+        mut_i += 1u64
+    }
+    if parsed[0u64].basic_constraints_ca {
+        return Option.None
+    }
+    let mut_link: u64 = 0u64
+    while mut_link + 1u64 < parsed.len() {
+        if !pwa_att_verify_cert_signed_by(
+            parsed[mut_link].clone(),
+            parsed[mut_link + 1u64].clone(),
+        ) {
+            return Option.None
+        }
+        mut_link += 1u64
+    }
+    if trust_anchors.len() > 0u64 {
+        let last_idx: u64 = parsed.len() - 1u64
+        let terminal: ParsedCertificate = parsed[last_idx].clone()
+        let terminal_der: [u8] = certs_der[last_idx].view_of()
+        let mut_anchored: bool = false
+        for raw_anchor in trust_anchors {
+            let anchor_der: Vec<u8> = match pwa_att_decode_base64_pem(raw_anchor.clone()) {
+                .Some(b) => b,
+                .None => continue,
+            }
+            let anchor: ParsedCertificate = match pwa_parse_certificate(anchor_der.view_of()) {
+                .Some(c) => c,
+                .None => continue,
+            }
+            if anchor.not_before_ns > now_ns || anchor.not_after_ns < now_ns {
+                continue
+            }
+            if pwa_bytes_equal(terminal_der, anchor_der.view_of())
+                || pwa_att_verify_cert_signed_by(terminal.clone(), anchor)
+            {
+                mut_anchored = true
+                break
+            }
+        }
+        if !mut_anchored {
+            return Option.None
+        }
+    }
+    Option.Some(parsed[0u64].clone())
+}
+
+priv fn pwa_att_extract_cbor_x5c(att_stmt: CborValue) -> Option<Vec<Vec<u8>>> {
+    let x5c_val: CborValue = match cbor_map_get_text(att_stmt, "x5c".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let items: Vec<CborValue> = match cbor_array_items(x5c_val) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if items.len() == 0u64 || items.len() > 16u64 {
+        return Option.None
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(items.len())
+    for item in items {
+        let bytes: Vec<u8> = match cbor_as_bytes(item.clone()) {
+            .Some(b) => b,
+            .None => return Option.None,
+        }
+        out.push(bytes)
+    }
+    Option.Some(out)
+}
+
+priv fn pwa_att_concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len() + b.len())
+    for byte in a { out.push(byte) }
+    for byte in b { out.push(byte) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Apple Anonymous Attestation (`fmt: "apple"`, WebAuthn §8.8)
+// ---------------------------------------------------------------------------
+
+pub fn pwa_verify_apple_attestation(
+    att_stmt: CborValue,
+    auth_data: [u8],
+    client_data_hash: [u8],
+    credential_public_key: [u8],
+    trust_anchors: [str],
+) -> bool needs { std.sys.Clock } {
+    let certs: Vec<Vec<u8>> = match pwa_att_extract_cbor_x5c(att_stmt) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let leaf: ParsedCertificate = match pwa_verify_x5c_chain(certs.view_of(), trust_anchors) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    // 1. Leaf public key must match attested credentialPublicKey.
+    if !pwa_att_cert_matches_cose_key(leaf.clone(), credential_public_key) {
+        return false
+    }
+    // 2. Extension 1.2.840.113635.100.8.2: SEQUENCE { [1] OCTET STRING (nonce) }
+    let ext_der: Vec<u8> = match leaf.apple_nonce_ext {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let seq: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), 0u64) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if seq.0 != 0x30u8 {
+        return false
+    }
+    let tag1: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), seq.1) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if tag1.0 != 0xa1u8 || tag1.3 > seq.1 + seq.2 {
+        return false
+    }
+    let oct: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), tag1.1) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if oct.0 != 0x04u8 || oct.3 > tag1.1 + tag1.2 {
+        return false
+    }
+    let nonce_to_hash: Vec<u8> = pwa_att_concat(auth_data, client_data_hash)
+    let expected_nonce: Vec<u8> = pwa_sha256(nonce_to_hash.view_of())
+    let actual_nonce: [u8] = ext_der[oct.1..oct.1 + oct.2]
+    pwa_bytes_equal(actual_nonce, expected_nonce.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Android Key Attestation (`fmt: "android-key"`, WebAuthn §8.4)
+// ---------------------------------------------------------------------------
+
+/// Parse a DER TLV supporting high-tag-number form (tags >= 31, such as Android
+/// Keymaster AuthorizationList tags `[600]` and `[702]`).
+/// Returns `(tag_number, is_context_specific, content_start, content_len, next_pos)`.
+priv fn pwa_der_ext_tlv(
+    data: [u8],
+    pos: u64,
+) -> Option<(u64, bool, u64, u64, u64)> {
+    if pos >= data.len() {
+        return Option.None
+    }
+    let first: u8 = data[pos]
+    let tag_class: u8 = (first >> 6u8) & 0x03u8
+    let is_ctx: bool = tag_class == 2u8
+    let low: u8 = first & 0x1fu8
+    let mut_tag: u64 = 0u64
+    let mut_p: u64 = pos + 1u64
+    if low < 31u8 {
+        mut_tag = low.to_u64()
+    } else {
+        let mut_steps: u64 = 0u64
+        while true {
+            if mut_p >= data.len() || mut_steps >= 4u64 {
+                return Option.None
+            }
+            let b: u8 = data[mut_p]
+            mut_p += 1u64
+            mut_tag = (mut_tag << 7u64) | (b & 0x7fu8).to_u64()
+            mut_steps += 1u64
+            if (b & 0x80u8) == 0u8 {
+                break
+            }
+        }
+    }
+    if mut_p >= data.len() {
+        return Option.None
+    }
+    let len_byte: u8 = data[mut_p]
+    mut_p += 1u64
+    let mut_len: u64 = 0u64
+    if (len_byte & 0x80u8) == 0u8 {
+        mut_len = len_byte.to_u64()
+    } else {
+        let num_bytes: u64 = (len_byte & 0x7fu8).to_u64()
+        if num_bytes == 0u64 || num_bytes > 4u64 || mut_p + num_bytes > data.len() {
+            return Option.None
+        }
+        let mut_i: u64 = 0u64
+        while mut_i < num_bytes {
+            mut_len = (mut_len << 8u64) | data[mut_p + mut_i].to_u64()
+            mut_i += 1u64
+        }
+        mut_p += num_bytes
+    }
+    if mut_p + mut_len > data.len() {
+        return Option.None
+    }
+    Option.Some((mut_tag, is_ctx, mut_p, mut_len, mut_p + mut_len))
+}
+
+priv struct AndroidAuthListSummary {
+    pub has_all_applications: bool,
+    pub origin_generated: bool,
+    pub purpose_sign: bool,
+}
+
+priv fn pwa_parse_android_auth_list(
+    data: [u8],
+    start: u64,
+    end: u64,
+) -> Option<AndroidAuthListSummary> {
+    let mut_all_apps: bool = false
+    let mut_origin_gen: bool = false
+    let mut_purpose_sign: bool = false
+    let mut_p: u64 = start
+    while mut_p < end {
+        let item: (u64, bool, u64, u64, u64) = match pwa_der_ext_tlv(data, mut_p) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        if item.4 > end {
+            return Option.None
+        }
+        if item.1 {
+            if item.0 == 600u64 {
+                mut_all_apps = true
+            } else if item.0 == 702u64 {
+                // [702] EXPLICIT INTEGER (KM_ORIGIN_GENERATED = 0)
+                let iv: (u8, u64, u64, u64) = match pwa_der_tlv(data, item.2) {
+                    .Some(v) => v,
+                    .None => return Option.None,
+                }
+                if iv.0 == 0x02u8 {
+                    match pwa_der_integer_i64(data[iv.1..iv.1 + iv.2]) {
+                        .Some(0i64) => mut_origin_gen = true,
+                        _ => (),
+                    }
+                }
+            } else if item.0 == 1u64 {
+                // [1] EXPLICIT SET OF INTEGER (KM_PURPOSE_SIGN = 2)
+                let set_tlv: (u8, u64, u64, u64) = match pwa_der_tlv(data, item.2) {
+                    .Some(v) => v,
+                    .None => return Option.None,
+                }
+                if set_tlv.0 == 0x31u8 && set_tlv.3 <= item.2 + item.3 {
+                    let mut_sp: u64 = set_tlv.1
+                    let sp_end: u64 = set_tlv.1 + set_tlv.2
+                    while mut_sp < sp_end {
+                        let pv: (u8, u64, u64, u64) = match pwa_der_tlv(data, mut_sp) {
+                            .Some(v) => v,
+                            .None => return Option.None,
+                        }
+                        if pv.0 == 0x02u8 {
+                            match pwa_der_integer_i64(data[pv.1..pv.1 + pv.2]) {
+                                .Some(2i64) => mut_purpose_sign = true,
+                                _ => (),
+                            }
+                        }
+                        mut_sp = pv.3
+                    }
+                }
+            }
+        }
+        mut_p = item.4
+    }
+    Option.Some(AndroidAuthListSummary {
+        has_all_applications: mut_all_apps,
+        origin_generated: mut_origin_gen,
+        purpose_sign: mut_purpose_sign,
+    })
+}
+
+pub fn pwa_verify_android_key_attestation(
+    att_stmt: CborValue,
+    auth_data: [u8],
+    client_data_hash: [u8],
+    credential_public_key: [u8],
+    trust_anchors: [str],
+) -> bool needs { std.sys.Clock } {
+    let alg: i64 = match cbor_as_i64(
+        cbor_map_get_text(att_stmt.clone(), "alg".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !pwa_cose_alg_known(alg) {
+        return false
+    }
+    let sig: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_text(att_stmt.clone(), "sig".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let certs: Vec<Vec<u8>> = match pwa_att_extract_cbor_x5c(att_stmt) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let leaf: ParsedCertificate = match pwa_verify_x5c_chain(certs.view_of(), trust_anchors) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    // 1. Leaf public key must match credentialPublicKey.
+    if !pwa_att_cert_matches_cose_key(leaf.clone(), credential_public_key) {
+        return false
+    }
+    // 2. Verify sig over authData || clientDataHash using leaf key and alg.
+    let leaf_key: CoseKey = match pwa_cert_key(leaf.clone()) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let sig_base: Vec<u8> = pwa_att_concat(auth_data, client_data_hash)
+    let sig_check: SignatureCheck = pwa_verify_key_signature(
+        leaf_key,
+        sig_base.view_of(),
+        sig.view_of(),
+        Option.Some(alg),
+    )
+    if !(sig_check is SignatureCheck.Valid) {
+        return false
+    }
+    // 3. Parse Android Key Attestation extension (1.3.6.1.4.1.11129.2.1.17).
+    let ext_der: Vec<u8> = match leaf.android_key_ext {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let seq: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), 0u64) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if seq.0 != 0x30u8 {
+        return false
+    }
+    // KeyDescription fields:
+    //   0: attestationVersion (INTEGER)
+    //   1: attestationSecurityLevel (ENUMERATED)
+    //   2: keymasterVersion (INTEGER)
+    //   3: keymasterSecurityLevel (ENUMERATED)
+    //   4: attestationChallenge (OCTET STRING)
+    //   5: uniqueId (OCTET STRING)
+    //   6: softwareEnforced (SEQUENCE / AuthorizationList)
+    //   7: teeEnforced (SEQUENCE / AuthorizationList)
+    let f0: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), seq.1) { .Some(v) => v, .None => return false }
+    let f1: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), f0.3) { .Some(v) => v, .None => return false }
+    let f2: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), f1.3) { .Some(v) => v, .None => return false }
+    let f3: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), f2.3) { .Some(v) => v, .None => return false }
+    let f4: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), f3.3) { .Some(v) => v, .None => return false }
+    let f5: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), f4.3) { .Some(v) => v, .None => return false }
+    let f6: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), f5.3) { .Some(v) => v, .None => return false }
+    let f7: (u8, u64, u64, u64) = match pwa_der_tlv(ext_der.view_of(), f6.3) { .Some(v) => v, .None => return false }
+    if f4.0 != 0x04u8 || f6.0 != 0x30u8 || f7.0 != 0x30u8 || f7.3 > seq.1 + seq.2 {
+        return false
+    }
+    // attestationChallenge must equal clientDataHash.
+    if !pwa_bytes_equal(ext_der[f4.1..f4.1 + f4.2], client_data_hash) {
+        return false
+    }
+    let sw: AndroidAuthListSummary = match pwa_parse_android_auth_list(ext_der.view_of(), f6.1, f6.1 + f6.2) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let tee: AndroidAuthListSummary = match pwa_parse_android_auth_list(ext_der.view_of(), f7.1, f7.1 + f7.2) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if sw.has_all_applications || tee.has_all_applications {
+        return false
+    }
+    let origin_ok: bool = sw.origin_generated || tee.origin_generated
+    let purpose_ok: bool = sw.purpose_sign || tee.purpose_sign
+    origin_ok && purpose_ok
+}
+
+// ---------------------------------------------------------------------------
+// 3. Android SafetyNet Attestation (`fmt: "android-safetynet"`, WebAuthn §8.5)
+// ---------------------------------------------------------------------------
+
+priv fn pwa_jws_alg_to_cose(alg: str) -> Option<i64> {
+    if alg == "ES256" {
+        Option.Some(-7i64)
+    } else if alg == "ES384" {
+        Option.Some(-35i64)
+    } else if alg == "RS256" {
+        Option.Some(-257i64)
+    } else if alg == "RS384" {
+        Option.Some(-258i64)
+    } else if alg == "RS512" {
+        Option.Some(-259i64)
+    } else if alg == "PS256" {
+        Option.Some(-37i64)
+    } else {
+        Option.None
+    }
+}
+
+priv fn pwa_att_json_field(
+    obj: std.json.Value,
+    name: str,
+) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let mut_i: u64 = 0u64
+            while mut_i < keys.len() && mut_i < values.len() {
+                if keys[mut_i] == name {
+                    return Option.Some(values[mut_i].clone())
+                }
+                mut_i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn pwa_verify_android_safetynet_attestation(
+    att_stmt: CborValue,
+    auth_data: [u8],
+    client_data_hash: [u8],
+    trust_anchors: [str],
+) -> bool needs { std.sys.Clock } {
+    let ver: str = match cbor_as_text(
+        cbor_map_get_text(att_stmt.clone(), "ver".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if ver.is_empty() {
+        return false
+    }
+    let response_bytes: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_text(att_stmt, "response".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let jws: str = try {
+        std.bytes.to_str(response_bytes.view_of())?
+    } catch {
+        _ => return false,
+    }
+    let parts: Vec<str> = jws.split(".")
+    if parts.len() != 3u64 {
+        return false
+    }
+    let header_bytes: Vec<u8> = match pwa_b64url_decode(parts[0u64].clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let payload_bytes: Vec<u8> = match pwa_b64url_decode(parts[1u64].clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let sig_bytes: Vec<u8> = match pwa_b64url_decode(parts[2u64].clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let header_str: str = try { std.bytes.to_str(header_bytes.view_of())? } catch { _ => return false }
+    let payload_str: str = try { std.bytes.to_str(payload_bytes.view_of())? } catch { _ => return false }
+    let header_json: std.json.Value = try { std.json.Value.parse(header_str)? } catch { _ => return false }
+    let payload_json: std.json.Value = try { std.json.Value.parse(payload_str)? } catch { _ => return false }
+
+    let alg_name: str = match pwa_att_json_field(header_json.clone(), "alg".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return false,
+    }
+    let cose_alg: i64 = match pwa_jws_alg_to_cose(alg_name) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let x5c_items: Vec<Vec<u8>> = match pwa_att_json_field(header_json, "x5c".clone()) {
+        .Some(.List { items }) => {
+            if items.len() == 0u64 || items.len() > 16u64 {
+                return false
+            }
+            let certs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(items.len())
+            let mut_i: u64 = 0u64
+            while mut_i < items.len() {
+                match items[mut_i].clone() {
+                    .Str { value } => match pwa_att_decode_base64_pem(value) {
+                        .Some(der) => certs.push(der),
+                        .None => return false,
+                    },
+                    _ => return false,
+                }
+                mut_i += 1u64
+            }
+            certs
+        },
+        _ => return false,
+    }
+    let leaf: ParsedCertificate = match pwa_verify_x5c_chain(x5c_items.view_of(), trust_anchors) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    if leaf.subject_cn != "attest.android.com" {
+        return false
+    }
+    // Verify ctsProfileMatch === true and nonce === base64(SHA-256(authData || clientDataHash)).
+    let cts_ok: bool = match pwa_att_json_field(payload_json.clone(), "ctsProfileMatch".clone()) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if !cts_ok {
+        return false
+    }
+    let nonce_str: str = match pwa_att_json_field(payload_json, "nonce".clone()) {
+        .Some(.Str { value }) => value,
+        _ => return false,
+    }
+    let nonce_input: Vec<u8> = pwa_att_concat(auth_data, client_data_hash)
+    let expected_hash: Vec<u8> = pwa_sha256(nonce_input.view_of())
+    let expected_nonce_b64: str =
+        std.enc.base64_str(expected_hash.view_of(), std.enc.Base64.Standard)
+    if !pwa_bytes_equal(
+        std.bytes.of_str(nonce_str).view_of(),
+        std.bytes.of_str(expected_nonce_b64).view_of(),
+    ) {
+        return false
+    }
+    // Verify JWS signature over "<headerB64>.<payloadB64>" using leaf key.
+    // RFC 7515 JWS ECDSA signatures are raw IEEE P1363 `r || s` bytes (not ASN.1 DER).
+    let signing_input: Vec<u8> = std.bytes.of_str("${parts[0u64]}.${parts[1u64]}")
+    let leaf_key: CoseKey = match pwa_cert_key(leaf) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    match leaf_key.clone() {
+        .Ec2 { crv, x, y, .. } => {
+            let hash_name: str = match pwa_cose_alg_hash(cose_alg) {
+                .Some(h) => h,
+                .None => return false,
+            }
+            if jose_verify_ec_raw(
+                crv,
+                hash_name,
+                x.view_of(),
+                y.view_of(),
+                signing_input.view_of(),
+                sig_bytes.view_of(),
+            ) {
+                true
+            } else {
+                let check: SignatureCheck = pwa_verify_key_signature(
+                    leaf_key,
+                    signing_input.view_of(),
+                    sig_bytes.view_of(),
+                    Option.Some(cose_alg),
+                )
+                check is SignatureCheck.Valid
+            }
+        },
+        _ => {
+            let check: SignatureCheck = pwa_verify_key_signature(
+                leaf_key,
+                signing_input.view_of(),
+                sig_bytes.view_of(),
+                Option.Some(cose_alg),
+            )
+            check is SignatureCheck.Valid
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. TPM 2.0 Attestation (`fmt: "tpm"`, WebAuthn §8.3)
+// ---------------------------------------------------------------------------
+
+priv fn pwa_read_u16_be(data: [u8], pos: u64) -> Option<u16> {
+    if pos + 2u64 > data.len() {
+        return Option.None
+    }
+    Option.Some(((data[pos].to_u16() << 8u16) | data[pos + 1u64].to_u16()))
+}
+
+priv fn pwa_read_u32_be(data: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > data.len() {
+        return Option.None
+    }
+    let v: u32 = (data[pos].to_u32() << 24u32)
+        | (data[pos + 1u64].to_u32() << 16u32)
+        | (data[pos + 2u64].to_u32() << 8u32)
+        | data[pos + 3u64].to_u32()
+    Option.Some(v)
+}
+
+priv fn pwa_read_tpm2b(data: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    let size: u16 = match pwa_read_u16_be(data, pos) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let start: u64 = pos + 2u64
+    let len: u64 = size.to_u64()
+    if start + len > data.len() {
+        return Option.None
+    }
+    Option.Some((start, len, start + len))
+}
+
+priv struct ParsedTpmPubArea {
+    pub name_alg: u16,
+    pub matches_cose: bool,
+}
+
+priv fn pwa_parse_tpm_pub_area(
+    pub_area: [u8],
+    credential_public_key: [u8],
+) -> Option<ParsedTpmPubArea> {
+    // TPMT_PUBLIC:
+    //   type (u16): 0x0001 = RSA, 0x0023 = ECC
+    //   nameAlg (u16): 0x000B = SHA256, 0x000C = SHA384, 0x000D = SHA512
+    //   objectAttributes (u32)
+    //   authPolicy (TPM2B)
+    //   parameters + unique (depends on type)
+    let pub_type: u16 = match pwa_read_u16_be(pub_area, 0u64) { .Some(v) => v, .None => return Option.None }
+    let name_alg: u16 = match pwa_read_u16_be(pub_area, 2u64) { .Some(v) => v, .None => return Option.None }
+    let _attrs: u32 = match pwa_read_u32_be(pub_area, 4u64) { .Some(v) => v, .None => return Option.None }
+    let auth_policy: (u64, u64, u64) = match pwa_read_tpm2b(pub_area, 8u64) { .Some(v) => v, .None => return Option.None }
+    let mut_p: u64 = auth_policy.2
+    let cose: CoseKey = match pwa_parse_cose_key(credential_public_key) {
+        .Some(k) => k,
+        .None => return Option.None,
+    }
+    if pub_type == 0x0001u16 {
+        // TPM_ALG_RSA:
+        //   symmetric (u16) + scheme (u16) + keyBits (u16) + exponent (u32) = 10 bytes
+        if mut_p + 10u64 > pub_area.len() {
+            return Option.None
+        }
+        let exp_u32: u32 = match pwa_read_u32_be(pub_area, mut_p + 6u64) { .Some(v) => v, .None => return Option.None }
+        let eff_exp: u32 = if exp_u32 == 0u32 { 65537u32 } else { exp_u32 }
+        mut_p += 10u64
+        let uniq: (u64, u64, u64) = match pwa_read_tpm2b(pub_area, mut_p) { .Some(v) => v, .None => return Option.None }
+        if uniq.2 != pub_area.len() {
+            return Option.None
+        }
+        let matches: bool = match cose {
+            .Rsa { n, e, .. } => {
+                let mut_cose_e: u32 = 0u32
+                if e.len() > 4u64 {
+                    false
+                } else {
+                    for b in e {
+                        mut_cose_e = (mut_cose_e << 8u32) | b.to_u32()
+                    }
+                    mut_cose_e == eff_exp
+                        && pwa_bytes_equal(pub_area[uniq.0..uniq.0 + uniq.1], n.view_of())
+                }
+            },
+            _ => false,
+        }
+        Option.Some(ParsedTpmPubArea { name_alg: name_alg, matches_cose: matches })
+    } else if pub_type == 0x0023u16 {
+        // TPM_ALG_ECC:
+        //   symmetric (u16) + scheme (u16) + curveID (u16) + kdf (u16) = 8 bytes
+        //   unique = TPMS_ECC_POINT { x (TPM2B), y (TPM2B) }
+        if mut_p + 8u64 > pub_area.len() {
+            return Option.None
+        }
+        let curve_id: u16 = match pwa_read_u16_be(pub_area, mut_p + 4u64) { .Some(v) => v, .None => return Option.None }
+        mut_p += 8u64
+        let ux: (u64, u64, u64) = match pwa_read_tpm2b(pub_area, mut_p) { .Some(v) => v, .None => return Option.None }
+        let uy: (u64, u64, u64) = match pwa_read_tpm2b(pub_area, ux.2) { .Some(v) => v, .None => return Option.None }
+        if uy.2 != pub_area.len() {
+            return Option.None
+        }
+        // TPM_ECC_NIST_P256 = 0x0003, TPM_ECC_NIST_P384 = 0x0004
+        let expected_crv: str = if curve_id == 0x0003u16 {
+            "P-256".clone()
+        } else if curve_id == 0x0004u16 {
+            "P-384".clone()
+        } else {
+            return Option.None
+        }
+        let matches: bool = match cose {
+            .Ec2 { crv, x, y, .. } => {
+                crv == expected_crv
+                    && pwa_bytes_equal(pub_area[ux.0..ux.0 + ux.1], x.view_of())
+                    && pwa_bytes_equal(pub_area[uy.0..uy.0 + uy.1], y.view_of())
+            },
+            _ => false,
+        }
+        Option.Some(ParsedTpmPubArea { name_alg: name_alg, matches_cose: matches })
+    } else {
+        Option.None
+    }
+}
+
+pub fn pwa_verify_tpm_attestation(
+    att_stmt: CborValue,
+    auth_data: [u8],
+    client_data_hash: [u8],
+    credential_public_key: [u8],
+    trust_anchors: [str],
+) -> bool needs { std.sys.Clock } {
+    let ver: str = match cbor_as_text(
+        cbor_map_get_text(att_stmt.clone(), "ver".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if ver != "2.0" {
+        return false
+    }
+    let alg: i64 = match cbor_as_i64(
+        cbor_map_get_text(att_stmt.clone(), "alg".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !pwa_cose_alg_known(alg) {
+        return false
+    }
+    let sig: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_text(att_stmt.clone(), "sig".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let cert_info: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_text(att_stmt.clone(), "certInfo".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let pub_area: Vec<u8> = match cbor_as_bytes(
+        cbor_map_get_text(att_stmt.clone(), "pubArea".clone()) ?? CborValue.Null,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let certs: Vec<Vec<u8>> = match pwa_att_extract_cbor_x5c(att_stmt) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let leaf: ParsedCertificate = match pwa_verify_x5c_chain(certs.view_of(), trust_anchors) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    // WebAuthn §8.3.1 AIK certificate requirements: v3, not CA, tcg-kp-AIKCertificate EKU.
+    if leaf.version != 2i64 || leaf.basic_constraints_ca || !leaf.has_tpm_aik_eku {
+        return false
+    }
+    // 1. Parse pubArea and verify its public key matches credentialPublicKey.
+    let parsed_pub: ParsedTpmPubArea = match pwa_parse_tpm_pub_area(
+        pub_area.view_of(),
+        credential_public_key,
+    ) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !parsed_pub.matches_cose {
+        return false
+    }
+    // 2. Parse certInfo (TPMS_ATTEST):
+    //   magic (u32) == 0xff544347
+    //   type  (u16) == 0x8017 (TPM_ST_ATTEST_CERTIFY)
+    //   qualifiedSigner (TPM2B)
+    //   extraData (TPM2B) == Hash(alg, authData || clientDataHash)
+    //   clockInfo (17 bytes) + firmwareVersion (8 bytes)
+    //   attested.name (TPM2B) == nameAlg (u16 BE) || Hash(nameAlg, pubArea)
+    //   attested.qualifiedName (TPM2B)
+    let magic: u32 = match pwa_read_u32_be(cert_info.view_of(), 0u64) { .Some(v) => v, .None => return false }
+    if magic != 0xff544347u32 {
+        return false
+    }
+    let attest_type: u16 = match pwa_read_u16_be(cert_info.view_of(), 4u64) { .Some(v) => v, .None => return false }
+    if attest_type != 0x8017u16 {
+        return false
+    }
+    let qual_signer: (u64, u64, u64) = match pwa_read_tpm2b(cert_info.view_of(), 6u64) { .Some(v) => v, .None => return false }
+    let extra_data: (u64, u64, u64) = match pwa_read_tpm2b(cert_info.view_of(), qual_signer.2) { .Some(v) => v, .None => return false }
+    let att_to_be_signed: Vec<u8> = pwa_att_concat(auth_data, client_data_hash)
+    let expected_extra: Vec<u8> = match pwa_att_hash_by_cose_alg(alg, att_to_be_signed.view_of()) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    if !pwa_bytes_equal(
+        cert_info[extra_data.0..extra_data.0 + extra_data.1],
+        expected_extra.view_of(),
+    ) {
+        return false
+    }
+    // Skip clockInfo (17 bytes) + firmwareVersion (8 bytes) = 25 bytes.
+    let att_pos: u64 = extra_data.2 + 25u64
+    if att_pos > cert_info.len() {
+        return false
+    }
+    let att_name: (u64, u64, u64) = match pwa_read_tpm2b(cert_info.view_of(), att_pos) { .Some(v) => v, .None => return false }
+    let _att_qname: (u64, u64, u64) = match pwa_read_tpm2b(cert_info.view_of(), att_name.2) { .Some(v) => v, .None => return false }
+    let pub_hash: Vec<u8> = match pwa_att_hash_by_tpm_alg(parsed_pub.name_alg, pub_area.view_of()) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    let expected_name: Vec<u8> = Vec.with_capacity<u8>(2u64 + pub_hash.len())
+    expected_name.push(((parsed_pub.name_alg >> 8u16) & 0xffu16).to_u8())
+    expected_name.push((parsed_pub.name_alg & 0xffu16).to_u8())
+    for b in pub_hash { expected_name.push(b) }
+    if !pwa_bytes_equal(
+        cert_info[att_name.0..att_name.0 + att_name.1],
+        expected_name.view_of(),
+    ) {
+        return false
+    }
+    // 3. Verify sig over certInfo using AIK leaf cert public key and alg.
+    let leaf_key: CoseKey = match pwa_cert_key(leaf) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let sig_check: SignatureCheck = pwa_verify_key_signature(
+        leaf_key,
+        cert_info.view_of(),
+        sig.view_of(),
+        Option.Some(alg),
+    )
+    sig_check is SignatureCheck.Valid
+}
