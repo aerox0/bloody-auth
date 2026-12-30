@@ -16,7 +16,7 @@ function defaultWorkers(): string {
     return raw;
   }
   const cpus = availableParallelism();
-  return String(Math.min(8, Math.max(2, cpus)));
+  return String(Math.min(6, Math.max(2, cpus)));
 }
 
 function defaultPairConcurrency(fileArgs: readonly string[]): string {
@@ -24,9 +24,10 @@ function defaultPairConcurrency(fileArgs: readonly string[]): string {
   if (raw !== undefined && /^\d+$/.test(raw) && Number(raw) >= 1) {
     return raw;
   }
-  // Run all 7 pairings in one wave for focused single-file runs; use 4 per
-  // worker across multi-file parallel runs to saturate CPU cores cleanly.
-  return fileArgs.length === 1 ? "7" : "4";
+  // Run all 7 pairings in one wave for focused single-file runs; use 3 per
+  // worker across multi-file parallel runs (max 18 concurrent pairings) to
+  // saturate CPU cores without starving IPC readiness/direct timeouts.
+  return fileArgs.length === 1 ? "7" : "3";
 }
 
 function hasFlag(args: string[], prefix: string): boolean {
