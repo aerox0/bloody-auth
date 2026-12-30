@@ -425,6 +425,11 @@ describe("remaining Blood-compatible core options parity", () => {
           'mode = "scoped"',
           "max_pending = 128",
           "",
+          "[auth.telemetry]",
+          "enabled = true",
+          "debug = true",
+          'endpoint = "https://telemetry.better-auth.com/v1/events"',
+          "",
         ].join("\n"),
         "utf8",
       );
@@ -441,6 +446,27 @@ describe("remaining Blood-compatible core options parity", () => {
         timeout: 30_000,
       });
       expect(okCheck.status, okCheck.stderr).toBe(0);
+
+      const badTelemetryPath = join(workDir, "bad-telemetry.toml");
+      await writeFile(
+        badTelemetryPath,
+        [
+          baseToml,
+          "",
+          "[auth.telemetry]",
+          "enabled = true",
+          'endpoint = "http://insecure.example.test/events"',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const badTelemetry = spawnSync(adminBin, ["check", badTelemetryPath], {
+        cwd: repoRoot,
+        env,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(badTelemetry.status).not.toBe(0);
 
       const badLoggerPath = join(workDir, "bad-logger.toml");
       await writeFile(

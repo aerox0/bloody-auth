@@ -384,7 +384,7 @@ describe("versioned contract inventory", () => {
           (row.mode === "http" || row.mode === "library")
         ) && row.status === "covered",
     );
-    expect(coveredNonCore).toHaveLength(458);
+    expect(coveredNonCore).toHaveLength(461);
     const redirectsPopupCoveredOperations = new Set(["oauthPopupStart"]);
     const redirectsProxyCoveredOperations = new Set([
       "oAuthProxy",
@@ -632,8 +632,8 @@ describe("versioned contract inventory", () => {
     expect(
       x.rows.filter((row) => row.mode === "security-test").every((row) => row.status === "covered"),
     ).toBe(true);
-    expect(x.rows.filter((row) => row.status === "covered")).toHaveLength(491);
-    expect(x.rows.filter((row) => row.status === "withheld")).toHaveLength(353);
+    expect(x.rows.filter((row) => row.status === "covered")).toHaveLength(494);
+    expect(x.rows.filter((row) => row.status === "withheld")).toHaveLength(350);
     expect(x.rows.filter((row) => row.status === "uncovered")).toHaveLength(0);
   });
 
@@ -1222,8 +1222,8 @@ describe("versioned contract inventory", () => {
     expect(matrix.summary.pairings).toEqual(allPairings);
     expect(matrix.summary.hosts).toEqual(allHosts);
     expect(matrix.summary.totalRows).toBe(x.rows.length);
-    expect(matrix.summary.coveredRows).toBe(491);
-    expect(matrix.summary.withheldRows).toBe(353);
+    expect(matrix.summary.coveredRows).toBe(494);
+    expect(matrix.summary.withheldRows).toBe(350);
     expect(matrix.summary.uncoveredRows).toBe(0);
     expect(
       matrix.summary.coveredRows +
@@ -1283,13 +1283,13 @@ describe("versioned contract inventory", () => {
       expect(entry?.publicErrors).toEqual(row.publicErrors);
       expect(entry?.status).toBe(row.status);
       if (row.status === "covered") {
-        expect(["03", "04", "05", "06", "07"]).toContain(entry?.planGate ?? "");
+        expect(["03", "04", "05", "06", "07", "08"]).toContain(entry?.planGate ?? "");
         expect(entry?.results).toBe("passed");
         expect(entry?.configs.length).toBeGreaterThan(0);
         expect(entry?.cases.length).toBeGreaterThan(0);
         expect(entry?.pairings).toEqual(allPairings);
         expect(entry?.hosts).toEqual(allHosts);
-        expect(entry?.notes).toMatch(/Plan 0[34567]/);
+        expect(entry?.notes).toMatch(/Plan 0[345678]/);
       } else if (row.status === "withheld") {
         expect(entry?.results).toBe("not-run");
         expect(entry?.configs).toEqual([]);

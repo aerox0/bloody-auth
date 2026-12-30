@@ -301,7 +301,7 @@ describe("compatibility coverage qualification", () => {
     const uniqueRequired = new Set(required.map(caseKeyId));
     const withheld = withheldCases(inventory);
     expect(uniqueRequired.size).toBe(required.length);
-    expect(withheld.length).toBe(353);
+    expect(withheld.length).toBe(350);
     expect(required.length).toBe(inventory.rows.length - withheld.length + 154);
 
     // Withheld rows are explicitly tracked and must fail closed if falsely claimed matched.
