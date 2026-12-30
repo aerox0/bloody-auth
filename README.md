@@ -153,50 +153,37 @@ pub fn main() -> u8 {
             crypto.Unaudited,
             tls.Unaudited,
             sql.sqlite.Memory,
-        bloody_auth.DispatchHooks.None,
-        bloody_auth.CustomOperations.None,
-        bloody_auth.RateLimitMemory.Default,
-        bloody_auth.IdentityHooks.None,
-        bloody_auth.VerificationHooks.None,
-        bloody_auth.VerificationCleanup.Default,
-        bloody_auth.PasswordKdfBudget.Limited(bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
-        bloody_auth.CacheSigner.Default,
-        bloody_auth.EmailServices.None,
-        bloody_auth.OAuthProviderService.None,
-        bloody_auth.SsoDnsService.Empty,
-        bloody_auth.OAuthContext.None,
-        bloody_auth.OrganizationServices.None,
-        bloody_auth.SecondaryStorage.None,
-        http.Client.Stub(http.ClientStubConfig.empty()),
-    } {
-        let result: Result<(), bloody_auth.AuthError> = try {
-            // Apply Better Auth-compatible schema
-            let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
-            bloody_auth.apply(expected)?
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            bloody_auth.Defaults,
+        } {
+            let result: Result<(), bloody_auth.AuthError> = try {
+                // Apply Better Auth-compatible schema
+                let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+                bloody_auth.apply(expected)?
 
-            // Build the runtime and invoke typed server-side APIs (or pass http.Request to bloody_auth.handle)
-            let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
-            let created: bloody_auth.SignUpEmailOutput = bloody_auth.api_signup_email(
-                auth,
-                bloody_auth.TrustedContext.library(),
-                bloody_auth.SignUpEmailInput {
-                    name: "Ada Lovelace".clone(),
-                    email: "ada@example.com".clone(),
-                    password: "StrongPass123!".clone(),
+                // Build the runtime and invoke typed server-side APIs (or pass http.Request to bloody_auth.handle)
+                let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+                let created: bloody_auth.SignUpEmailOutput = bloody_auth.api_signup_email(
+                    auth,
+                    bloody_auth.TrustedContext.library(),
+                    bloody_auth.SignUpEmailInput {
+                        name: "Ada Lovelace".clone(),
+                        email: "ada@example.com".clone(),
+                        password: "StrongPass123!".clone(),
+                    },
+                )?
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Created user ${created.user.email}\n"))? } catch { _ => () }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(()) => 0u8,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("${err.code}: ${err.message}")
+                    1u8
                 },
-            )?
-            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Created user ${created.user.email}\n"))? } catch { _ => () }
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
-        }
-        match result {
-            .Ok(()) => 0u8,
-            .Err(err) => {
-                std.sys.Stdio.eprintln("${err.code}: ${err.message}")
-                1u8
-            },
-        }
+            }
         }
     } catch {
         _ => 1u8,

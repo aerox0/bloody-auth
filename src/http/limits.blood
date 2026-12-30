@@ -24,6 +24,94 @@ pub shareable service RateLimitMemory {
     ) -> Option<u64>;
 }
 
+priv fn rate_limit_memory_consume(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>>,
+    key: str,
+    window_seconds: u64,
+    max_requests: u64,
+    now_ms: i64,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex<Vec<MemoryLimitEntry>, Option<u64>>(
+        entries,
+        |mut xs: Vec<MemoryLimitEntry>| -> Option<u64> {
+            // Sweep expired entries, then cap the live set by dropping the
+            // oldest inserted keys.
+            let live: Vec<MemoryLimitEntry> = Vec.new<MemoryLimitEntry>()
+            for entry in xs {
+                if now_ms < entry.expires_at_ms {
+                    live.push(entry.clone())
+                }
+            }
+            if live.len() > MEMORY_STORE_MAX_ENTRIES {
+                let overflow: u64 = live.len() - MEMORY_STORE_MAX_ENTRIES
+                let trimmed: Vec<MemoryLimitEntry> =
+                    Vec.with_capacity<MemoryLimitEntry>(MEMORY_STORE_MAX_ENTRIES)
+                let i: u64 = overflow
+                while i < live.len() {
+                    trimmed.push(live[i].clone())
+                    i += 1u64
+                }
+                xs = trimmed
+            } else {
+                xs = live
+            }
+
+            let found: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if xs[i].key == key {
+                    found = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+
+            let window_ms: i64 = std.u64
+                .saturating_mul(window_seconds, 1000u64)
+                .to_i64()
+            let next_count: u64 = 1u64
+            let next_last: i64 = now_ms
+            let allowed: bool = true
+            let retry: Option<u64> = .None
+
+            match found {
+                .None => {},
+                .Some(idx) => {
+                    let current: MemoryLimitEntry = xs[idx].clone()
+                    if now_ms - current.last_request_ms >= window_ms {
+                        next_count = 1u64
+                        next_last = now_ms
+                    } else if current.count >= max_requests {
+                        allowed = false
+                        retry = .Some(retry_seconds(
+                            current.last_request_ms,
+                            window_ms,
+                            now_ms,
+                        ))
+                    } else {
+                        next_count = current.count + 1u64
+                        next_last = now_ms
+                    }
+                },
+            }
+
+            if allowed {
+                let next: MemoryLimitEntry = MemoryLimitEntry {
+                    key: key.clone(),
+                    count: next_count,
+                    last_request_ms: next_last,
+                    expires_at_ms: now_ms + window_ms,
+                }
+                match found {
+                    .Some(idx) => xs[idx] = next,
+                    .None => xs.push(next),
+                }
+            }
+            retry
+        },
+    )
+}
+
 /// Default process-local store. One layer instance lives for the host process,
 /// matching Better Auth's module-level memory map.
 pub layer RateLimitMemory.Default: RateLimitMemory {
@@ -36,85 +124,7 @@ pub layer RateLimitMemory.Default: RateLimitMemory {
         max_requests: u64,
         now_ms: i64,
     ) -> Option<u64> {
-        std.sync.Shared.with_mutex<Vec<MemoryLimitEntry>, Option<u64>>(
-            entries,
-            |mut xs: Vec<MemoryLimitEntry>| -> Option<u64> {
-                // Sweep expired entries, then cap the live set by dropping the
-                // oldest inserted keys.
-                let live: Vec<MemoryLimitEntry> = Vec.new<MemoryLimitEntry>()
-                for entry in xs {
-                    if now_ms < entry.expires_at_ms {
-                        live.push(entry.clone())
-                    }
-                }
-                if live.len() > MEMORY_STORE_MAX_ENTRIES {
-                    let overflow: u64 = live.len() - MEMORY_STORE_MAX_ENTRIES
-                    let trimmed: Vec<MemoryLimitEntry> =
-                        Vec.with_capacity<MemoryLimitEntry>(MEMORY_STORE_MAX_ENTRIES)
-                    let i: u64 = overflow
-                    while i < live.len() {
-                        trimmed.push(live[i].clone())
-                        i += 1u64
-                    }
-                    xs = trimmed
-                } else {
-                    xs = live
-                }
-
-                let found: Option<u64> = .None
-                let i: u64 = 0u64
-                while i < xs.len() {
-                    if xs[i].key == key {
-                        found = .Some(i)
-                        break
-                    }
-                    i += 1u64
-                }
-
-                let window_ms: i64 = std.u64
-                    .saturating_mul(window_seconds, 1000u64)
-                    .to_i64()
-                let next_count: u64 = 1u64
-                let next_last: i64 = now_ms
-                let allowed: bool = true
-                let retry: Option<u64> = .None
-
-                match found {
-                    .None => {},
-                    .Some(idx) => {
-                        let current: MemoryLimitEntry = xs[idx].clone()
-                        if now_ms - current.last_request_ms >= window_ms {
-                            next_count = 1u64
-                            next_last = now_ms
-                        } else if current.count >= max_requests {
-                            allowed = false
-                            retry = .Some(retry_seconds(
-                                current.last_request_ms,
-                                window_ms,
-                                now_ms,
-                            ))
-                        } else {
-                            next_count = current.count + 1u64
-                            next_last = now_ms
-                        }
-                    },
-                }
-
-                if allowed {
-                    let next: MemoryLimitEntry = MemoryLimitEntry {
-                        key: key.clone(),
-                        count: next_count,
-                        last_request_ms: next_last,
-                        expires_at_ms: now_ms + window_ms,
-                    }
-                    match found {
-                        .Some(idx) => xs[idx] = next,
-                        .None => xs.push(next),
-                    }
-                }
-                retry
-            },
-        )
+        rate_limit_memory_consume(entries, key, window_seconds, max_requests, now_ms)
     }
 }
 

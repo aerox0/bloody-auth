@@ -71,6 +71,151 @@ priv fn cache_cimd_key_category(key: str) -> str {
     "other".clone()
 }
 
+priv fn cache_queue_logout(
+    logout_queue: std.sync.Shared<std.sync.Mutex<Vec<OAuthLogoutPlan>>>,
+    plan: OAuthLogoutPlan,
+) -> () {
+    std.sync.Shared.with_mutex<Vec<OAuthLogoutPlan>, ()>(
+        logout_queue,
+        |mut xs: Vec<OAuthLogoutPlan>| -> () { xs.push(plan.clone()) },
+    )
+}
+
+priv fn cache_drain_logouts(
+    logout_queue: std.sync.Shared<std.sync.Mutex<Vec<OAuthLogoutPlan>>>,
+) -> Vec<OAuthLogoutPlan> {
+    std.sync.Shared.with_mutex<Vec<OAuthLogoutPlan>, Vec<OAuthLogoutPlan>>(
+        logout_queue,
+        |mut xs: Vec<OAuthLogoutPlan>| -> Vec<OAuthLogoutPlan> {
+            let out: Vec<OAuthLogoutPlan> = xs.clone()
+            xs.clear()
+            out
+        },
+    )
+}
+
+priv fn cache_cimd_get(
+    cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>,
+    key: str,
+) -> Option<str> {
+    std.sync.Shared.with_mutex<Vec<(str, str)>, Option<str>>(
+        cimd_cache,
+        |mut xs: Vec<(str, str)>| -> Option<str> {
+            let found: Option<str> = Option.None
+            let kept: Vec<(str, str)> = Vec.new<(str, str)>()
+            let mut_matched: Option<(str, str)> = Option.None
+            for pair in xs.clone() {
+                if pair.0 == key {
+                    found = Option.Some(pair.1.clone())
+                    mut_matched = Option.Some(pair.clone())
+                } else {
+                    kept.push(pair.clone())
+                }
+            }
+            match mut_matched {
+                .Some(pair) => {
+                    kept.push(pair)
+                    xs = kept
+                },
+                .None => (),
+            }
+            found
+        },
+    )
+}
+
+priv fn cache_cimd_set(
+    cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>,
+    key: str,
+    value: str,
+) -> () {
+    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
+        cimd_cache,
+        |mut xs: Vec<(str, str)>| -> () {
+            let kept: Vec<(str, str)> = Vec.new<(str, str)>()
+            for pair in xs.clone() {
+                if pair.0 != key {
+                    kept.push(pair.clone())
+                }
+            }
+            kept.push((key.clone(), value.clone()))
+            xs = kept
+        },
+    )
+}
+
+priv fn cache_cimd_set_bounded(
+    cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>,
+    key: str,
+    value: str,
+    max_entries: u64,
+) -> () {
+    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
+        cimd_cache,
+        |mut xs: Vec<(str, str)>| -> () {
+            let category: str = cache_cimd_key_category(key.clone())
+            let kept: Vec<(str, str)> = Vec.new<(str, str)>()
+            for pair in xs.clone() {
+                if pair.0 != key {
+                    kept.push(pair.clone())
+                }
+            }
+            kept.push((key.clone(), value.clone()))
+            let limit: u64 = if max_entries == 0u64 { 1u64 } else { max_entries }
+            let count: u64 = 0u64
+            for pair in kept.clone() {
+                if cache_cimd_key_category(pair.0.clone()) == category {
+                    count += 1u64
+                }
+            }
+            if count > limit {
+                let drop_count: u64 = count - limit
+                let dropped: u64 = 0u64
+                let out: Vec<(str, str)> = Vec.new<(str, str)>()
+                for pair in kept.clone() {
+                    if dropped < drop_count
+                        && cache_cimd_key_category(pair.0.clone()) == category
+                    {
+                        dropped += 1u64
+                    } else {
+                        out.push(pair.clone())
+                    }
+                }
+                xs = out
+            } else {
+                xs = kept
+            }
+        },
+    )
+}
+
+priv fn cache_cimd_delete(
+    cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>,
+    key: str,
+) -> () {
+    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
+        cimd_cache,
+        |mut xs: Vec<(str, str)>| -> () {
+            let out: Vec<(str, str)> = Vec.new<(str, str)>()
+            for pair in xs.clone() {
+                if pair.0 != key {
+                    out.push(pair.clone())
+                }
+            }
+            xs = out
+        },
+    )
+}
+
+priv fn cache_cimd_clear(
+    cimd_cache: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>,
+) -> () {
+    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
+        cimd_cache,
+        |mut xs: Vec<(str, str)>| -> () { xs.clear() },
+    )
+}
+
 /// Default JWT cookie-cache signer matching upstream `signSecretJWT` /
 /// `verifySecretJWT` with the current secret.
 pub layer CacheSigner.Default: CacheSigner needs { std.sys.Clock } {
@@ -91,126 +236,31 @@ pub layer CacheSigner.Default: CacheSigner needs { std.sys.Clock } {
     }
 
     fn queue_logout(plan: OAuthLogoutPlan) -> () {
-        std.sync.Shared.with_mutex<Vec<OAuthLogoutPlan>, ()>(
-            logout_queue,
-            |mut xs: Vec<OAuthLogoutPlan>| -> () { xs.push(plan.clone()) },
-        )
+        cache_queue_logout(logout_queue, plan)
     }
 
     fn drain_logouts() -> Vec<OAuthLogoutPlan> {
-        std.sync.Shared.with_mutex<Vec<OAuthLogoutPlan>, Vec<OAuthLogoutPlan>>(
-            logout_queue,
-            |mut xs: Vec<OAuthLogoutPlan>| -> Vec<OAuthLogoutPlan> {
-                let out: Vec<OAuthLogoutPlan> = xs.clone()
-                xs.clear()
-                out
-            },
-        )
+        cache_drain_logouts(logout_queue)
     }
 
     fn cimd_cache_get(key: str) -> Option<str> {
-        std.sync.Shared.with_mutex<Vec<(str, str)>, Option<str>>(
-            cimd_cache,
-            |mut xs: Vec<(str, str)>| -> Option<str> {
-                let found: Option<str> = Option.None
-                let kept: Vec<(str, str)> = Vec.new<(str, str)>()
-                let mut_matched: Option<(str, str)> = Option.None
-                for pair in xs.clone() {
-                    if pair.0 == key {
-                        found = Option.Some(pair.1.clone())
-                        mut_matched = Option.Some(pair.clone())
-                    } else {
-                        kept.push(pair.clone())
-                    }
-                }
-                match mut_matched {
-                    .Some(pair) => {
-                        kept.push(pair)
-                        xs = kept
-                    },
-                    .None => (),
-                }
-                found
-            },
-        )
+        cache_cimd_get(cimd_cache, key)
     }
 
     fn cimd_cache_set(key: str, value: str) -> () {
-        std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
-            cimd_cache,
-            |mut xs: Vec<(str, str)>| -> () {
-                let kept: Vec<(str, str)> = Vec.new<(str, str)>()
-                for pair in xs.clone() {
-                    if pair.0 != key {
-                        kept.push(pair.clone())
-                    }
-                }
-                kept.push((key.clone(), value.clone()))
-                xs = kept
-            },
-        )
+        cache_cimd_set(cimd_cache, key, value)
     }
 
     fn cimd_cache_set_bounded(key: str, value: str, max_entries: u64) -> () {
-        std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
-            cimd_cache,
-            |mut xs: Vec<(str, str)>| -> () {
-                let category: str = cache_cimd_key_category(key.clone())
-                let kept: Vec<(str, str)> = Vec.new<(str, str)>()
-                for pair in xs.clone() {
-                    if pair.0 != key {
-                        kept.push(pair.clone())
-                    }
-                }
-                kept.push((key.clone(), value.clone()))
-                let limit: u64 = if max_entries == 0u64 { 1u64 } else { max_entries }
-                let count: u64 = 0u64
-                for pair in kept.clone() {
-                    if cache_cimd_key_category(pair.0.clone()) == category {
-                        count += 1u64
-                    }
-                }
-                if count > limit {
-                    let drop_count: u64 = count - limit
-                    let dropped: u64 = 0u64
-                    let out: Vec<(str, str)> = Vec.new<(str, str)>()
-                    for pair in kept.clone() {
-                        if dropped < drop_count
-                            && cache_cimd_key_category(pair.0.clone()) == category
-                        {
-                            dropped += 1u64
-                        } else {
-                            out.push(pair.clone())
-                        }
-                    }
-                    xs = out
-                } else {
-                    xs = kept
-                }
-            },
-        )
+        cache_cimd_set_bounded(cimd_cache, key, value, max_entries)
     }
 
     fn cimd_cache_delete(key: str) -> () {
-        std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
-            cimd_cache,
-            |mut xs: Vec<(str, str)>| -> () {
-                let out: Vec<(str, str)> = Vec.new<(str, str)>()
-                for pair in xs.clone() {
-                    if pair.0 != key {
-                        out.push(pair.clone())
-                    }
-                }
-                xs = out
-            },
-        )
+        cache_cimd_delete(cimd_cache, key)
     }
 
     fn cimd_cache_clear() -> () {
-        std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(
-            cimd_cache,
-            |mut xs: Vec<(str, str)>| -> () { xs.clear() },
-        )
+        cache_cimd_clear(cimd_cache)
     }
 }
 
