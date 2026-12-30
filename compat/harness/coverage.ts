@@ -102,7 +102,8 @@ export type StaleReasonCode =
   | "mismatched_suite_version"
   | "stale_postgres_version"
   | "mismatched_postgres_version"
-  | "missing_host_evidence";
+  | "missing_host_evidence"
+  | "withheld_case_claimed_matched";
 
 export type StaleReason = {
   code: StaleReasonCode;
@@ -123,6 +124,7 @@ export type TestedScope = {
   skipped: number;
   failed: number;
   conflicts: number;
+  withheld: number;
   features: Record<string, ScopeBucket>;
   modes: Record<string, ScopeBucket>;
   hosts: HostMode[];
@@ -147,6 +149,7 @@ export type Verdict = {
   conflicts: Conflict[];
   failed: CaseKey[];
   stale: StaleReason[];
+  withheld: CaseKey[];
   testedScope: TestedScope;
   provenance: ProvenanceSummary;
 };
@@ -163,7 +166,9 @@ export type PublishedUncoveredReport = {
     failed: number;
     conflicts: number;
     stale: number;
+    withheld: number;
   };
+  withheld: CaseKey[];
   uncovered: {
     gaps: CaseKey[];
     skipped: CaseKey[];
@@ -524,6 +529,32 @@ export function cacheReadCases(
   return out;
 }
 
+export function withheldCases(inventory: Inventory): CaseKey[] {
+  if (!isRecord(inventory) || !Array.isArray(inventory.rows)) {
+    throw new TypeError("withheldCases requires a valid Inventory");
+  }
+  const cases: CaseKey[] = [];
+  const seen = new Set<string>();
+  for (const row of inventory.rows) {
+    if (row.status !== "withheld") continue;
+    const clean = sanitizeCaseKey({
+      feature: row.feature,
+      operation: row.operation,
+      visibility: row.visibility,
+      method: row.method,
+      path: row.path,
+      mode: row.mode,
+    });
+    const id = caseKeyId(clean);
+    if (seen.has(id)) {
+      throw new Error(`Duplicate withheld case key: ${id}`);
+    }
+    seen.add(id);
+    cases.push(clean);
+  }
+  return cases;
+}
+
 export function requiredCases(
   inventory: Inventory,
   interactions: InteractionsContract = loadInteractions(),
@@ -545,6 +576,7 @@ export function requiredCases(
   };
 
   for (const row of inventory.rows) {
+    if (row.status === "withheld") continue;
     pushUnique({
       feature: row.feature,
       operation: row.operation,
@@ -734,6 +766,7 @@ export function qualify(
   required: readonly CaseKey[],
   reports: readonly PublicReport[],
   expectedProvenance?: ExpectedProvenance,
+  withheld: readonly CaseKey[] = [],
 ): Verdict {
   const interactions = loadInteractions();
   const stale: StaleReason[] = [];
@@ -1245,6 +1278,34 @@ export function qualify(
     bump(modes, key.mode, cleanlyMatched);
   }
 
+  const seenWithheldIds = new Set<string>();
+  const uniqueWithheld: CaseKey[] = [];
+  for (const rawWithheld of withheld) {
+    const clean = isCleanCaseKey(rawWithheld)
+      ? rawWithheld
+      : sanitizeCaseKey(rawWithheld);
+    const id = caseKeyId(clean);
+    if (seenWithheldIds.has(id)) continue;
+    seenWithheldIds.add(id);
+    uniqueWithheld.push(clean);
+  }
+
+  for (const key of uniqueWithheld) {
+    const id = caseKeyId(key);
+    const obsList = observations.get(id);
+    if (!obsList || obsList.length === 0) continue;
+    const matchedProfiles = obsList
+      .filter((entry) => entry.outcome === "match")
+      .map((entry) => entry.profileId);
+    if (matchedProfiles.length > 0) {
+      stale.push({
+        code: "withheld_case_claimed_matched",
+        detail: `withheld case ${key.feature}:${key.operation} was falsely claimed as matched`,
+        profileIds: sortedUnique(matchedProfiles),
+      });
+    }
+  }
+
   for (const [id, obsList] of observations.entries()) {
     if (conflictIds.has(id)) continue;
     const distinctOutcomes = new Set<CaseOutcome>(
@@ -1276,6 +1337,7 @@ export function qualify(
     conflicts,
     failed,
     stale,
+    withheld: uniqueWithheld,
     testedScope: {
       required: uniqueRequired.length,
       matched: matchedCount,
@@ -1283,6 +1345,7 @@ export function qualify(
       skipped: skipped.length,
       failed: failed.length,
       conflicts: conflicts.length,
+      withheld: uniqueWithheld.length,
       features,
       modes,
       hosts: [...observedHosts].sort() as HostMode[],
@@ -1343,7 +1406,9 @@ export function publishUncovered(verdict: Verdict): PublishedUncoveredReport {
       failed: verdict.failed.length,
       conflicts: verdict.conflicts.length,
       stale: verdict.stale.length,
+      withheld: verdict.withheld.length,
     },
+    withheld: verdict.withheld.map(sanitizeCaseKey),
     uncovered: {
       gaps: verdict.gaps.map(sanitizeCaseKey),
       skipped: verdict.skipped.map(sanitizeCaseKey),
@@ -1429,6 +1494,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
     await readFile(inventoryPath, "utf8"),
   ) as Inventory;
   const required = requiredCases(inventory);
+  const withheld = withheldCases(inventory);
   const reports: PublicReport[] = [];
 
   if (reportsDir !== undefined) {
@@ -1461,6 +1527,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
     required,
     reports,
     hasExpected ? expected : undefined,
+    withheld,
   );
   const published = publishUncovered(verdict);
   const serialized = `${JSON.stringify(published, null, 2)}\n`;

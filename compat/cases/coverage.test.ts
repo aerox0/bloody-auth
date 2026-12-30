@@ -11,6 +11,7 @@ import {
   publishUncovered,
   qualify,
   requiredCases,
+  withheldCases,
   type ExpectedProvenance,
 } from "../harness/coverage.js";
 import type { Inventory } from "../harness/inventory.js";
@@ -33,7 +34,7 @@ const PINNED_BETTER_AUTH_VERSION = "1.7.31";
 const PINNED_LOCKFILE_SHA256 =
   "438ac013c7b69588b8db05c9d12544c7fbd0d30e92cb45fc6694895a1eef6c37";
 const SYNTHETIC_REPO_COMMIT = "1111111111111111111111111111111111111111";
-const SYNTHETIC_BLOOD_VERSION = "0.0.26";
+const SYNTHETIC_BLOOD_VERSION = "0.0.28";
 const SYNTHETIC_BLOOD_COMMIT = "2222222222222222222222222222222222222222";
 const SYNTHETIC_POSTGRES_VERSION = "16.4 (Debian 16.4-1.pgdg120+1)";
 
@@ -298,8 +299,54 @@ describe("compatibility coverage qualification", () => {
     expect(new Set(readCache.map(caseKeyId)).size).toBe(96);
 
     const uniqueRequired = new Set(required.map(caseKeyId));
+    const withheld = withheldCases(inventory);
     expect(uniqueRequired.size).toBe(required.length);
-    expect(required.length).toBeGreaterThan(inventory.rows.length + 96);
+    expect(withheld.length).toBe(369);
+    expect(required.length).toBe(inventory.rows.length - withheld.length + 154);
+
+    // Withheld rows are explicitly tracked and must fail closed if falsely claimed matched.
+    const completeWithWithheld = qualify(
+      required,
+      makeCompleteReports(required),
+      expectedProvenance(),
+      withheld,
+    );
+    expect(completeWithWithheld.complete).toBe(true);
+    expect(completeWithWithheld.withheld).toHaveLength(withheld.length);
+    expect(completeWithWithheld.testedScope.withheld).toBe(withheld.length);
+    const publishedWithheld = publishUncovered(completeWithWithheld);
+    expect(publishedWithheld.summary.withheld).toBe(withheld.length);
+    expect(publishedWithheld.withheld).toHaveLength(withheld.length);
+
+    const forgedWithheldReport = makeReport(
+      [
+        {
+          key: withheld[0]!,
+          outcome: "match",
+          differences: [],
+          error: null,
+          host: "embedded",
+          pairing: "upstream/blood:embedded",
+        },
+      ],
+      {
+        profileId: "forged-withheld",
+        host: "embedded",
+        pairing: "upstream/blood:embedded",
+      },
+    );
+    const forgedVerdict = qualify(
+      required,
+      [...makeCompleteReports(required), forgedWithheldReport],
+      expectedProvenance(),
+      withheld,
+    );
+    expect(forgedVerdict.complete).toBe(false);
+    expect(
+      forgedVerdict.stale.some(
+        (entry) => entry.code === "withheld_case_claimed_matched",
+      ),
+    ).toBe(true);
 
     const modes = new Set(required.map((entry) => entry.mode));
     for (const mode of [

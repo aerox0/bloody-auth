@@ -9,6 +9,7 @@ import {
   loadInteractions,
   qualify,
   requiredCases,
+  withheldCases,
   type ExpectedProvenance,
 } from "../harness/coverage.js";
 import type { Inventory } from "../harness/inventory.js";
@@ -44,7 +45,7 @@ const TEST_PROVENANCE: LiveProvenance = {
   },
   repositoryCommit: "2ee4661996335f4cfc66ff6749408f9c42e1c440",
   blood: {
-    version: "0.0.26",
+    version: "0.0.28",
     commit: "",
   },
   serverVersion: "16.16 (Debian 16.16-1.pgdg13+1)",
@@ -277,10 +278,11 @@ describe("live public report emission", () => {
     expect(verdict.testedScope.hosts).toEqual(["embedded"]);
   });
 
-  it("emits 448/998 matched with 0 stale defects on a full passing run while keeping uncovered rows as gaps and securityParity false", async () => {
+  it("emits 629/629 matched with 0 gaps, 0 stale defects, and 369 withheld tracked on a full passing run while keeping securityParity false until specialist review", async () => {
     const { inventory, matrix } = await loadContracts();
     const interactions = loadInteractions();
     const required = requiredCases(inventory, interactions);
+    const withheld = withheldCases(inventory);
 
     const allFiles = new Set<string>();
     for (const row of matrix.rows) {
@@ -330,15 +332,17 @@ describe("live public report emission", () => {
       provenance: TEST_PROVENANCE,
     });
 
-    const verdict = qualify(required, reports, EXPECTED_PROVENANCE);
+    const verdict = qualify(required, reports, EXPECTED_PROVENANCE, withheld);
+    expect(verdict.complete).toBe(true);
     expect(verdict.stale).toEqual([]);
     expect(verdict.failed).toEqual([]);
     expect(verdict.skipped).toEqual([]);
     expect(verdict.conflicts).toEqual([]);
-    expect(verdict.testedScope.required).toBe(998);
-    // 294 covered matrix rows + 154 interaction rows = 448; 550 uncovered matrix rows stay gaps
-    expect(verdict.testedScope.matched).toBe(448);
-    expect(verdict.testedScope.gaps).toBe(550);
+    expect(verdict.testedScope.required).toBe(629);
+    // 475 covered matrix rows + 154 interaction rows = 629; 0 uncovered gaps; 369 withheld rows tracked separately
+    expect(verdict.testedScope.matched).toBe(629);
+    expect(verdict.testedScope.gaps).toBe(0);
+    expect(verdict.testedScope.withheld).toBe(369);
     expect(verdict.testedScope.hosts).toEqual([
       "embedded",
       "standalone",
@@ -347,11 +351,12 @@ describe("live public report emission", () => {
     expect(verdict.testedScope.pairings).toHaveLength(7);
 
     const decision = assess(verdict, defaultPendingEvidence());
-    expect(decision.compatibilityComplete).toBe(false);
+    expect(decision.compatibilityComplete).toBe(true);
     expect(decision.securityParity).toBe(false);
     expect(decision.productionReady).toBe(false);
-    expect(decision.releaseScope.coveredRows).toBe(448);
-    expect(decision.releaseScope.gapsCount).toBe(550);
+    expect(decision.releaseScope.coveredRows).toBe(629);
+    expect(decision.releaseScope.gapsCount).toBe(0);
+    expect(decision.releaseScope.withheldCount).toBe(369);
     expect(decision.releaseScope.staleCount).toBe(0);
   });
 
@@ -416,7 +421,7 @@ describe("live public report emission", () => {
       expect(parsed.decision.provenance.betterAuthCommit).toBe(
         "4428f08025f4183537a6c29fc924d994a9f974a1",
       );
-      expect(parsed.decision.provenance.bloodVersion).toBe("0.0.26");
+      expect(parsed.decision.provenance.bloodVersion).toBe("0.0.28");
       expect(parsed.decision.provenance.postgresVersion).toMatch(/^16/);
       expect(parsed.decision.securityParity).toBe(false);
       expect(parsed.decision.productionReady).toBe(false);
@@ -506,8 +511,9 @@ describe("live public report emission", () => {
         "embedded",
         "standalone",
       ]);
-      // Cross-shard `ok` + `secondary_storage+postgres_authority_required` + `csrf_and_origin_checks` + host:embedded + host:standalone = 5
-      expect(parsed.decision.releaseScope.coveredRows).toBe(5);
+      // Cross-shard `ok` + `secondary_storage+postgres_authority_required` + `csrf_and_origin_checks` + host:embedded + host:standalone (5)
+      // plus 7 policy.test.ts-only covered rows (rateLimit options, storage=database/memory, rate-limiter.test.ts) = 12
+      expect(parsed.decision.releaseScope.coveredRows).toBe(12);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

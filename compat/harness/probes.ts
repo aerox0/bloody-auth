@@ -2,7 +2,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  cp,
   mkdir,
+  mkdtemp,
   open,
   readFile,
   readdir,
@@ -12,6 +14,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -517,6 +520,286 @@ export async function ensureAdminTool(
   options?: EnsureProbeOptions,
 ): Promise<string> {
   return await ensureTarget("admin-tool", ADMIN_TOOLS["admin-tool"], options);
+}
+
+const AWSLC_CONSUMER_WORKSPACE = `Workspace {
+    members: ["src", "settings", "server_runtime", "consumer"]
+    toolchain: "0.0.28"
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+`;
+
+const AWSLC_CONSUMER_PACKAGE = `Package {
+    name: "awslc_consumer"
+    entry: "awslc_consumer.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "bloody_auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloody_auth_server_runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}
+`;
+
+const AWSLC_CONSUMER_MAIN = `namespace awslc_consumer
+
+fn selfcheck() -> bool needs { crypto.Crypto } {
+    let key: Vec<u8> = std.bytes.of_str("key")
+    let msg: Vec<u8> = std.bytes.of_str("The quick brown fox jumps over the lazy dog")
+    let mac: [u8; 32] = match try crypto.hmac.sha256(key.view_of(), msg.view_of()) {
+        .Ok(bytes) => bytes,
+        .Err(_) => return false,
+    }
+    std.enc.hex_str(mac[0u64..32u64]) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        bloody_auth.OAuthCustomProvider.None,
+        bloody_auth.VerificationHooks.None,
+        bloody_auth.VerificationCleanup.Default,
+        bloody_auth.CacheSigner.Default,
+    } {
+        let command: Option<str> = std.sys.Env.arg(0u64)
+        let path: Option<str> = std.sys.Env.arg(1u64)
+        match command {
+            .Some(name) => {
+                if name == "--selfcheck" {
+                    if selfcheck() {
+                        let _ = try std.sys.Stdio.write_out("awslc-hmac-ok\\n")
+                        return 0u8
+                    }
+                    std.sys.Stdio.eprintln("awslc-hmac-failed")
+                    return 1u8
+                }
+                if name == "serve" {
+                    match path {
+                        .Some(config_path) => bloody_auth_server_runtime.run_standalone(config_path),
+                        .None => {
+                            std.sys.Stdio.eprintln("awslc_consumer: usage: serve <config.toml>")
+                            1u8
+                        },
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("awslc_consumer: usage: serve <config.toml>")
+                    1u8
+                }
+            },
+            .None => {
+                std.sys.Stdio.eprintln("awslc_consumer: usage: serve <config.toml>")
+                1u8
+            },
+        }
+    }
+}
+`;
+
+async function awslcConsumerFingerprint(toolchain: string): Promise<string> {
+  const files = [
+    ...(await collectSourceFiles(REPO_ROOT, "src")),
+    ...(await collectSourceFiles(REPO_ROOT, "settings")),
+    ...(await collectSourceFiles(REPO_ROOT, "server_runtime")),
+  ]
+    .map((path) => path.split(sep).join("/"))
+    .sort();
+  const hash = createHash("sha256");
+  hash.update("bloody-auth-awslc-consumer-v1\n");
+  hash.update(`${toolchain}\n`);
+  hash.update(AWSLC_CONSUMER_WORKSPACE);
+  hash.update("\0");
+  hash.update(AWSLC_CONSUMER_PACKAGE);
+  hash.update("\0");
+  hash.update(AWSLC_CONSUMER_MAIN);
+  hash.update("\0");
+  for (const file of files) {
+    const content = await readFile(join(REPO_ROOT, file));
+    hash.update(file);
+    hash.update("\0");
+    hash.update(content);
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+async function runBloodSubprocess(
+  args: readonly string[],
+  cwd: string,
+): Promise<void> {
+  const run = await new Promise<{
+    status: number | null;
+    signal: NodeJS.Signals | null;
+    stdout: string;
+    stderr: string;
+    timedOut: boolean;
+  }>((resolveRun, rejectRun) => {
+    const child = spawn("blood", [...args], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        BLOOD_JOBS: process.env.BLOOD_JOBS ?? "1",
+        BLOOD_NO_VERDICT_CACHE: process.env.BLOOD_NO_VERDICT_CACHE ?? "1",
+      },
+    });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    const appendBounded = (current: string, chunk: Buffer): string =>
+      (current + chunk.toString("utf8")).slice(-16384);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = appendBounded(stdout, chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = appendBounded(stderr, chunk);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    }, BUILD_TIMEOUT_MS);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      rejectRun(error);
+    });
+    child.once("exit", (status, signal) => {
+      clearTimeout(timer);
+      resolveRun({ status, signal, stdout, stderr, timedOut });
+    });
+  });
+  if (run.timedOut) {
+    throw new Error(
+      `blood ${args.join(" ")} timed out after ${String(BUILD_TIMEOUT_MS)}ms`,
+    );
+  }
+  if (run.status !== 0) {
+    const outputText = `${run.stdout}\n${run.stderr}`.trim().slice(-2048);
+    throw new Error(
+      `blood ${args.join(" ")} failed (status ${String(run.status ?? run.signal)}): ${outputText}`,
+    );
+  }
+}
+
+let cachedAwslcConsumer: Promise<string> | null = null;
+
+export async function ensureAwslcConsumerServer(): Promise<string> {
+  if (cachedAwslcConsumer) return await cachedAwslcConsumer;
+  const pending = (async () => {
+    const output = resolve(REPO_ROOT, ".blood/awslc-consumer");
+    const stampPath = `${output}.stamp.json`;
+    const toolchain = bloodVersion();
+    let fingerprint = await awslcConsumerFingerprint(toolchain);
+    const expected = {
+      probe: "awslc-consumer",
+      entry: "awslc_consumer.main",
+      output,
+      fingerprint,
+      toolchain,
+    };
+    if (await isFresh(output, stampPath, expected)) return output;
+
+    const lockPath = resolve(REPO_ROOT, ".blood/.probe-build.lock");
+    const release = await acquireLock(lockPath);
+    try {
+      fingerprint = await awslcConsumerFingerprint(toolchain);
+      if (await isFresh(output, stampPath, { ...expected, fingerprint })) {
+        return output;
+      }
+      const scratch = await mkdtemp(join(tmpdir(), "bloody-auth-awslc-di-"));
+      const temporary = join(
+        dirname(output),
+        `.awslc-consumer.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
+      );
+      try {
+        await Promise.all([
+          cp(join(REPO_ROOT, "src"), join(scratch, "src"), { recursive: true }),
+          cp(join(REPO_ROOT, "settings"), join(scratch, "settings"), {
+            recursive: true,
+          }),
+          cp(
+            join(REPO_ROOT, "server_runtime"),
+            join(scratch, "server_runtime"),
+            { recursive: true },
+          ),
+          mkdir(join(scratch, "consumer"), { recursive: true }),
+        ]);
+        await Promise.all([
+          writeFile(
+            join(scratch, "workspace.blood"),
+            AWSLC_CONSUMER_WORKSPACE,
+            "utf8",
+          ),
+          writeFile(
+            join(scratch, "consumer/package.blood"),
+            AWSLC_CONSUMER_PACKAGE,
+            "utf8",
+          ),
+          writeFile(
+            join(scratch, "consumer/main.blood"),
+            AWSLC_CONSUMER_MAIN,
+            "utf8",
+          ),
+        ]);
+        await mkdir(dirname(output), { recursive: true });
+        await runBloodSubprocess(["pkg", "lock"], scratch);
+        await runBloodSubprocess(
+          ["build", "awslc_consumer.main", "--dev", "-o", temporary],
+          scratch,
+        );
+        await rename(temporary, output);
+      } catch (error) {
+        await rm(temporary, { force: true }).catch(() => {});
+        throw error;
+      } finally {
+        await rm(scratch, { recursive: true, force: true }).catch(() => {});
+      }
+
+      const outputBytes = await readFile(output);
+      const stamp: ProbeStamp = {
+        version: 1,
+        probe: "awslc-consumer",
+        entry: "awslc_consumer.main",
+        output,
+        fingerprint,
+        toolchain,
+        outputSha256: createHash("sha256").update(outputBytes).digest("hex"),
+      };
+      const stampTemporary = join(
+        dirname(stampPath),
+        `.awslc-consumer.stamp-${process.pid}-${randomBytes(6).toString("hex")}`,
+      );
+      await writeFile(
+        stampTemporary,
+        `${JSON.stringify(stamp, null, 2)}\n`,
+        "utf8",
+      );
+      await rename(stampTemporary, stampPath);
+      return output;
+    } finally {
+      await release();
+    }
+  })();
+  cachedAwslcConsumer = pending;
+  try {
+    return await pending;
+  } catch (error) {
+    if (cachedAwslcConsumer === pending) cachedAwslcConsumer = null;
+    throw error;
+  }
 }
 
 export async function ensureAllProbes(): Promise<Record<ProbeName, string>> {

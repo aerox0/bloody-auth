@@ -6,6 +6,8 @@ import { pin, validatePin } from "./reference.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
+export type InventoryStatus = "uncovered" | "covered" | "withheld";
+
 export type InventoryRow = {
   feature: string;
   operation: string;
@@ -18,7 +20,7 @@ export type InventoryRow = {
   activation: string;
   schema: Record<string, string>;
   publicErrors: string[];
-  status: "uncovered" | "covered";
+  status: InventoryStatus;
 };
 
 export type Inventory = {
@@ -3257,22 +3259,21 @@ type CoverageMatrixRow = {
   method: string;
   path: string;
   mode: string;
-  status: "uncovered" | "covered";
+  status: InventoryStatus;
 };
 
 type CoverageMatrix = { rows: CoverageMatrixRow[] };
 
-let coverageStatusesPromise: Promise<Map<string, "uncovered" | "covered">> | null =
-  null;
+let coverageStatusesPromise: Promise<Map<string, InventoryStatus>> | null = null;
 
-function loadCoverageStatuses(): Promise<Map<string, "uncovered" | "covered">> {
+function loadCoverageStatuses(): Promise<Map<string, InventoryStatus>> {
   coverageStatusesPromise ??= (async () => {
     const text = await readFile(
       join(COMPAT_ROOT, "contracts/coverage-matrix.json"),
       "utf8",
     );
     const matrix = JSON.parse(text) as CoverageMatrix;
-    const statuses = new Map<string, "uncovered" | "covered">();
+    const statuses = new Map<string, InventoryStatus>();
     for (const row of matrix.rows) {
       statuses.set(
         [

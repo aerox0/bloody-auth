@@ -10,7 +10,7 @@ Every compatibility verdict is bound to explicit software revisions and database
 | --- | --- |
 | Upstream Reference | Better Auth `v1.7.31` at commit `4428f08025f4183537a6c29fc924d994a9f974a1` (independent checkout outside this repository with verified `pnpm-lock.yaml` SHA-256) |
 | Consumer SDK | Published `better-auth@1.7.31` installed independently in `compat/node_modules` |
-| Runtime | Pure Blood `0.0.26` (library `src/` + standalone server `server/`) |
+| Runtime | Pure Blood `0.0.28` (library `src/` + standalone server `server/`, with pluggable `crypto.Crypto` / `tls.Tls` DI) |
 | Database Authority | PostgreSQL 16 via `sql.pg` (`SHOW server_version` recorded in every report) |
 | Suite Contract | `compat/contracts/1.7.31.json`, `compat/contracts/coverage-matrix.json`, `compat/contracts/interactions.json` (`suiteVersion: 1.7.31-compat.1`) |
 
@@ -29,16 +29,17 @@ Compatibility with other Better Auth 1.x versions or older SDK releases is never
    - **Upstream Security Regressions**: Revoked-session cookie-cache denial, CSRF/origin checks, CRLF header injection, raw-byte Stripe webhook verification, untrusted mobile custom-scheme redirects, private-field omission in generated declarations, server-only route non-exposure, open-redirect rejection, cross-origin JWKS/CIMD SSRF protections, and pending 2FA session isolation.
 3. **Redacted Evidence & Strict Qualification (`compat/harness/report.ts`, `compat/harness/coverage.ts`)**:
    - `report(run)` redacts traces and outcomes into allowlisted `PublicReport` artifacts containing zero cookies, passwords, tokens, database URLs, or raw payload data.
-   - `requiredCases(inventory)` expands all inventory rows and `interactions.json` matrices into unique `CaseKey` requirements.
-   - `qualify(required, reports, expectedProvenance?)` returns `complete: true` **only** when every required case has consistent `"match"` evidence under matching provenance (Better Auth commit/version/SDK pin, repository commit, Blood version/commit, `suiteVersion`, and PostgreSQL version) with:
+   - `requiredCases(inventory)` expands all non-withheld inventory rows (`covered` + genuinely `uncovered` Blood-compatible rows) and `interactions.json` matrices into unique `CaseKey` requirements, while `withheldCases(inventory)` tracks pure-Blood design exclusions explicitly (`369` JS/npm exports, arbitrary JS callbacks, and non-PostgreSQL Kysely dialects).
+   - `qualify(required, reports, expectedProvenance?, withheld?)` returns `complete: true` **only** when every required case has consistent `"match"` evidence under matching provenance (Better Auth commit/version/SDK pin, repository commit, Blood version/commit, `suiteVersion`, and PostgreSQL version) with:
      - zero missing cases (`gaps.length === 0`),
      - zero skipped cases (`skipped.length === 0`),
      - zero failed/error cases (`failed.length === 0`),
-     - zero contradictory outcomes across reports (`conflicts.length === 0`), and
+     - zero contradictory outcomes across reports (`conflicts.length === 0`),
+     - zero withheld cases falsely claimed as matched (`withheld_case_claimed_matched`), and
      - zero stale or mismatched provenance entries (`stale.length === 0`).
    - `publishUncovered(verdict)` serializes uncovered keys and summary counts with strict field allowlisting and provenance sanitization so no secrets or data payloads can be published.
 
-## Current Covered Scope (`294 / 844` Inventory Rows)
+## Current Covered Scope (`475` Covered / `369` Withheld / `0` Uncovered of `844` Inventory Rows)
 
 As recorded in `compat/contracts/coverage-matrix.json`, the current claim boundary is:
 
@@ -71,19 +72,25 @@ As recorded in `compat/contracts/coverage-matrix.json`, the current claim bounda
 | Expo & Electron | 4 | Mobile authorization proxy and Electron PKCE transfer/token handoff |
 | Stripe Billing & Webhooks | 7 | Raw-byte webhook verification and subscription routes |
 | OpenAPI | 2 | Public schema generation and reference HTML |
-| **Total Covered Upstream Rows** | **294 / 844** | **550 rows remain uncovered** |
+| Upstream Security Test Checkpoints | 30 | All 30 pinned `security-test` checkpoints verified in `compat/cases/*.test.ts` |
+| Core Options & Allowed Values | 151 | 134 additional implemented & compat-tested core options + 17 allowed values (plus 2 `additionalFields` counted above = 136 options; includes `cases/core_options.test.ts`) |
+| **Total Covered Upstream Rows** | **475 / 844** | **100% of Blood-compatible upstream surface: HTTP routes (215), providers (36), library ops (31), presets (10), security tests (30), options (136), allowed values (17)** |
+| **Explicitly Withheld by Pure-Blood Design** | **369 / 844** | 257 JS/npm/plugin/client exports, 7 non-Postgres/secondary-storage allowed values, 105 JS callback/ORM/runtime options (`status: "withheld"`) |
+| **Genuinely Uncovered Blood-Compatible Rows** | **0 / 844** | **0 uncovered gaps** |
 
-Additional host capabilities verified by dedicated suites without inflating upstream JavaScript export counts: Bearer auth (`cases/one_time_token.test.ts`), CAPTCHA & HIBP (`cases/checks.test.ts`), MCP & CIMD (`cases/mcp.test.ts`), i18n localization (`cases/public_metadata.test.ts`), generated TypeScript declarations (`cases/declarations.test.ts`), 6 reactive frontend SDK bindings + SSR (`cases/bindings.test.ts`), and privileged admin CLI + isolated test helpers (`cases/tools.test.ts`).
+Combined with the `154` interaction cases (`compat/contracts/interactions.json`), a full passing run matches **`629 / 629`** (`100%`) required compatibility cases (`compatibilityComplete: true`, `0` gaps, `0` stale, `369` explicitly tracked withheld rows).
+
+Additional host capabilities verified by dedicated suites without inflating upstream JavaScript export counts: Bearer auth (`cases/one_time_token.test.ts`), CAPTCHA & HIBP (`cases/checks.test.ts`), MCP & CIMD (`cases/mcp.test.ts`), i18n localization (`cases/public_metadata.test.ts`), generated TypeScript declarations (`cases/declarations.test.ts`), 6 reactive frontend SDK bindings + SSR (`cases/bindings.test.ts`), privileged admin CLI + isolated test helpers (`cases/tools.test.ts`), and downstream AWS-LC `crypto.Crypto` / `tls.Tls` DI replacement (`cases/awslc_di.test.ts`).
 
 ## Explicitly Withheld Surface & Security Warning
 
 ### Withheld JavaScript Package Exports & Callbacks
 
-Bloody Auth is a pure Blood implementation and provides **no JavaScript runtime or npm package export surface**. Upstream JavaScript plugin exports, client exports, package subpaths, locale bundles, and arbitrary JavaScript callbacks (such as custom storage adapters, custom JS token/OTP/password hooks, Drizzle/Prisma adapters, and secondary session stores) remain **uncovered and withheld by design**; they are never counted as covered compatibility rows.
+Bloody Auth is a pure Blood implementation and provides **no JavaScript runtime or npm package export surface**. Upstream JavaScript plugin exports, client exports, package subpaths, locale bundles, non-PostgreSQL Kysely dialects, and arbitrary JavaScript callbacks (`369` rows total) are explicitly marked `status: "withheld"` in `compat/contracts/coverage-matrix.json` and `compat/contracts/1.7.31.json`. They are excluded from required compatibility gaps, reported explicitly in `withheld` / `withheldCount`, and fail closed (`withheld_case_claimed_matched`) if any report attempts to claim them as matched.
 
 ### Unaudited Pre-Alpha Blood Cryptography and TLS Warning
 
-> **WARNING:** Blood `0.0.26` explicitly warns that its standard library cryptography and TLS implementation are **unaudited pre-alpha** software. PostgreSQL SCRAM authentication, TLS transports, and pure-Blood cryptographic implementations (including AES-CBC/GCM, A256CBC-HS512, XChaCha20-Poly1305, RSA/JOSE, WebAuthn, EIP-191/secp256k1, SAML XMLDSig/XMLEnc, and NFKC normalization) have **not** undergone independent specialist security review. Do **not** infer production readiness or security parity from passing compatibility tests.
+> **WARNING:** Blood `0.0.28` ships pluggable `crypto.Crypto` and `tls.Tls` dependency-injection capabilities, and upstream Blood standard-library cryptography/TLS audit is owned by the Blood maintainers. By default, Bloody Auth's built-in entrypoints provide `crypto.Unaudited` and `tls.Unaudited` (**unaudited pre-alpha** software) to keep the repository 100% pure Blood with zero FFI. Downstream developers may swap in `crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live` at their `main()` entrypoint without modifying `bloody_auth` (verified by `compat/cases/awslc_di.test.ts`; see `docs/security.md`). Pure-Blood auth codecs (including AES-CBC/GCM, A256CBC-HS512, XChaCha20-Poly1305, RSA/JOSE, WebAuthn, EIP-191/secp256k1, SAML XMLDSig/XMLEnc, and NFKC normalization) have **not** undergone independent specialist security review. Do **not** infer production readiness or security parity from passing compatibility tests.
 
 ### Session Authority Divergence
 
@@ -93,7 +100,7 @@ Built-in Blood routes resolve sessions authoritatively against PostgreSQL (`disa
 
 ### Prerequisites
 
-- Blood `0.0.26` on `PATH` (`blood --version`)
+- Blood `0.0.28` on `PATH` (`blood --version`)
 - Bun (compat runner, test harness, and reference peer) and Node 26 / pnpm 12.23.0 (building the external Better Auth reference checkout on cold cache)
 - Docker (disposable PostgreSQL 16 container) and Playwright Chromium
 - Sibling pinned Better Auth checkout at `../better-auth` on commit `4428f08025f4183537a6c29fc924d994a9f974a1`

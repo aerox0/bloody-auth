@@ -110,15 +110,17 @@ function databaseOption(
   pool: Pool,
   schema: string,
   cloneRequire: ReturnType<typeof createRequire>,
+  casing?: "camel" | "snake",
 ): unknown {
-  if (schema === "public") return pool;
+  if (schema === "public" && casing === undefined) return pool;
   const { PostgresDialect } = cloneRequire("kysely") as {
     PostgresDialect: new (config: { pool: Pool }) => unknown;
   };
   return {
     dialect: new PostgresDialect({ pool }),
     type: "postgres",
-    schemaName: schema,
+    ...(schema !== "public" ? { schemaName: schema } : {}),
+    ...(casing !== undefined ? { casing } : {}),
   };
 }
 
@@ -4273,7 +4275,7 @@ export async function migrateReference(
       const config = referenceProfile(profile);
       const options = referenceAuthOptions(
         config,
-        databaseOption(pool, config.schema, cloneRequire),
+        databaseOption(pool, config.schema, cloneRequire, config.databaseCasing),
       );
       if (config.anonymous !== undefined) {
         const factory = await loadReferenceAnonymousFactory(cloneRequire);
@@ -11253,6 +11255,7 @@ async function runReferenceWorker(): Promise<void> {
             pool,
             workerConfig.profile.schema,
             cloneRequire,
+            workerConfig.profile.databaseCasing,
           );
           const options = applyReferenceOptionFixtures(
             referenceAuthOptions(workerConfig.profile, database),
