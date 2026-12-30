@@ -1338,12 +1338,12 @@ describe("social configuration validation", () => {
           unset: "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_SECRET",
         },
         {
-          label: "microsoft-private-key-jwt",
+          label: "microsoft-private-key-jwt-missing-key",
           toml: `${base}${providerTable("microsoft", [
             'client_id_env = "BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID"',
             'token_endpoint_auth = "private_key_jwt"',
           ])}`,
-          code: "unknown_config_key",
+          code: "invalid_config",
           env: { BLOOD_TEST_SOCIAL_STARTUP_CLIENT_ID: "synthetic-startup-client-id" },
         },
         {

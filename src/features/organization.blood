@@ -3337,6 +3337,11 @@ priv fn org_list_organizations_inner(call: Call, session_ctx: SessionContext) ->
     OrganizationServices,
 } fails { AuthError } {
     let config: Config = call.config.clone()
+    if config.database_joins {
+        let items: Vec<str> =
+            org_list_organizations_json_joined_for_user(config, session_ctx.user.id.clone())?
+        return org_json_text_reply(200u16, org_array_json(items))
+    }
     let rows: Vec<OrganizationRow> = org_list_organizations_for_user(config.clone(), session_ctx.user.id.clone())?
     let items: Vec<str> = Vec.new<str>()
     for row in rows {
@@ -4626,7 +4631,11 @@ priv fn org_list_members_inner(call: Call, session_ctx: SessionContext) -> Reply
         .Some(_) => (),
         .None => fail org_auth_error(403u16, "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone(), org_code_message("YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION".clone())),
     }
-    let all_views: Vec<MemberView> = org_list_member_views(config.clone(), organization_id.clone())?
+    let all_views: Vec<MemberView> = if config.database_joins {
+        org_list_member_views_joined(config.clone(), organization_id.clone())?
+    } else {
+        org_list_member_views(config.clone(), organization_id.clone())?
+    }
     let filter_field: Option<str> = org_nonempty(org_query_string(call.clone(), "filterField".clone()))
     let filter_value: Option<std.json.Value> = org_query_value(call.clone(), "filterValue".clone())
     let rows: Vec<MemberView> = Vec.new<MemberView>()
@@ -4709,21 +4718,31 @@ priv fn org_list_members_inner(call: Call, session_ctx: SessionContext) -> Reply
         }
         mut_idx += 1u64
     }
-    let users: Vec<User> = org_find_users_by_ids(config.clone(), user_ids)?
     let members_json: Vec<str> = Vec.new<str>()
-    for view in selected {
-        let payload: str = view.json.clone()
-        let found: Option<User> = Option.None
-        for user in users.clone() {
-            if user.id == view.row.user_id {
-                found = Option.Some(user.clone())
+    if config.database_joins {
+        for view in selected {
+            let payload: str = match view.user_json.clone() {
+                .Some(user_json) => org_merge_user_into_member(view.json.clone(), user_json),
+                .None => view.json.clone(),
             }
+            members_json.push(payload)
         }
-        match found {
-            .Some(user) => payload = org_merge_user_into_member(payload, org_member_user_json(user)),
-            .None => (),
+    } else {
+        let users: Vec<User> = org_find_users_by_ids(config.clone(), user_ids)?
+        for view in selected {
+            let payload: str = view.json.clone()
+            let found: Option<User> = Option.None
+            for user in users.clone() {
+                if user.id == view.row.user_id {
+                    found = Option.Some(user.clone())
+                }
+            }
+            match found {
+                .Some(user) => payload = org_merge_user_into_member(payload, org_member_user_json(user)),
+                .None => (),
+            }
+            members_json.push(payload)
         }
-        members_json.push(payload)
     }
     let body: str = "{\"members\":${org_array_json(members_json)},\"total\":${std.text.show(total.to_i64())}}".clone()
     org_json_text_reply(200u16, body)

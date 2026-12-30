@@ -20,7 +20,11 @@ import { fileURLToPath } from "node:url";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = resolve(COMPAT_ROOT, "..");
-const BUILD_TIMEOUT_MS = 600_000;
+const PARSED_BUILD_TIMEOUT_MS = Number(process.env.BLOOD_BUILD_TIMEOUT_MS);
+const BUILD_TIMEOUT_MS =
+  Number.isFinite(PARSED_BUILD_TIMEOUT_MS) && PARSED_BUILD_TIMEOUT_MS > 0
+    ? PARSED_BUILD_TIMEOUT_MS
+    : 1_200_000;
 const LOCK_TIMEOUT_MS = 600_000;
 const STALE_LOCK_MS = 600_000;
 

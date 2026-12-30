@@ -444,6 +444,174 @@ pub fn find_session_by_token_with_config(
     read_session_result(result)?
 }
 
+@derive(sql.Row)
+priv struct JoinedSessionUserRow {
+    @sql.Row(column: "session_id") pub session_id: str,
+    @sql.Row(column: "session_expires_at") pub session_expires_at: str,
+    @sql.Row(column: "session_token") pub session_token: str,
+    @sql.Row(column: "session_created_at") pub session_created_at: str,
+    @sql.Row(column: "session_updated_at") pub session_updated_at: str,
+    @sql.Row(column: "session_ip_address") pub session_ip_address: Option<str>,
+    @sql.Row(column: "session_user_agent") pub session_user_agent: Option<str>,
+    @sql.Row(column: "session_user_id") pub session_user_id: str,
+    @sql.Row(column: "session_extra_json") pub session_extra_json: Option<str>,
+    @sql.Row(column: "user_id") pub user_id: Option<str>,
+    @sql.Row(column: "user_name") pub user_name: Option<str>,
+    @sql.Row(column: "user_email") pub user_email: Option<str>,
+    @sql.Row(column: "user_email_verified") pub user_email_verified: Option<bool>,
+    @sql.Row(column: "user_image") pub user_image: Option<str>,
+    @sql.Row(column: "user_created_at") pub user_created_at: Option<str>,
+    @sql.Row(column: "user_updated_at") pub user_updated_at: Option<str>,
+    @sql.Row(column: "user_extra_json") pub user_extra_json: Option<str>,
+    @sql.Row(column: "user_all_extra_json") pub user_all_extra_json: Option<str>,
+}
+
+/// Result of a single-query `session LEFT JOIN user` lookup (used when
+/// `config.database_joins` is enabled). Includes inline projected additional
+/// fields so `get-session` and authenticated middleware avoid extra DB reads.
+pub struct JoinedSessionLookup {
+    pub session: Session,
+    pub user: Option<User>,
+    pub user_loaded: bool,
+    pub session_extra_json: Option<str>,
+    pub user_extra_json: Option<str>,
+    pub user_all_extra_json: Option<str>,
+}
+
+pub fn find_session_and_user_joined_with_config(
+    config: Config,
+    token: str,
+) -> Option<JoinedSessionLookup> needs { sql.Db, SecondaryStorage } fails { AuthError } {
+    if secondary_storage_active(config.clone()) {
+        match secondary_find_session(token.clone())? {
+            .Some(found) => return .Some(JoinedSessionLookup {
+                session: found,
+                user: .None,
+                user_loaded: false,
+                session_extra_json: .None,
+                user_extra_json: .None,
+                user_all_extra_json: .None,
+            }),
+            .None => {
+                if !config.secondary_storage.store_session_in_database
+                    || config.secondary_storage.preserve_session_in_database
+                {
+                    return .None
+                }
+            },
+        }
+    }
+    let session_table: str = qualified_table(config.clone(), "session".clone())
+    let user_table: str = qualified_table(config.clone(), "user".clone())
+    let token_col: str = match model_column(config.clone(), "session".clone(), "token".clone()) {
+        .Some(value) => value,
+        .None => "token".clone(),
+    }
+    let session_user_col: str = match model_column(config.clone(), "session".clone(), "userId".clone()) {
+        .Some(value) => value,
+        .None => "userId".clone(),
+    }
+    let user_id_col: str = match model_column(config.clone(), "user".clone(), "id".clone()) {
+        .Some(value) => value,
+        .None => "id".clone(),
+    }
+    let null_text: str = if db_is_sqlite() { "NULL".clone() } else { "NULL::text".clone() }
+    let session_extra_expr: str = match sql_aliased_row_json_expr(
+        config.clone(),
+        "session".clone(),
+        "s".clone(),
+        true,
+        true,
+        .None,
+    ) {
+        .Some(expr) => expr,
+        .None => null_text.clone(),
+    }
+    let user_extra_expr: str = match sql_aliased_row_json_expr(
+        config.clone(),
+        "user".clone(),
+        "u".clone(),
+        true,
+        true,
+        .Some(user_id_col.clone()),
+    ) {
+        .Some(expr) => expr,
+        .None => null_text.clone(),
+    }
+    let user_all_extra_expr: str = if config.features.admin && config.admin.enabled {
+        match sql_aliased_row_json_expr(
+            config.clone(),
+            "user".clone(),
+            "u".clone(),
+            true,
+            false,
+            .Some(user_id_col.clone()),
+        ) {
+            .Some(expr) => expr,
+            .None => null_text.clone(),
+        }
+    } else {
+        null_text.clone()
+    }
+    let s_id: str = aliased_column_expr(config.clone(), "session".clone(), "id".clone(), "s".clone())
+    let s_exp: str = aliased_column_expr(config.clone(), "session".clone(), "expiresAt".clone(), "s".clone())
+    let s_tok: str = aliased_column_expr(config.clone(), "session".clone(), "token".clone(), "s".clone())
+    let s_cre: str = aliased_column_expr(config.clone(), "session".clone(), "createdAt".clone(), "s".clone())
+    let s_upd: str = aliased_column_expr(config.clone(), "session".clone(), "updatedAt".clone(), "s".clone())
+    let s_ip: str = aliased_column_expr(config.clone(), "session".clone(), "ipAddress".clone(), "s".clone())
+    let s_ua: str = aliased_column_expr(config.clone(), "session".clone(), "userAgent".clone(), "s".clone())
+    let s_uid: str = aliased_column_expr(config.clone(), "session".clone(), "userId".clone(), "s".clone())
+    let u_id: str = aliased_column_expr(config.clone(), "user".clone(), "id".clone(), "u".clone())
+    let u_name: str = aliased_column_expr(config.clone(), "user".clone(), "name".clone(), "u".clone())
+    let u_email: str = aliased_column_expr(config.clone(), "user".clone(), "email".clone(), "u".clone())
+    let u_ver: str = aliased_column_expr(config.clone(), "user".clone(), "emailVerified".clone(), "u".clone())
+    let u_img: str = aliased_column_expr(config.clone(), "user".clone(), "image".clone(), "u".clone())
+    let u_cre: str = aliased_column_expr(config.clone(), "user".clone(), "createdAt".clone(), "u".clone())
+    let u_upd: str = aliased_column_expr(config.clone(), "user".clone(), "updatedAt".clone(), "u".clone())
+    let statement: str =
+        "SELECT ${s_id} AS session_id, ${s_exp} AS session_expires_at, ${s_tok} AS session_token, ${s_cre} AS session_created_at, ${s_upd} AS session_updated_at, ${s_ip} AS session_ip_address, ${s_ua} AS session_user_agent, ${s_uid} AS session_user_id, ${session_extra_expr} AS session_extra_json, ${u_id} AS user_id, ${u_name} AS user_name, ${u_email} AS user_email, ${u_ver} AS user_email_verified, ${u_img} AS user_image, ${u_cre} AS user_created_at, ${u_upd} AS user_updated_at, ${user_extra_expr} AS user_extra_json, ${user_all_extra_expr} AS user_all_extra_json FROM ${session_table} s LEFT JOIN ${user_table} u ON s.${quote_ident(session_user_col)} = u.${quote_ident(user_id_col)} WHERE s.${quote_ident(token_col)} = ? LIMIT 1"
+    let result: Result<Option<JoinedSessionUserRow>, sql.Error> = try {
+        Result.Ok(sql.query_opt<JoinedSessionUserRow>(statement, [sql.text(token.clone())])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let row: JoinedSessionUserRow = match result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return .None,
+        .Err(err) => fail storage_error_for(err, .Session),
+    }
+    let session: Session = Session {
+        id: row.session_id,
+        expires_at: row.session_expires_at,
+        token: row.session_token,
+        created_at: row.session_created_at,
+        updated_at: row.session_updated_at,
+        ip_address: row.session_ip_address,
+        user_agent: row.session_user_agent,
+        user_id: row.session_user_id,
+    }
+    let user: Option<User> = match row.user_id {
+        .Some(uid) => .Some(User {
+            id: uid,
+            name: row.user_name ?? "".clone(),
+            email: row.user_email ?? "".clone(),
+            email_verified: row.user_email_verified ?? false,
+            image: row.user_image,
+            created_at: row.user_created_at ?? "".clone(),
+            updated_at: row.user_updated_at ?? "".clone(),
+        }),
+        .None => .None,
+    }
+    .Some(JoinedSessionLookup {
+        session: session,
+        user: user,
+        user_loaded: true,
+        session_extra_json: row.session_extra_json,
+        user_extra_json: row.user_extra_json,
+        user_all_extra_json: row.user_all_extra_json,
+    })
+}
+
 /// Exact lookup of one session row by its primary identifier using the
 /// default configuration. Used only by trusted direct context resolution.
 pub fn find_session_by_id(session_id: str) -> Option<Session> needs { sql.Db } fails { AuthError } {

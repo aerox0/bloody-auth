@@ -148,3 +148,92 @@ test "background_tasks_inline_scoped_overflow_and_defer_drain" {
     assert recorded[3u64].status == "overflow_inline"
     assert recorded[7u64].status == "drained_on_exit"
 }
+
+test "auth_telemetry_respects_enabled_debug_dnt_and_redacts_payload" {
+    // Endpoint validation enforces HTTPS & rejects credentials/control chars
+    assert telemetry_endpoint_valid("".clone(), false)
+    assert telemetry_endpoint_valid("https://telemetry.better-auth.com/v1/events".clone(), false)
+    assert !telemetry_endpoint_valid("http://telemetry.example.test/events".clone(), false)
+    assert telemetry_endpoint_valid("http://127.0.0.1:4444/events".clone(), true)
+    assert !telemetry_endpoint_valid("https://user:secret@telemetry.example.test/events".clone(), false)
+    assert !telemetry_endpoint_valid("https://telemetry.example.test/\r\nX-Bad: 1".clone(), false)
+
+    // Activation matrix: DNT overrides enabled, test env suppresses unless skip_test_check
+    let enabled_cfg: TelemetrySettings = TelemetrySettings {
+        enabled: true,
+        debug: false,
+        endpoint: "".clone(),
+        skip_test_check: false,
+        allow_insecure_endpoint: false,
+    }
+    assert telemetry_is_active(enabled_cfg.clone(), Option.None, false, false)
+    assert !telemetry_is_active(enabled_cfg.clone(), Option.None, true, false)
+    assert !telemetry_is_active(enabled_cfg.clone(), Option.None, false, true)
+    let skip_test_cfg: TelemetrySettings = TelemetrySettings {
+        skip_test_check: true,
+        ..enabled_cfg
+    }
+    assert telemetry_is_active(skip_test_cfg, Option.None, false, true)
+
+    // Project ID is deterministic one-way SHA-256 base64 (never leaks origin)
+    let pid1: str = telemetry_project_id("https://auth.secret-tenant.example".clone(), "MyApp".clone())
+    let pid2: str = telemetry_project_id("https://auth.secret-tenant.example".clone(), "MyApp".clone())
+    assert pid1 == pid2
+    assert !pid1.contains("secret-tenant".clone())
+    assert pid1.len == 44u64
+
+    // Init payload contains runtime/database/config flags only (zero secrets/origins)
+    let mut_cfg: Config = Config.default()
+    mut_cfg.origin = "https://private-origin.internal".clone()
+    mut_cfg.authority = Authority.sqlite()
+    mut_cfg.features.passkey = true
+    mut_cfg.features.sso = true
+    let init_json: str = telemetry_build_init_payload_json(mut_cfg)
+    assert init_json.contains("\"name\":\"blood\"".clone())
+    assert init_json.contains("\"name\":\"sqlite\"".clone())
+    assert init_json.contains("\"passkey\":true".clone())
+    assert init_json.contains("\"sso\":true".clone())
+    assert !init_json.contains("private-origin".clone())
+
+    // Memory + debug logs redacted event via AuthLogger and records in sink
+    let log_sink: std.sync.Shared<std.sync.Mutex<Vec<LogRecord>>> =
+        std.sync.Shared.new_mutex<Vec<LogRecord>>(Vec.new<LogRecord>())
+    let tel_sink: std.sync.Shared<std.sync.Mutex<Vec<TelemetryEvent>>> =
+        std.sync.Shared.new_mutex<Vec<TelemetryEvent>>(Vec.new<TelemetryEvent>())
+    let log_cfg: LoggerSettings = LoggerSettings {
+        disabled: false,
+        level: .Info,
+        disable_colors: true,
+    }
+    let tel_cfg: TelemetrySettings = TelemetrySettings {
+        enabled: true,
+        debug: true,
+        endpoint: "".clone(),
+        skip_test_check: true,
+        allow_insecure_endpoint: false,
+    }
+    provide {
+        AuthLogger.Memory(log_cfg, log_sink),
+        AuthTelemetry.Memory(tel_cfg, pid1.clone(), tel_sink),
+    } {
+        assert AuthTelemetry.is_enabled()
+        assert AuthTelemetry.publish("init".clone(), init_json.clone())
+    }
+    let recorded_events: Vec<TelemetryEvent> =
+        std.sync.Shared.with_mutex<Vec<TelemetryEvent>, Vec<TelemetryEvent>>(
+            tel_sink,
+            |mut rows: Vec<TelemetryEvent>| -> Vec<TelemetryEvent> { rows.clone() },
+        )
+    let recorded_logs: Vec<LogRecord> =
+        std.sync.Shared.with_mutex<Vec<LogRecord>, Vec<LogRecord>>(
+            log_sink,
+            |mut rows: Vec<LogRecord>| -> Vec<LogRecord> { rows.clone() },
+        )
+    std.sync.Shared.release_mutex<Vec<TelemetryEvent>>(move tel_sink)
+    std.sync.Shared.release_mutex<Vec<LogRecord>>(move log_sink)
+    assert recorded_events.len() == 1u64
+    assert recorded_events[0u64].event_type == "init"
+    assert recorded_events[0u64].anonymous_id == pid1
+    assert recorded_logs.len() == 1u64
+    assert recorded_logs[0u64].category == "telemetry"
+}

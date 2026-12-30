@@ -508,6 +508,10 @@ pub struct OAuthProviderConfig {
     pub disable_profile_photo: bool,
     pub profile_photo_size: Option<u64>,
     pub token_endpoint_auth: Option<str>,
+    pub client_assertion_private_key_jwk: Option<str> = Option.None,
+    pub client_assertion_kid: Option<str> = Option.None,
+    pub client_assertion_algorithm: Option<str> = Option.None,
+    pub client_assertion_expires_in: u64 = 120u64,
     pub permissions: Option<str>,
     pub disable_id_token_sign_in: bool,
 }
@@ -916,6 +920,7 @@ pub struct GenericOAuthProviderConfig {
     pub client_assertion_static: Option<str>,
     pub client_assertion_private_key_jwk: Option<str>,
     pub client_assertion_kid: Option<str>,
+    pub client_assertion_algorithm: Option<str> = Option.None,
     pub get_token: Option<GenericOAuthTokenFixture>,
     pub get_user_info: Option<GenericOAuthUserInfoFixture>,
     pub map_profile_to_user: Option<GenericOAuthMapFixture>,
@@ -1553,6 +1558,12 @@ pub struct SiweEnsRecord {
 /// `verifyMessage` callbacks map to a declarative nonce generator and the pure
 /// Blood EIP-191/secp256k1 verifier; `ensLookup` maps to typed records.
 @derive(Eq)
+pub struct SiweRpcEndpoint {
+    pub chain_id: u64,
+    pub url: str,
+}
+
+@derive(Eq)
 pub struct SiweSettings {
     pub enabled: bool,
     pub domain: str,
@@ -1561,6 +1572,9 @@ pub struct SiweSettings {
     pub nonce_kind: ValueGeneratorKind,
     pub nonce_value: str,
     pub ens_records: Vec<SiweEnsRecord>,
+    pub eip1271_rpc_url: Option<str> = Option.None,
+    pub eip1271_rpc_urls: Vec<SiweRpcEndpoint> = Vec.new<SiweRpcEndpoint>(),
+    pub eip1271_allow_insecure_rpc: bool = false,
 }
 
 pub fn SiweSettings.default() -> SiweSettings {
@@ -1572,6 +1586,9 @@ pub fn SiweSettings.default() -> SiweSettings {
         nonce_kind: .Default,
         nonce_value: "".clone(),
         ens_records: Vec.new<SiweEnsRecord>(),
+        eip1271_rpc_url: Option.None,
+        eip1271_rpc_urls: Vec.new<SiweRpcEndpoint>(),
+        eip1271_allow_insecure_rpc: false,
     }
 }
 
@@ -1720,6 +1737,11 @@ pub struct DefaultSsoProvider {
     pub pkce: Option<bool>,
     pub scopes: Option<Vec<str>>,
     pub override_user_info: Option<bool>,
+    pub private_key_jwk: Option<str> = Option.None,
+    pub private_key_id: Option<str> = Option.None,
+    pub private_key_algorithm: Option<str> = Option.None,
+    pub mapping_json: Option<str> = Option.None,
+    pub saml_config_json: Option<str> = Option.None,
 }
 
 /// Matched SSO options. Secrets stay in provider configuration rows and are
@@ -1912,6 +1934,12 @@ pub struct OAuthProviderInitialAccessToken {
 
 /// Typed declarative form of one configured `oauthProvider.resources` entry.
 @derive(Eq)
+pub struct OAuthScopeExpiration {
+    pub scope: str,
+    pub expires_in_seconds: u64,
+}
+
+@derive(Eq)
 pub struct OAuthProviderResourceInput {
     pub identifier: str,
     pub name: Option<str>,
@@ -1969,6 +1997,7 @@ pub struct OAuthProviderSettings {
     pub code_expires_in_seconds: u64,
     pub access_token_expires_in_seconds: u64,
     pub m2m_access_token_expires_in_seconds: u64,
+    pub scope_expirations: Vec<OAuthScopeExpiration> = Vec.new<OAuthScopeExpiration>(),
     pub id_token_expires_in_seconds: u64,
     pub refresh_token_expires_in_seconds: u64,
     pub refresh_token_reuse_interval_seconds: u64,
@@ -2047,6 +2076,7 @@ pub fn OAuthProviderSettings.default() -> OAuthProviderSettings {
         code_expires_in_seconds: 600u64,
         access_token_expires_in_seconds: 3600u64,
         m2m_access_token_expires_in_seconds: 3600u64,
+        scope_expirations: Vec.new<OAuthScopeExpiration>(),
         id_token_expires_in_seconds: 36000u64,
         refresh_token_expires_in_seconds: 2592000u64,
         refresh_token_reuse_interval_seconds: 0u64,
@@ -4836,6 +4866,7 @@ pub struct Config {
     pub disabled_paths: Vec<str> = Vec.new<str>(),
     pub skip_trailing_slashes: bool = false,
     pub default_find_many_limit: u64 = 100u64,
+    pub database_joins: bool = false,
     pub cross_sub_domain_additional_cookies: Vec<str> = Vec.new<str>(),
     pub database_casing: str = "camel",
     pub base_url_allowed_hosts: Vec<str> = Vec.new<str>(),
@@ -4844,6 +4875,7 @@ pub struct Config {
     pub secondary_storage: SecondaryStorageSettings = SecondaryStorageSettings.default(),
     pub logger: LoggerSettings = LoggerSettings.default(),
     pub background_tasks: BackgroundTaskSettings = BackgroundTaskSettings.default(),
+    pub telemetry: TelemetrySettings = TelemetrySettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -5687,6 +5719,7 @@ priv fn valid_oauth_provider_config(provider: OAuthProviderConfig) -> bool {
         }
     }
     let secretless_allowed: bool = oauth_provider_allows_secretless(provider.id.clone())
+        || provider.token_endpoint_auth == Option.Some("private_key_jwt".clone())
     if provider.client_secret.is_empty() {
         if !secretless_allowed {
             return false
@@ -5915,22 +5948,47 @@ priv fn valid_oauth_provider_config(provider: OAuthProviderConfig) -> bool {
     }
     match provider.token_endpoint_auth.clone() {
         .Some(value) => {
-            if provider.id != "cloudflare" && provider.id != "vercel" {
-                return false
-            }
-            if value == "none" {
+            if value == "private_key_jwt" {
+                if provider.id != "microsoft" && provider.id != "vercel" {
+                    return false
+                }
                 if !provider.client_secret.is_empty() {
                     return false
                 }
-            } else if value == "client_secret_basic" || value == "client_secret_post" {
-                if provider.client_secret.is_empty() {
+                let jwk: str = match provider.client_assertion_private_key_jwk.clone() {
+                    .Some(raw) => raw,
+                    .None => return false,
+                }
+                if !oauth_private_key_jwt_validate_jwk(jwk, provider.client_assertion_algorithm.clone()) {
+                    return false
+                }
+                if provider.client_assertion_expires_in == 0u64
+                    || provider.client_assertion_expires_in > OAUTH_CLIENT_ASSERTION_MAX_TTL
+                {
                     return false
                 }
             } else {
+                if provider.id != "cloudflare" && provider.id != "vercel" {
+                    return false
+                }
+                if value == "none" {
+                    if !provider.client_secret.is_empty() {
+                        return false
+                    }
+                } else if value == "client_secret_basic" || value == "client_secret_post" {
+                    if provider.client_secret.is_empty() {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        },
+        .None => {
+            if provider.client_assertion_private_key_jwk is Option.Some { .. } {
                 return false
             }
         },
-        .None => (),
     }
     true
 }
@@ -7925,26 +7983,50 @@ priv fn validate_sso(config: Config) -> () fails { AuthError } {
     for entry in settings.default_sso.clone() {
         if entry.provider_id.is_empty() || entry.domain.is_empty()
             || !valid_oauth_issuer(entry.issuer.clone())
-            || entry.client_id.is_empty()
             || mut_seen_default.contains(entry.provider_id.clone())
         {
             fail invalid_config()
         }
         mut_seen_default.push(entry.provider_id.clone())
-        let secret_ok: bool = match entry.client_secret.clone() {
-            .Some(value) => !value.is_empty(),
-            .None => false,
-        };
-        if !secret_ok {
-            fail invalid_config()
-        }
-        match entry.token_endpoint_authentication.clone() {
-            .Some(method) => if method != "client_secret_basic"
-                && method != "client_secret_post"
-            {
+        match entry.mapping_json.clone() {
+            .Some(raw) => if !valid_json_object_text(raw) {
                 fail invalid_config()
             },
             .None => (),
+        }
+        let is_saml_default: bool = match entry.saml_config_json.clone() {
+            .Some(raw) => {
+                if !valid_json_object_text(raw) {
+                    fail invalid_config()
+                }
+                true
+            },
+            .None => false,
+        }
+        if !is_saml_default {
+            if entry.client_id.is_empty() {
+                fail invalid_config()
+            }
+            let auth_method: str = entry.token_endpoint_authentication.clone() ?? "client_secret_basic".clone()
+            if auth_method == "private_key_jwt" {
+                let jwk: str = match entry.private_key_jwk.clone() {
+                    .Some(raw) => raw,
+                    .None => fail invalid_config(),
+                }
+                if !oauth_private_key_jwt_validate_jwk(jwk, entry.private_key_algorithm.clone()) {
+                    fail invalid_config()
+                }
+            } else if auth_method == "client_secret_basic" || auth_method == "client_secret_post" {
+                let secret_ok: bool = match entry.client_secret.clone() {
+                    .Some(value) => !value.is_empty(),
+                    .None => false,
+                }
+                if !secret_ok {
+                    fail invalid_config()
+                }
+            } else {
+                fail invalid_config()
+            }
         }
         for endpoint in [
             entry.authorization_endpoint.clone(),
@@ -10572,6 +10654,19 @@ priv fn validate_siwe(config: Config) -> () fails { AuthError } {
     if settings.nonce_value.len > 4096u64 {
         fail invalid_config()
     }
+    match settings.eip1271_rpc_url.clone() {
+        .Some(url) => if url.is_empty() || !telemetry_endpoint_valid(url, settings.eip1271_allow_insecure_rpc) {
+            fail invalid_config()
+        },
+        .None => (),
+    }
+    for rpc in settings.eip1271_rpc_urls.clone() {
+        if rpc.chain_id == 0u64 || rpc.url.is_empty()
+            || !telemetry_endpoint_valid(rpc.url, settings.eip1271_allow_insecure_rpc)
+        {
+            fail invalid_config()
+        }
+    }
     let i: u64 = 0u64
     while i < settings.nonce_value.len {
         let b: u8 = settings.nonce_value.byte(i)
@@ -10995,6 +11090,20 @@ priv fn validate_oauth_provider(config: Config) -> () fails { AuthError } {
     if settings.dpop_signing_algorithms.len() == 0u64 {
         fail invalid_config()
     }
+    let mut_scope_exp_seen: Vec<str> = Vec.new<str>()
+    for entry in settings.scope_expirations.clone() {
+        if entry.scope.is_empty()
+            || entry.scope.len > 256u64
+            || !prefix_ascii_printable(entry.scope.clone())
+            || entry.scope.contains(" ".clone())
+            || entry.expires_in_seconds == 0u64
+            || entry.expires_in_seconds > 315_576_000u64
+            || mut_scope_exp_seen.contains(entry.scope.clone())
+        {
+            fail invalid_config()
+        }
+        mut_scope_exp_seen.push(entry.scope.clone())
+    }
     let mut_dpop_algs: Vec<str> = Vec.new<str>()
     for alg in settings.dpop_signing_algorithms.clone() {
         if alg != "EdDSA"
@@ -11306,6 +11415,12 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
     if config.background_tasks.max_pending == 0u64
         || config.background_tasks.max_pending > MAX_BACKGROUND_MAX_PENDING
     {
+        fail invalid_config()
+    }
+    if !telemetry_endpoint_valid(
+        config.telemetry.endpoint.clone(),
+        config.telemetry.allow_insecure_endpoint,
+    ) {
         fail invalid_config()
     }
     validate_request_policy(config.clone())?

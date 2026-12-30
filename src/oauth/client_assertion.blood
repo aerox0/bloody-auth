@@ -1,0 +1,224 @@
+namespace bloody_auth
+
+// Pure-Blood RFC 7523 `private_key_jwt` client assertion signing shared across
+// social providers (Microsoft Entra ID, Vercel), Generic OAuth, and Enterprise
+// SSO OIDC token exchanges.
+//
+// Security invariants:
+// - Strictly rejects symmetric (`HS256`/`HS384`/`HS512`) and `none` algorithms.
+// - Supports all 5 pure-Blood JOSE asymmetric algorithms: RS256, PS256, ES256,
+//   ES512, EdDSA.
+// - Enforces agreement between explicit `algorithm` and JWK-embedded `alg`.
+// - Emits unique per-request `jti`, `iss = sub = client_id`, `aud = token_endpoint`,
+//   `iat = now`, `exp = now + expires_in` (default 120s, bounded 1..600s).
+
+pub const OAUTH_CLIENT_ASSERTION_TYPE: str =
+    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+pub const OAUTH_CLIENT_ASSERTION_DEFAULT_TTL: u64 = 120u64
+pub const OAUTH_CLIENT_ASSERTION_MAX_TTL: u64 = 600u64
+
+pub fn oauth_private_key_jwt_supported_alg(alg: str) -> bool {
+    alg == JOSE_RS256
+        || alg == JOSE_PS256
+        || alg == JOSE_ES256
+        || alg == JOSE_ES512
+        || alg == JOSE_EDDSA
+}
+
+priv fn assertion_json_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    return match values[i].clone() {
+                        .Str { value } => if value.is_empty() { Option.None } else { Option.Some(value) },
+                        _ => Option.None,
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn assertion_invalid_config(message: str) -> AuthError {
+    AuthError.new(
+        .InvalidInput,
+        400u16,
+        "invalid_client_assertion_config".clone(),
+        message,
+    )
+}
+
+/// Resolve and validate the RFC 7523 signing algorithm from explicit config and
+/// JWK `alg` field, rejecting `HS*`, `none`, and mismatched algorithms fail-closed.
+pub fn oauth_private_key_jwt_resolve_alg(
+    private_key_jwk: str,
+    explicit_alg: Option<str>,
+) -> Result<str, AuthError> {
+    if private_key_jwk.trim().is_empty() {
+        return Result.Err(assertion_invalid_config(
+            "private_key_jwt requires privateKeyJwk".clone(),
+        ))
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(private_key_jwk.clone())?
+    } catch {
+        _ => return Result.Err(assertion_invalid_config(
+            "private_key_jwt JWK is not valid JSON".clone(),
+        )),
+    }
+    if !(parsed is .Object { .. }) {
+        return Result.Err(assertion_invalid_config(
+            "private_key_jwt JWK must be a JSON object".clone(),
+        ))
+    }
+    match explicit_alg.clone() {
+        .Some(alg) => if !oauth_private_key_jwt_supported_alg(alg.clone()) {
+            return Result.Err(assertion_invalid_config(
+                "Unsupported private_key_jwt signing algorithm: ${alg}".clone(),
+            ))
+        },
+        .None => (),
+    }
+    let jwk_alg: Option<str> = assertion_json_str(parsed, "alg".clone())
+    match jwk_alg.clone() {
+        .Some(alg) => if !oauth_private_key_jwt_supported_alg(alg.clone()) {
+            return Result.Err(assertion_invalid_config(
+                "Unsupported private_key_jwt JWK algorithm: ${alg}".clone(),
+            ))
+        },
+        .None => (),
+    }
+    match (explicit_alg, jwk_alg) {
+        (.Some(exp_a), .Some(jwk_a)) => {
+            if exp_a != jwk_a {
+                return Result.Err(assertion_invalid_config(
+                    "JWK alg does not match configured algorithm".clone(),
+                ))
+            }
+            Result.Ok(exp_a.clone())
+        },
+        (.Some(exp_a), .None) => Result.Ok(exp_a.clone()),
+        (.None, .Some(jwk_a)) => Result.Ok(jwk_a.clone()),
+        (.None, .None) => Result.Ok(JOSE_RS256.clone()),
+    }
+}
+
+/// Validate JWK private key material compatibility with the resolved algorithm.
+pub fn oauth_private_key_jwt_validate_jwk(
+    private_key_jwk: str,
+    explicit_alg: Option<str>,
+) -> bool {
+    let alg: str = match oauth_private_key_jwt_resolve_alg(private_key_jwk.clone(), explicit_alg) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(private_key_jwk.clone())?
+    } catch {
+        _ => return false,
+    }
+    let kty: str = match assertion_json_str(parsed.clone(), "kty".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let has_d: bool = assertion_json_str(parsed.clone(), "d".clone()) is Option.Some { .. }
+    if !has_d {
+        return false
+    }
+    if alg == JOSE_RS256 || alg == JOSE_PS256 {
+        kty == "RSA"
+            && assertion_json_str(parsed.clone(), "n".clone()) is Option.Some { .. }
+            && assertion_json_str(parsed, "e".clone()) is Option.Some { .. }
+    } else if alg == JOSE_ES256 {
+        kty == "EC" && assertion_json_str(parsed, "crv".clone()) == Option.Some("P-256".clone())
+    } else if alg == JOSE_ES512 {
+        kty == "EC" && assertion_json_str(parsed, "crv".clone()) == Option.Some("P-521".clone())
+    } else if alg == JOSE_EDDSA {
+        kty == "OKP" && assertion_json_str(parsed, "crv".clone()) == Option.Some("Ed25519".clone())
+    } else {
+        false
+    }
+}
+
+/// Sign a fresh RFC 7523 `private_key_jwt` client assertion JWT for OAuth2/OIDC
+/// token endpoint authentication.
+pub fn oauth_sign_private_key_jwt_assertion(
+    client_id: str,
+    token_endpoint: str,
+    private_key_jwk: str,
+    explicit_kid: Option<str>,
+    explicit_alg: Option<str>,
+    expires_in_seconds: u64,
+) -> Result<str, AuthError> needs { std.sys.Clock, std.sys.Random } {
+    if client_id.trim().is_empty() || token_endpoint.trim().is_empty() {
+        return Result.Err(assertion_invalid_config(
+            "private_key_jwt requires client_id and token_endpoint".clone(),
+        ))
+    }
+    let alg: str = match oauth_private_key_jwt_resolve_alg(private_key_jwk.clone(), explicit_alg) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(private_key_jwk.clone())?
+    } catch {
+        _ => return Result.Err(assertion_invalid_config("invalid JWK".clone())),
+    }
+    let resolved_kid: Option<str> = match explicit_kid {
+        .Some(k) => if k.is_empty() { Option.None } else { Option.Some(k.clone()) },
+        .None => assertion_json_str(parsed, "kid".clone()),
+    }
+    let ttl: u64 = if expires_in_seconds == 0u64 {
+        OAUTH_CLIENT_ASSERTION_DEFAULT_TTL
+    } else if expires_in_seconds > OAUTH_CLIENT_ASSERTION_MAX_TTL {
+        OAUTH_CLIENT_ASSERTION_MAX_TTL
+    } else {
+        expires_in_seconds
+    }
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let exp: i64 = now + ttl.to_i64()
+    let jti: str = try {
+        new_uuid_v4()?
+    } catch {
+        err => return Result.Err(err),
+    }
+
+    let mut_header: str = "{\"alg\":".clone()
+    mut_header.push(json_quote(alg.clone()))
+    mut_header.push(",\"typ\":\"JWT\"")
+    match resolved_kid {
+        .Some(kid) => {
+            mut_header.push(",\"kid\":")
+            mut_header.push(json_quote(kid))
+        },
+        .None => (),
+    }
+    mut_header.push("}")
+
+    let mut_payload: str = "{\"iss\":".clone()
+    mut_payload.push(json_quote(client_id.clone()))
+    mut_payload.push(",\"sub\":")
+    mut_payload.push(json_quote(client_id))
+    mut_payload.push(",\"aud\":")
+    mut_payload.push(json_quote(token_endpoint))
+    mut_payload.push(",\"iat\":")
+    mut_payload.push(std.text.show(now))
+    mut_payload.push(",\"exp\":")
+    mut_payload.push(std.text.show(exp))
+    mut_payload.push(",\"jti\":")
+    mut_payload.push(json_quote(jti))
+    mut_payload.push("}")
+
+    let signed: Result<str, AuthError> = try {
+        Result.Ok(jose_sign_compact(alg, mut_header, mut_payload, private_key_jwk)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    signed
+}

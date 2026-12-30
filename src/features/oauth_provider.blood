@@ -6654,3 +6654,167 @@ pub fn oauth_provider_after_oauth_query_hook(
     }
     Option.Some(authorize_reply)
 }
+
+/// Persist a verified signed `oauth_query` inside the server-only OAuth state
+/// `serverContext` so social (`/sign-in/social`) and SSO (`/sign-in/sso`)
+/// sign-ins can resume authorization cleanly after the provider callback
+/// redirect, matching upstream `packages/oauth-provider/src/oauth.ts:668-680`.
+pub fn oauth_provider_server_context_extra(
+    call: Call,
+    config: Config,
+    existing_extra: Option<str>,
+) -> Option<str> needs { std.sys.Clock } {
+    if !config.features.oauth_provider || !config.oauth_provider.enabled {
+        return existing_extra.clone()
+    }
+    let oauth_query: str = match oauth_provider_request_oauth_query(call) {
+        .Some(value) => value,
+        .None => return existing_extra.clone(),
+    }
+    let state: OAuthSignedState = match oauthp_verify_oauth_query_state(oauth_query, config) {
+        .Ok(value) => value,
+        .Err(_) => return existing_extra.clone(),
+    }
+    let stripped_query: str = oauthp_params_to_string(state.params)
+    if stripped_query.is_empty() {
+        return existing_extra.clone()
+    }
+    let parts: Vec<str> = Vec.new<str>()
+    match existing_extra.clone() {
+        .Some(raw) => match oauthp_json_parse(raw) {
+            .Some(.Object { keys, values }) => {
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    if keys[i] != "query" && keys[i] != "signedQueryIssuedAtMs" {
+                        let k_enc: str = std.json.encode(std.json.Value.Str { value: keys[i].clone() })
+                        let v_enc: str = std.json.encode(values[i].clone())
+                        parts.push("${k_enc}:${v_enc}".clone())
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    let q_enc: str = std.json.encode(std.json.Value.Str { value: stripped_query })
+    parts.push("\"query\":${q_enc}".clone())
+    match state.issued_at_ms {
+        .Some(ms) => {
+            parts.push("\"signedQueryIssuedAtMs\":${std.text.show(ms)}".clone())
+        },
+        .None => (),
+    }
+    let out: str = "{".clone()
+    let mut_p: u64 = 0u64
+    while mut_p < parts.len() {
+        if mut_p > 0u64 {
+            out.push(",")
+        }
+        out.push(parts[mut_p].clone())
+        mut_p += 1u64
+    }
+    out.push("}")
+    Option.Some(out)
+}
+
+/// Resume a pending OAuth Provider authorization stored in server-only OAuth
+/// state `serverContext` when a social or SSO callback completes login and
+/// emits a session cookie.
+pub fn oauth_provider_resume_from_server_context(
+    config: Config,
+    call: Call,
+    reply: Reply,
+    server_context: Option<str>,
+) -> Reply needs {
+    sql.Db,
+    VerificationHooks,
+    VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    CacheSigner,
+    http.Client,
+    SecondaryStorage,
+} {
+    if !config.features.oauth_provider || !config.oauth_provider.enabled {
+        return reply.clone()
+    }
+    let ctx_raw: str = match server_context {
+        .Some(value) => value,
+        .None => return reply.clone(),
+    }
+    let root: std.json.Value = match oauthp_json_parse(ctx_raw) {
+        .Some(value) => value,
+        .None => return reply.clone(),
+    }
+    let query_str: str = match oauthp_json_field(root.clone(), "query".clone()) {
+        .Some(.Str { value }) => if value.is_empty() { return reply.clone() } else { value },
+        _ => return reply.clone(),
+    }
+    let issued_at_ms: Option<i64> = match oauthp_json_field(root, "signedQueryIssuedAtMs".clone()) {
+        .Some(val) => match val.clone() {
+            .Number { .. } => val.as_i64(),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+    let target_cookie_name: str = "${config.cookies.secure_prefix}${config.cookies.name}"
+    let mut_session_pair: Option<str> = Option.None
+    for header in reply.headers.clone() {
+        if header.name.eq_ignore_ascii_case("set-cookie".clone()) {
+            match oauthp_set_cookie_pair(header.value.clone(), target_cookie_name.clone()) {
+                .Some(pair) => mut_session_pair = Option.Some(pair),
+                .None => (),
+            }
+        }
+    }
+    let session_pair: str = match mut_session_pair {
+        .Some(value) => value,
+        .None => return reply.clone(),
+    }
+    let mut_cookie: str = session_pair.clone()
+    match call.cookie.clone() {
+        .Some(existing) => if !existing.is_empty() {
+            mut_cookie = "${session_pair}; ${existing}"
+        },
+        .None => (),
+    }
+    let new_call: Call = Call {
+        cookie: Option.Some(mut_cookie),
+        ..call.clone()
+    }
+    let session_ctx: SessionContext = match oauthp_optional_session(new_call.clone()) {
+        .Some(value) => value,
+        .None => return reply.clone(),
+    }
+    let raw_params: Vec<OAuthParam> = oauthp_params_from_query(query_str)
+    let mut_params: Vec<OAuthParam> = oauthp_remove_prompt_param(raw_params, "login".clone())
+    let fresh: bool = oauthp_is_session_fresh_for_signed_query(
+        Option.Some(session_ctx.session.created_at.clone()),
+        issued_at_ms,
+    )
+    if fresh {
+        mut_params = oauthp_params_delete(mut_params, "max_age".clone())
+    }
+    let authorize_settings: OAuthAuthorizeSettings = OAuthAuthorizeSettings {
+        is_authorize: false,
+        force_json: false,
+        post_login: false,
+        is_post_login_continuation: false,
+    }
+    let authorize_reply: Reply = oauthp_authorize_core(
+        new_call,
+        config,
+        mut_params,
+        authorize_settings,
+    )
+    for header in reply.headers.clone() {
+        if header.name.eq_ignore_ascii_case("set-cookie".clone()) {
+            authorize_reply = authorize_reply.with_added_header(
+                header.name.clone(),
+                header.value.clone(),
+            )
+        }
+    }
+    authorize_reply
+}

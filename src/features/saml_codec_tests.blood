@@ -107,3 +107,59 @@ test "saml_xml_normalizes_xml10_whitespace_bom_and_rejects_bad_syntax" {
     };
     assert stylesheet
 }
+
+test "saml_post_binding_form_and_remote_idp_metadata_fetch" {
+    // 1. SAML HTTP-POST AuthnRequest auto-submit form encodes base64 XML and escapes HTML
+    let reply: Reply = saml_post_authn_request_form(
+        "https://idp.example.test/sso/post".clone(),
+        "<samlp:AuthnRequest ID=\"_req1\" Version=\"2.0\"/>".clone(),
+        "relay&\"<script>".clone(),
+    )?
+    assert reply.status == 200u16
+    let html: str = std.bytes.to_str(reply.body.view_of())?
+    assert html.contains("action=\"https://idp.example.test/sso/post\"".clone())
+    assert html.contains("name=\"SAMLRequest\"".clone())
+    assert html.contains("name=\"RelayState\"".clone())
+    assert !html.contains("<script>".clone())
+
+    // 2. Remote IdP metadata fetch rejects loopback/private/http URLs and parses valid HTTPS XML
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Get,
+            "/idp/metadata.xml".clone(),
+            200u16,
+            "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://idp.example.test\"/>".clone(),
+        ))
+        .with_route(social_test_route(
+            .Get,
+            "/idp/bad.xml".clone(),
+            200u16,
+            "<!DOCTYPE foo [<!ENTITY xxe \"boom\">]><EntityDescriptor/>".clone(),
+        ))
+    provide { http.Client.Stub(stub) } {
+        let fetched: str = saml_fetch_remote_idp_metadata(
+            "https://idp.example.test/idp/metadata.xml".clone(),
+            65_536u64,
+            false,
+        )?
+        assert fetched.contains("entityID=\"https://idp.example.test\"".clone())
+
+        // SSRF private/loopback rejected fail-closed
+        assert saml_fetch_remote_idp_metadata(
+            "https://127.0.0.1/idp/metadata.xml".clone(),
+            65_536u64,
+            false,
+        ) is Result.Err { .. }
+        assert saml_fetch_remote_idp_metadata(
+            "http://idp.example.test/idp/metadata.xml".clone(),
+            65_536u64,
+            false,
+        ) is Result.Err { .. }
+        // DTD/XXE metadata rejected fail-closed
+        assert saml_fetch_remote_idp_metadata(
+            "https://idp.example.test/idp/bad.xml".clone(),
+            65_536u64,
+            false,
+        ) is Result.Err { .. }
+    }
+}

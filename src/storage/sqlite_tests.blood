@@ -381,3 +381,161 @@ test "offline_schema_generate_sql_and_blood_migration_executes_on_sqlite" {
         }
     }
 }
+
+test "database_joins_session_org_and_members_on_sqlite" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        DispatchHooks.None,
+        CustomOperations.None,
+        RateLimitMemory.Default,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Live(.None),
+        OAuthContext.None,
+        OrganizationServices.None,
+        SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+    } {
+        let base_cfg: Config = sqlite_test_config(.Text)
+        let cfg: Config = apply_admin_models(apply_two_factor_models(apply_organization_models(Config {
+            database_joins: true,
+            features: Features {
+                email_and_password: true,
+                session_cache: true,
+                organization: true,
+                admin: true,
+                two_factor: true,
+                ..base_cfg.features
+            },
+            session_cache: SessionCacheSettings {
+                enabled: true,
+                strategy: .Compact,
+                max_age_seconds: 300u64,
+                ..SessionCacheSettings.default()
+            },
+            organization: OrganizationSettings {
+                enabled: true,
+                allow_user_to_create_organization: true,
+                ..OrganizationSettings.default()
+            },
+            admin: AdminSettings {
+                enabled: true,
+                ..AdminSettings.default()
+            },
+            two_factor: TwoFactorSettings {
+                enabled: true,
+                ..TwoFactorSettings.default()
+            },
+            ..base_cfg
+        })))
+        let expected: Schema = schema(cfg.clone())?
+        apply(expected)?
+        let auth: Auth = configure(cfg.clone())?
+
+        let signup: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/sign-up/email".clone(),
+            "{\"name\":\"Joins User\",\"email\":\"joins@example.test\",\"password\":\"JoinsPass123!\"}".clone(),
+            .None,
+        )
+        assert signup.status == 200u16
+        let cookie: str = sqlite_extract_cookie_pair(signup, "better-auth.session_token=".clone())
+        assert !cookie.is_empty()
+
+        // Create two organizations under database_joins = true.
+        let org1: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/organization/create".clone(),
+            "{\"name\":\"Alpha Org\",\"slug\":\"alpha-org\"}".clone(),
+            .Some(cookie.clone()),
+        )
+        assert org1.status == 200u16
+        let org1_body: str = test_response_text(org1)
+        let org1_parsed: std.json.Value = std.json.Value.parse(org1_body)?
+        let org1_id: str = match org1_parsed.get_view("id") {
+            .Some(v) => v.as_str() ?? "".clone(),
+            .None => "".clone(),
+        }
+        assert !org1_id.is_empty()
+
+        let org2: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/organization/create".clone(),
+            "{\"name\":\"Beta Org\",\"slug\":\"beta-org\"}".clone(),
+            .Some(cookie.clone()),
+        )
+        assert org2.status == 200u16
+
+        // Joined DB get-session returns user + session + plugin additional fields.
+        let sess_resp: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "GET".clone(),
+            "/api/auth/get-session?disableCookieCache=true".clone(),
+            "".clone(),
+            .Some(cookie.clone()),
+        )
+        assert sess_resp.status == 200u16
+        let sess_body: str = test_response_text(sess_resp.clone())
+        assert sess_body.contains("\"email\":\"joins@example.test\"".clone())
+        assert sess_body.contains("\"role\":\"user\"".clone())
+        let cache_cookie: str = sqlite_extract_cookie_pair(sess_resp, "better-auth.session_data=".clone())
+        assert !cache_cookie.is_empty()
+
+        // Joined GET /organization/list returns both organizations.
+        let list_orgs: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "GET".clone(),
+            "/api/auth/organization/list".clone(),
+            "".clone(),
+            .Some(cookie.clone()),
+        )
+        assert list_orgs.status == 200u16
+        let orgs_body: str = test_response_text(list_orgs)
+        assert orgs_body.contains("\"slug\":\"alpha-org\"".clone())
+        assert orgs_body.contains("\"slug\":\"beta-org\"".clone())
+
+        // Joined GET /organization/list-members returns member + embedded user.
+        let list_members: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "GET".clone(),
+            "/api/auth/organization/list-members?organizationId=${org1_id}".clone(),
+            "".clone(),
+            .Some(cookie.clone()),
+        )
+        assert list_members.status == 200u16
+        let members_body: str = test_response_text(list_members)
+        assert members_body.contains("\"total\":1".clone())
+        assert members_body.contains("\"email\":\"joins@example.test\"".clone())
+
+        // Banning the user causes joined get-session to revoke and return null.
+        let _ = sql.exec(
+            "UPDATE \"user\" SET \"banned\" = 1 WHERE \"email\" = ?".clone(),
+            [sql.text("joins@example.test".clone())],
+        )?
+        let banned_sess: http.Response = sqlite_dispatch_json(
+            auth,
+            "GET".clone(),
+            "/api/auth/get-session?disableCookieCache=true".clone(),
+            "".clone(),
+            .Some(cookie),
+        )
+        assert banned_sess.status == 200u16
+        let banned_body: str = test_response_text(banned_sess)
+        assert banned_body == "null"
+    }
+}

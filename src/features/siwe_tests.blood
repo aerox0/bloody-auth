@@ -97,3 +97,65 @@ test "siwe_secp256k1_recovery_vectors" {
         "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001b".clone(),
     ) is Option.None
 }
+
+test "siwe_eip1271_abi_encoding_and_eth_call_verification" {
+    // 1. Verify exact Solidity ABI calldata for isValidSignature(bytes32,bytes)
+    let calldata: str = match siwe_eip1271_calldata("hello".clone(), "0xdeadbeef".clone()) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            "".clone()
+        },
+    }
+    assert calldata.starts_with("0x1626ba7e".clone())
+    let digest: [u8; 32] = siwe_eip191_hash("hello".clone())
+    let digest_hex: str = std.enc.hex_str(digest[0u64..32u64])
+    // selector (10 chars with 0x) + hash (64) + offset 0x40 (64) + len 4 (64) + padded data (64) = 266 chars
+    assert calldata.len == 266u64
+    assert calldata[10u64..74u64] == digest_hex
+    assert calldata[74u64..138u64] == "0000000000000000000000000000000000000000000000000000000000000040"
+    assert calldata[138u64..202u64] == "0000000000000000000000000000000000000000000000000000000000000004"
+    assert calldata[202u64..266u64] == "deadbeef00000000000000000000000000000000000000000000000000000000"
+    // Invalid odd-length hex rejected
+    assert siwe_eip1271_calldata("hello".clone(), "0xabc".clone()) is Option.None
+
+    // 2. Response validation accepts exact magic value and rejects errors / wrong magic
+    assert siwe_eip1271_response_valid(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1626ba7e00000000000000000000000000000000000000000000000000000000\"}".clone(),
+    )
+    assert !siwe_eip1271_response_valid(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0xffffffff00000000000000000000000000000000000000000000000000000000\"}".clone(),
+    )
+    assert !siwe_eip1271_response_valid(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"execution reverted\"}}".clone(),
+    )
+
+    // 3. End-to-end eth_call against stubbed JSON-RPC endpoint
+    let ok_stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(social_test_route(
+            .Post,
+            "/rpc-ok".clone(),
+            200u16,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1626ba7e00000000000000000000000000000000000000000000000000000000\"}".clone(),
+        ))
+        .with_route(social_test_route(
+            .Post,
+            "/rpc-bad".clone(),
+            200u16,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x0000000000000000000000000000000000000000000000000000000000000000\"}".clone(),
+        ))
+    provide { http.Client.Stub(ok_stub) } {
+        assert siwe_verify_eip1271(
+            "https://rpc.example.test/rpc-ok".clone(),
+            "0x1111111111111111111111111111111111111111".clone(),
+            "hello".clone(),
+            "0xdeadbeef".clone(),
+        )
+        assert !siwe_verify_eip1271(
+            "https://rpc.example.test/rpc-bad".clone(),
+            "0x1111111111111111111111111111111111111111".clone(),
+            "hello".clone(),
+            "0xdeadbeef".clone(),
+        )
+    }
+}

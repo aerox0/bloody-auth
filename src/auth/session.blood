@@ -208,6 +208,17 @@ priv fn try_find_session(
     }
 }
 
+priv fn try_find_session_and_user_joined(
+    config: Config,
+    token: str,
+) -> Result<Option<JoinedSessionLookup>, AuthError> needs { sql.Db, SecondaryStorage } {
+    try {
+        Result.Ok(find_session_and_user_joined_with_config(config, token)?)
+    } catch {
+        err => Result.Err(err)
+    }
+}
+
 priv fn try_find_user(
     config: Config,
     user_id: str,
@@ -286,6 +297,49 @@ pub fn session_json_text(
         .None => "{}".clone(),
     }
     merge_json_objects(core, extra)?
+}
+
+priv fn session_json_text_with_raw_extra(
+    config: Config,
+    session: Session,
+    raw_extra: Option<str>,
+) -> str fails { AuthError } {
+    let core: str = std.json.encode(session_json(session))
+    if !has_returned_additional(config.clone(), "session".clone()) {
+        return core
+    }
+    let extra: str = match raw_extra {
+        .Some(row) => project_additional_output(row, "session".clone(), config)?,
+        .None => "{}".clone(),
+    }
+    merge_json_objects(core, extra)?
+}
+
+priv fn public_user_json_text_with_raw_extra(
+    config: Config,
+    user: User,
+    raw_extra: Option<str>,
+) -> str fails { AuthError } {
+    let core: str = std.json.encode(public_user_json_from_user(user))
+    if !has_returned_additional(config.clone(), "user".clone()) {
+        return core
+    }
+    let extra: str = match raw_extra {
+        .Some(row) => project_additional_output(row, "user".clone(), config)?,
+        .None => "{}".clone(),
+    }
+    merge_json_objects(core, extra)?
+}
+
+priv fn session_reply_body_from_json(
+    session_text: str,
+    user_text: str,
+    needs_refresh: Option<bool>,
+) -> str {
+    match needs_refresh {
+        .None => "{\"session\":${session_text},\"user\":${user_text}}",
+        .Some(flag) => "{\"session\":${session_text},\"user\":${user_text},\"needsRefresh\":${if flag { "true".clone() } else { "false".clone() }}}",
+    }
 }
 
 priv fn session_reply_body(
@@ -548,10 +602,29 @@ pub fn get_session(call: Call) -> Reply needs {
         .None => (),
     }
 
-    let found: Result<Option<Session>, AuthError> = try_find_session(config.clone(), token.clone())
-    let session_opt: Option<Session> = match found {
-        .Ok(value) => value,
-        .Err(_) => return session_internal_error_reply(),
+    let joined_from_db: bool = false
+    let mut_session_extra_json: Option<str> = .None
+    let mut_user_extra_json: Option<str> = .None
+    let mut_user_all_extra_json: Option<str> = .None
+    let mut_joined_user_opt: Option<User> = .None
+    let session_opt: Option<Session> = if config.database_joins {
+        match try_find_session_and_user_joined(config.clone(), token.clone()) {
+            .Ok(.Some(joined)) => {
+                joined_from_db = joined.user_loaded
+                mut_session_extra_json = joined.session_extra_json
+                mut_user_extra_json = joined.user_extra_json
+                mut_user_all_extra_json = joined.user_all_extra_json
+                mut_joined_user_opt = joined.user
+                .Some(joined.session)
+            },
+            .Ok(.None) => .None,
+            .Err(_) => return session_internal_error_reply(),
+        }
+    } else {
+        match try_find_session(config.clone(), token.clone()) {
+            .Ok(value) => value,
+            .Err(_) => return session_internal_error_reply(),
+        }
     }
     let now_ts: std.time.Timestamp = std.sys.Clock.wall()
     let now_ms_value: i64 = now_ts.ns / 1_000_000i64
@@ -598,9 +671,13 @@ pub fn get_session(call: Call) -> Reply needs {
         return append_headers(reply, expired_headers)
     }
 
-    let user_opt: Option<User> = match try_find_user(config.clone(), session.user_id.clone()) {
-        .Ok(value) => value,
-        .Err(_) => return session_internal_error_reply(),
+    let user_opt: Option<User> = if joined_from_db {
+        mut_joined_user_opt
+    } else {
+        match try_find_user(config.clone(), session.user_id.clone()) {
+            .Ok(value) => value,
+            .Err(_) => return session_internal_error_reply(),
+        }
     }
     let user: User = match user_opt {
         .Some(value) => value,
@@ -618,10 +695,18 @@ pub fn get_session(call: Call) -> Reply needs {
 
     if config.features.admin && config.admin.enabled {
         let allowed_result: Result<bool, AuthError> = try {
-            Result.Ok(admin_session_user_allowed(
-                config.clone(),
-                user.id.clone(),
-            )?)
+            if joined_from_db {
+                Result.Ok(admin_session_user_allowed_from_raw_extra(
+                    config.clone(),
+                    user.id.clone(),
+                    mut_user_all_extra_json.clone(),
+                )?)
+            } else {
+                Result.Ok(admin_session_user_allowed(
+                    config.clone(),
+                    user.id.clone(),
+                )?)
+            }
         } catch {
             err => Result.Err(err)
         };
@@ -645,10 +730,40 @@ pub fn get_session(call: Call) -> Reply needs {
         }
     }
 
+    let precomputed_json: Option<(str, str)> = if joined_from_db {
+        let pair_result: Result<(str, str), AuthError> = try {
+            let s_txt: str = session_json_text_with_raw_extra(
+                config.clone(),
+                session.clone(),
+                mut_session_extra_json.clone(),
+            )?
+            let u_txt: str = public_user_json_text_with_raw_extra(
+                config.clone(),
+                user.clone(),
+                mut_user_extra_json.clone(),
+            )?
+            Result.Ok((s_txt, u_txt))
+        } catch {
+            err => Result.Err(err),
+        }
+        match pair_result {
+            .Ok(pair) => .Some(pair),
+            .Err(_) => return session_internal_error_reply(),
+        }
+    } else {
+        .None
+    }
+
     let disable_refresh_query: bool =
         query_param_truthy(call.query.clone(), "disableRefresh".clone())
     if dont_remember || disable_refresh_query {
-        let reply: Reply = session_ok_reply(config.clone(), session, user)
+        let reply: Reply = match precomputed_json {
+            .Some(pair) => session_json_reply(
+                200u16,
+                session_reply_body_from_json(pair.0, pair.1, .None),
+            ),
+            .None => session_ok_reply(config.clone(), session, user),
+        }
         return append_headers(reply, headers)
     }
 
@@ -662,15 +777,27 @@ pub fn get_session(call: Call) -> Reply needs {
 
     if config.defer_session_refresh && !is_post {
         let cache_outcome: Result<Vec<Header>, AuthError> = try {
-            Result.Ok(set_session_cache_headers(
-                call.clone(),
-                config.clone(),
-                session.clone(),
-                user.clone(),
-                now_ms_value,
-                dont_remember,
-                headers.clone(),
-            )?)
+            match precomputed_json.clone() {
+                .Some(pair) => Result.Ok(set_session_cache_headers_from_json(
+                    call.clone(),
+                    config.clone(),
+                    session.user_id.clone(),
+                    pair.0,
+                    pair.1,
+                    now_ms_value,
+                    dont_remember,
+                    headers.clone(),
+                )?),
+                .None => Result.Ok(set_session_cache_headers(
+                    call.clone(),
+                    config.clone(),
+                    session.clone(),
+                    user.clone(),
+                    now_ms_value,
+                    dont_remember,
+                    headers.clone(),
+                )?),
+            }
         } catch {
             err => Result.Err(err),
         }
@@ -683,6 +810,16 @@ pub fn get_session(call: Call) -> Reply needs {
                 }
             },
             .Err(_) => return session_internal_error_reply(),
+        }
+        match precomputed_json {
+            .Some(pair) => return append_headers(
+                session_json_reply(
+                    200u16,
+                    session_reply_body_from_json(pair.0, pair.1, .Some(needs_refresh)),
+                ),
+                headers,
+            ),
+            .None => (),
         }
         let body_result: Result<str, AuthError> = try {
             Result.Ok(session_reply_body(
@@ -745,16 +882,46 @@ pub fn get_session(call: Call) -> Reply needs {
             session_headers(updated.token.clone(), settings.clone(), true)
         let after_ts: std.time.Timestamp = std.sys.Clock.wall()
         let after_ms: i64 = after_ts.ns / 1_000_000i64
+        let refreshed_json: Option<(str, str)> = match precomputed_json {
+            .Some(pair) => {
+                let updated_s_res: Result<str, AuthError> = try {
+                    Result.Ok(session_json_text_with_raw_extra(
+                        config.clone(),
+                        updated.clone(),
+                        mut_session_extra_json.clone(),
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match updated_s_res {
+                    .Ok(updated_s_txt) => .Some((updated_s_txt, pair.1)),
+                    .Err(_) => return session_internal_error_reply(),
+                }
+            },
+            .None => .None,
+        }
         let cache_outcome: Result<Vec<Header>, AuthError> = try {
-            Result.Ok(set_session_cache_headers(
-                call.clone(),
-                config.clone(),
-                updated.clone(),
-                user.clone(),
-                after_ms,
-                false,
-                headers.clone(),
-            )?)
+            match refreshed_json.clone() {
+                .Some(pair) => Result.Ok(set_session_cache_headers_from_json(
+                    call.clone(),
+                    config.clone(),
+                    updated.user_id.clone(),
+                    pair.0,
+                    pair.1,
+                    after_ms,
+                    false,
+                    headers.clone(),
+                )?),
+                .None => Result.Ok(set_session_cache_headers(
+                    call.clone(),
+                    config.clone(),
+                    updated.clone(),
+                    user.clone(),
+                    after_ms,
+                    false,
+                    headers.clone(),
+                )?),
+            }
         } catch {
             err => Result.Err(err),
         }
@@ -768,21 +935,39 @@ pub fn get_session(call: Call) -> Reply needs {
             },
             .Err(_) => return session_internal_error_reply(),
         }
-        let reply: Reply = session_ok_reply(config.clone(), updated.clone(), user)
+        let reply: Reply = match refreshed_json {
+            .Some(pair) => session_json_reply(
+                200u16,
+                session_reply_body_from_json(pair.0, pair.1, .None),
+            ),
+            .None => session_ok_reply(config.clone(), updated.clone(), user),
+        }
         let with_old: Reply = append_headers(reply, headers)
         return append_headers(with_old, cookies)
     }
 
     let cache_outcome: Result<Vec<Header>, AuthError> = try {
-        Result.Ok(set_session_cache_headers(
-            call.clone(),
-            config.clone(),
-            session.clone(),
-            user.clone(),
-            now_ms_value,
-            dont_remember,
-            headers.clone(),
-        )?)
+        match precomputed_json.clone() {
+            .Some(pair) => Result.Ok(set_session_cache_headers_from_json(
+                call.clone(),
+                config.clone(),
+                session.user_id.clone(),
+                pair.0,
+                pair.1,
+                now_ms_value,
+                dont_remember,
+                headers.clone(),
+            )?),
+            .None => Result.Ok(set_session_cache_headers(
+                call.clone(),
+                config.clone(),
+                session.clone(),
+                user.clone(),
+                now_ms_value,
+                dont_remember,
+                headers.clone(),
+            )?),
+        }
     } catch {
         err => Result.Err(err),
     }
@@ -796,7 +981,13 @@ pub fn get_session(call: Call) -> Reply needs {
         },
         .Err(_) => return session_internal_error_reply(),
     }
-    let reply: Reply = session_ok_reply(config, session, user)
+    let reply: Reply = match precomputed_json {
+        .Some(pair) => session_json_reply(
+            200u16,
+            session_reply_body_from_json(pair.0, pair.1, .None),
+        ),
+        .None => session_ok_reply(config, session, user),
+    }
     append_headers(reply, headers)
 }
 

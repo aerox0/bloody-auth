@@ -1,0 +1,180 @@
+namespace bloody_auth
+
+// Unit tests for pure-Blood RFC 7523 `private_key_jwt` client assertion signing
+// across ES256 & EdDSA, algorithm allowlist enforcement, social provider config
+// validation (Microsoft Entra ID / Vercel), and SSO `defaultSSO` SAML +
+// `private_key_jwt` key resolution.
+
+test "oauth_client_assertion_signs_verifies_and_enforces_rfc7523_policy" {
+    provide { std.sys.Host } {
+        // 1. Generate a live Ed25519 JWK and sign an RFC 7523 client assertion.
+        let ed_pair: JoseKeyPair = jose_generate_key_pair(
+            JOSE_EDDSA.clone(),
+            Option.Some("Ed25519".clone()),
+            Option.None,
+        )?
+        let signed_ed: str = oauth_sign_private_key_jwt_assertion(
+            "entra-client-1".clone(),
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token".clone(),
+            ed_pair.private_key.clone(),
+            Option.Some("kid-ed-1".clone()),
+            Option.Some(JOSE_EDDSA.clone()),
+            120u64,
+        )?
+        let parts_ed: Vec<str> = signed_ed.split(".")
+        assert parts_ed.len() == 3u64
+        let hdr_ed: std.json.Value = oauthp_decode_jwt_part(parts_ed[0u64].clone()) ?? .Null
+        let pay_ed: std.json.Value = oauthp_decode_jwt_part(parts_ed[1u64].clone()) ?? .Null
+        assert sso_json_str(hdr_ed.clone(), "alg".clone()) == Option.Some("EdDSA".clone())
+        assert sso_json_str(hdr_ed.clone(), "typ".clone()) == Option.Some("JWT".clone())
+        assert sso_json_str(hdr_ed, "kid".clone()) == Option.Some("kid-ed-1".clone())
+        assert sso_json_str(pay_ed.clone(), "iss".clone()) == Option.Some("entra-client-1".clone())
+        assert sso_json_str(pay_ed.clone(), "sub".clone()) == Option.Some("entra-client-1".clone())
+        assert sso_json_str(pay_ed.clone(), "aud".clone())
+            == Option.Some("https://login.microsoftonline.com/common/oauth2/v2.0/token".clone())
+        assert sso_json_str(pay_ed, "jti".clone()) is Option.Some { .. }
+
+        // Verify the EdDSA signature cryptographically against the public JWK
+        assert jose_verify_signature_only(signed_ed, JOSE_EDDSA.clone(), ed_pair.public_key.clone())
+
+        // 2. Generate a live ES256 (P-256) JWK and sign + verify an assertion.
+        let ec_pair: JoseKeyPair = jose_generate_key_pair(
+            JOSE_ES256.clone(),
+            Option.None,
+            Option.None,
+        )?
+        let signed_ec: str = oauth_sign_private_key_jwt_assertion(
+            "vercel-client-1".clone(),
+            "https://api.vercel.com/login/oauth/token".clone(),
+            ec_pair.private_key.clone(),
+            Option.None,
+            Option.Some(JOSE_ES256.clone()),
+            120u64,
+        )?
+        assert jose_verify_signature_only(signed_ec, JOSE_ES256.clone(), ec_pair.public_key.clone())
+
+        // 3. Reject symmetric HS256, "none", and JWK alg mismatch fail-closed.
+        assert !oauth_private_key_jwt_supported_alg("HS256".clone())
+        assert !oauth_private_key_jwt_supported_alg("none".clone())
+        assert oauth_private_key_jwt_resolve_alg(
+            "{\"kty\":\"oct\",\"alg\":\"HS256\",\"k\":\"abc\"}".clone(),
+            Option.None,
+        ) is Result.Err { .. }
+        assert oauth_private_key_jwt_resolve_alg(
+            ec_pair.private_key.clone(),
+            Option.Some("HS256".clone()),
+        ) is Result.Err { .. }
+        assert !oauth_private_key_jwt_validate_jwk(
+            ec_pair.private_key.clone(),
+            Option.Some(JOSE_RS256.clone()),
+        )
+        assert oauth_private_key_jwt_validate_jwk(
+            ec_pair.private_key.clone(),
+            Option.Some(JOSE_ES256.clone()),
+        )
+
+        // 4. Validate Microsoft Entra ID & Vercel social configs + reject secret + private_key_jwt combined.
+        let mut_ms: OAuthProviderConfig = oauth_apply_provider_defaults(
+            OAuthProviderConfig.base("microsoft".clone()),
+        )
+        mut_ms.client_id = "ms-client-id".clone()
+        mut_ms.client_secret = "".clone()
+        mut_ms.token_endpoint_auth = Option.Some("private_key_jwt".clone())
+        mut_ms.client_assertion_private_key_jwk = Option.Some(ec_pair.private_key.clone())
+        mut_ms.client_assertion_algorithm = Option.Some(JOSE_ES256.clone())
+        let mut_cfg: Config = Config.default()
+        let secret: str = "client-assertion-test-secret-0123456789abc".clone()
+        mut_cfg.keys = KeyRing.single(secret.clone())
+        mut_cfg.cookies.secret = secret
+        mut_cfg.oauth.providers.push(mut_ms.clone())
+        validate_config(mut_cfg.clone())?
+
+        // Combining client_secret with private_key_jwt must fail closed!
+        let mut_bad_cfg: Config = mut_cfg.clone()
+        mut_bad_cfg.oauth.providers[0u64].client_secret = "forbidden-secret".clone()
+        let combined_res: Result<(), AuthError> = try {
+            validate_config(mut_bad_cfg)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        assert combined_res is Result.Err { .. }
+
+        // 5. Validate SSO defaultSSO with both `private_key_jwt` OIDC and SAML entries!
+        let mut_sso_cfg: Config = Config.default()
+        let sso_secret: str = "sso-default-parity-secret-0123456789abcdef".clone()
+        mut_sso_cfg.keys = KeyRing.single(sso_secret.clone())
+        mut_sso_cfg.cookies.secret = sso_secret
+        mut_sso_cfg.features.sso = true
+        mut_sso_cfg.sso.enabled = true
+        mut_sso_cfg.models.push(ModelConfig {
+            model: "ssoProvider".clone(),
+            table: "ssoProvider".clone(),
+            fields: Vec.new<FieldMapping>(),
+            additional_fields: Vec.new<AdditionalField>(),
+        })
+        mut_sso_cfg.sso.default_sso.push(DefaultSsoProvider {
+            provider_id: "oidc-pkj".clone(),
+            domain: "pkj.example.test".clone(),
+            issuer: "https://idp.pkj.example.test".clone(),
+            client_id: "sso-pkj-client".clone(),
+            client_secret: Option.None,
+            authorization_endpoint: Option.Some("https://idp.pkj.example.test/authorize".clone()),
+            token_endpoint: Option.Some("https://idp.pkj.example.test/token".clone()),
+            jwks_endpoint: Option.Some("https://idp.pkj.example.test/jwks".clone()),
+            user_info_endpoint: Option.None,
+            discovery_endpoint: Option.None,
+            token_endpoint_authentication: Option.Some("private_key_jwt".clone()),
+            pkce: Option.Some(true),
+            scopes: Option.None,
+            override_user_info: Option.None,
+            private_key_jwk: Option.Some(ed_pair.private_key.clone()),
+            private_key_id: Option.Some("sso-kid-1".clone()),
+            private_key_algorithm: Option.Some(JOSE_EDDSA.clone()),
+            mapping_json: Option.Some("{\"email\":\"mail\"}".clone()),
+            saml_config_json: Option.None,
+        })
+        mut_sso_cfg.sso.default_sso.push(DefaultSsoProvider {
+            provider_id: "saml-default".clone(),
+            domain: "saml.example.test".clone(),
+            issuer: "https://idp.saml.example.test".clone(),
+            client_id: "".clone(),
+            client_secret: Option.None,
+            authorization_endpoint: Option.None,
+            token_endpoint: Option.None,
+            jwks_endpoint: Option.None,
+            user_info_endpoint: Option.None,
+            discovery_endpoint: Option.None,
+            token_endpoint_authentication: Option.None,
+            pkce: Option.None,
+            scopes: Option.None,
+            override_user_info: Option.None,
+            private_key_jwk: Option.None,
+            private_key_id: Option.None,
+            private_key_algorithm: Option.None,
+            mapping_json: Option.None,
+            saml_config_json: Option.Some("{\"issuer\":\"https://idp.saml.example.test\",\"entryPoint\":\"https://idp.saml.example.test/sso\",\"cert\":\"MIIB\"}".clone()),
+        })
+        validate_config(mut_sso_cfg.clone())?
+
+        let saml_built: std.json.Value = match sso_default_provider_by_id(mut_sso_cfg.clone(), "saml-default".clone()) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                .Null
+            },
+        }
+        assert sso_provider_type(saml_built) == "saml"
+
+        let oidc_built: std.json.Value = match sso_default_provider_by_id(mut_sso_cfg.clone(), "oidc-pkj".clone()) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                .Null
+            },
+        }
+        assert sso_provider_type(oidc_built.clone()) == "oidc"
+        // Private key JWK must NEVER leak into the built provider row JSON!
+        assert !oidc_built.encode().contains("\"d\":".clone())
+    }
+}
