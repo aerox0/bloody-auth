@@ -87,7 +87,7 @@ Package-level capability scopes:
 
 ### 3.3 Cryptography & TLS
 
-- **Password hashing:** `std.crypto.scrypt` with NFKC normalization (`src/crypto/unicode_data.blood`, Unicode 17.0.0) and constant-time comparison.
+- **Password hashing:** RFC 7914 `scrypt(N=16384, r=16, p=1, dkLen=64)` (`std.crypto.pbkdf2_hmac_sha256_into` + diagonal-SIMD pure-Blood `ROMix` with bounded volatile-wiped scratch reuse in `PasswordKdfBudget`, cross-checked against `std.crypto.scrypt`), NFKC normalization (`src/crypto/unicode_data.blood`, Unicode 17.0.0), and constant-time comparison (`std.crypto.ct_eq`).
 - **Session & cookie protection:** HMAC-SHA-256 signed cookies, versioned `KeyRing` support (`BETTER_AUTH_SECRETS`), `A256CBC-HS512` JWE, `XChaCha20-Poly1305` sealed envelopes, and purpose-scoped OAuth/verification state.
 - **JOSE / OIDC / WebAuthn / SIWE / SAML:** Pure-Blood `EdDSA` (Ed25519), `ES256` (P-256), `ES512` (P-521), `PS256` (RSA-PSS), `RS256` (RSA PKCS#1 v1.5) including RFC 7523 `private_key_jwt` client assertions (strictly rejecting `HS*`/`none`), WebAuthn attestation verification (including pure-Blood `apple`, `android-key`, `android-safetynet`, and `tpm` X.509 certificate chain verification against explicit `[auth.passkey] attestation_trust_anchors`, failing closed when no matching trust anchor is configured), EIP-191/secp256k1 low-s recovery plus EIP-1271 `isValidSignature` JSON-RPC `eth_call` verification over HTTPS, and SAML XMLDSig/XML Encryption + SSRF-guarded remote IdP metadata fetching + HTTP-POST binding forms.
 - **Webhook raw-byte verification:** Stripe webhooks verify HMAC signatures strictly over raw wire bytes with timestamp tolerance before any JSON mutation or DB write.

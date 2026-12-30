@@ -1854,10 +1854,14 @@ it(
       });
       const [first, second] = await Promise.all([firstPromise, secondPromise]);
       const statuses = [first.status, second.status];
-      const pureBlood = s.pairing.a === "blood" && s.pairing.b === "blood";
-      if (pureBlood) {
-        // The Blood host handles blocking HTTP requests sequentially; the
-        // active-fetch concurrency bounds are exercised by Blood unit tests.
+      const sequentialBlood =
+        s.pairing.a === "blood" &&
+        s.pairing.b === "blood" &&
+        s.pairing.bloodMode === "embedded";
+      if (sequentialBlood) {
+        // The embedded IPC probe host handles blocking HTTP requests
+        // sequentially; standalone Blood runs http.WorkerPool concurrently
+        // and enforces the live 429 concurrency limit just like upstream.
         expect(
           statuses.filter((status) => status === 200 || status === 302),
         ).toHaveLength(2);

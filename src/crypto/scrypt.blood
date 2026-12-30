@@ -1,14 +1,14 @@
 namespace bloody_auth
 
 /// RFC 7914 scrypt parameters used by Better Auth's default password verifier.
-/// Adopted from Blood 0.0.25's public `std.crypto.scrypt` (`ScryptParams` log_n=14,
-/// r=16, p=1, 64-byte output); `std.crypto` remains unaudited pre-alpha.
 pub const SCRYPT_LOG_N: u8 = 14u8
 pub const SCRYPT_N: u64 = 16384u64
 pub const SCRYPT_R: u64 = 16u64
 pub const SCRYPT_P: u64 = 1u64
 pub const SCRYPT_DKLEN: u64 = 64u64
 pub const SCRYPT_BLOCK_BYTES: u64 = 128u64 * SCRYPT_R
+pub const SCRYPT_BLOCK_WORDS: u64 = SCRYPT_BLOCK_BYTES / 4u64
+pub const SCRYPT_V_WORDS: u64 = SCRYPT_N * SCRYPT_BLOCK_WORDS
 
 priv fn scrypt_invalid() -> AuthError {
     AuthError.new(
@@ -25,10 +25,321 @@ priv fn scrypt_error(_err: std.crypto.ScryptError) -> AuthError {
     scrypt_invalid()
 }
 
-/// Derives a key with Blood 0.0.25's public `std.crypto.scrypt` under validated
-/// RFC 7914 parameters. The std implementation validates `(log_n, r, p, out_len)`,
-/// bounds working memory (`max_mem` defaults to 128 MiB), and wipes its own
-/// working buffers on success and failure.
+/// Allocates a zero-filled `Vec<u32>` scratch buffer of `words` elements.
+pub fn scrypt_alloc_v_words(words: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(words)
+    let i: u64 = 0u64
+    while i < words {
+        v.push(0u32)
+        i += 1u64
+    }
+    v
+}
+
+/// Volatile-wipes a `u32` scratch buffer so no password-derived state remains
+/// resident in pooled or freed memory.
+pub fn scrypt_wipe_u32_vec(mut buf: Vec<u32>) {
+    let n: u64 = buf.len()
+    if n > 0u64 {
+        let slice: [u32] = buf.slice_mut(0u64, n)
+        std.mem.volatile_zero_slice<u32>(mut slice)
+    }
+}
+
+@inline(always)
+priv fn u32x4_rotl_1(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[1u64], a[2u64], a[3u64], a[0u64]])
+}
+
+@inline(always)
+priv fn u32x4_rotl_2(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[2u64], a[3u64], a[0u64], a[1u64]])
+}
+
+@inline(always)
+priv fn u32x4_rotl_3(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[3u64], a[0u64], a[1u64], a[2u64]])
+}
+
+/// Diagonal-layout SIMD Salsa20/8 core (`d0=[0,5,10,15]`, `d1=[4,9,14,3]`,
+/// `d2=[8,13,2,7]`, `d3=[12,1,6,11]`). Runs all four quarter-rounds per step
+/// in parallel using `std.simd.u32x4`.
+@inline(always)
+priv fn salsa20_8_diag(
+    mut d0: simd<u32, 4>,
+    mut d1: simd<u32, 4>,
+    mut d2: simd<u32, 4>,
+    mut d3: simd<u32, 4>,
+) {
+    let i0: simd<u32, 4> = d0
+    let i1: simd<u32, 4> = d1
+    let i2: simd<u32, 4> = d2
+    let i3: simd<u32, 4> = d3
+    let round: u64 = 0u64
+    while round < 4u64 {
+        // Column round (4 quarter-rounds in parallel).
+        d1 = d1 ^ std.simd.u32x4.rotate_left(std.simd.u32x4.wrapping_add(d0, d3), 7u32)
+        d2 = d2 ^ std.simd.u32x4.rotate_left(std.simd.u32x4.wrapping_add(d1, d0), 9u32)
+        d3 = d3 ^ std.simd.u32x4.rotate_left(std.simd.u32x4.wrapping_add(d2, d1), 13u32)
+        d0 = d0 ^ std.simd.u32x4.rotate_left(std.simd.u32x4.wrapping_add(d3, d2), 18u32)
+
+        // Permute lanes for row round.
+        let b: simd<u32, 4> = u32x4_rotl_1(d3)
+        let c: simd<u32, 4> = u32x4_rotl_2(d2)
+        let d: simd<u32, 4> = u32x4_rotl_3(d1)
+
+        // Row round (4 quarter-rounds in parallel).
+        b = b ^ std.simd.u32x4.rotate_left(std.simd.u32x4.wrapping_add(d0, d), 7u32)
+        c = c ^ std.simd.u32x4.rotate_left(std.simd.u32x4.wrapping_add(b, d0), 9u32)
+        d = d ^ std.simd.u32x4.rotate_left(std.simd.u32x4.wrapping_add(c, b), 13u32)
+        d0 = d0 ^ std.simd.u32x4.rotate_left(std.simd.u32x4.wrapping_add(d, c), 18u32)
+
+        // Unpermute back to diagonal layout.
+        d1 = u32x4_rotl_1(d)
+        d2 = u32x4_rotl_2(c)
+        d3 = u32x4_rotl_3(b)
+
+        round += 1u64
+    }
+    d0 = std.simd.u32x4.wrapping_add(d0, i0)
+    d1 = std.simd.u32x4.wrapping_add(d1, i1)
+    d2 = std.simd.u32x4.wrapping_add(d2, i2)
+    d3 = std.simd.u32x4.wrapping_add(d3, i3)
+}
+
+/// Convert `32` standard 16-word blocks (`512` `u32`s) from little-endian bytes
+/// into diagonal-order `u32` words for zero-transpose `ROMix`.
+priv fn scrypt_bytes_to_diag(src: [u8], mut dst: [u32]) requires src.len == 2048u64 && dst.len == 512u64 {
+    let b: u64 = 0u64
+    while b < 32u64 {
+        let boff: u64 = b * 64u64
+        let woff: u64 = b * 16u64
+        let x0: u32 = std.bytes.load_u32_le(src, boff + 0u64)
+        let x1: u32 = std.bytes.load_u32_le(src, boff + 4u64)
+        let x2: u32 = std.bytes.load_u32_le(src, boff + 8u64)
+        let x3: u32 = std.bytes.load_u32_le(src, boff + 12u64)
+        let x4: u32 = std.bytes.load_u32_le(src, boff + 16u64)
+        let x5: u32 = std.bytes.load_u32_le(src, boff + 20u64)
+        let x6: u32 = std.bytes.load_u32_le(src, boff + 24u64)
+        let x7: u32 = std.bytes.load_u32_le(src, boff + 28u64)
+        let x8: u32 = std.bytes.load_u32_le(src, boff + 32u64)
+        let x9: u32 = std.bytes.load_u32_le(src, boff + 36u64)
+        let x10: u32 = std.bytes.load_u32_le(src, boff + 40u64)
+        let x11: u32 = std.bytes.load_u32_le(src, boff + 44u64)
+        let x12: u32 = std.bytes.load_u32_le(src, boff + 48u64)
+        let x13: u32 = std.bytes.load_u32_le(src, boff + 52u64)
+        let x14: u32 = std.bytes.load_u32_le(src, boff + 56u64)
+        let x15: u32 = std.bytes.load_u32_le(src, boff + 60u64)
+        // d0 = [x0, x5, x10, x15]
+        dst[woff + 0u64] = x0
+        dst[woff + 1u64] = x5
+        dst[woff + 2u64] = x10
+        dst[woff + 3u64] = x15
+        // d1 = [x4, x9, x14, x3]
+        dst[woff + 4u64] = x4
+        dst[woff + 5u64] = x9
+        dst[woff + 6u64] = x14
+        dst[woff + 7u64] = x3
+        // d2 = [x8, x13, x2, x7]
+        dst[woff + 8u64] = x8
+        dst[woff + 9u64] = x13
+        dst[woff + 10u64] = x2
+        dst[woff + 11u64] = x7
+        // d3 = [x12, x1, x6, x11]
+        dst[woff + 12u64] = x12
+        dst[woff + 13u64] = x1
+        dst[woff + 14u64] = x6
+        dst[woff + 15u64] = x11
+        b += 1u64
+    }
+}
+
+/// Convert `32` diagonal-order 16-word blocks (`512` `u32`s) back into
+/// standard little-endian bytes after `ROMix`.
+priv fn scrypt_diag_to_bytes(src: [u32], mut dst: [u8]) requires src.len == 512u64 && dst.len == 2048u64 {
+    let b: u64 = 0u64
+    while b < 32u64 {
+        let woff: u64 = b * 16u64
+        let boff: u64 = b * 64u64
+        // d0 = [x0, x5, x10, x15]
+        std.bytes.store_u32_le_slice(mut dst, boff + 0u64, src[woff + 0u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 20u64, src[woff + 1u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 40u64, src[woff + 2u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 60u64, src[woff + 3u64])
+        // d1 = [x4, x9, x14, x3]
+        std.bytes.store_u32_le_slice(mut dst, boff + 16u64, src[woff + 4u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 36u64, src[woff + 5u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 56u64, src[woff + 6u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 12u64, src[woff + 7u64])
+        // d2 = [x8, x13, x2, x7]
+        std.bytes.store_u32_le_slice(mut dst, boff + 32u64, src[woff + 8u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 52u64, src[woff + 9u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 8u64, src[woff + 10u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 28u64, src[woff + 11u64])
+        // d3 = [x12, x1, x6, x11]
+        std.bytes.store_u32_le_slice(mut dst, boff + 48u64, src[woff + 12u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 4u64, src[woff + 13u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 24u64, src[woff + 14u64])
+        std.bytes.store_u32_le_slice(mut dst, boff + 44u64, src[woff + 15u64])
+        b += 1u64
+    }
+}
+
+/// RFC 7914 §4 `scryptBlockMix` for fixed `r = 16` (`32` blocks of 16 `u32`s)
+/// operating directly on diagonal-order SIMD vectors.
+priv fn scrypt_block_mix_r16(
+    src: [u32],
+    mut dst: [u32],
+) requires src.len == 512u64 && dst.len == 512u64 {
+    let d0: simd<u32, 4> = std.simd.u32x4.load_slice(src, 496u64)
+    let d1: simd<u32, 4> = std.simd.u32x4.load_slice(src, 500u64)
+    let d2: simd<u32, 4> = std.simd.u32x4.load_slice(src, 504u64)
+    let d3: simd<u32, 4> = std.simd.u32x4.load_slice(src, 508u64)
+
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let off: u64 = i * 16u64
+        d0 = d0 ^ std.simd.u32x4.load_slice(src, off + 0u64)
+        d1 = d1 ^ std.simd.u32x4.load_slice(src, off + 4u64)
+        d2 = d2 ^ std.simd.u32x4.load_slice(src, off + 8u64)
+        d3 = d3 ^ std.simd.u32x4.load_slice(src, off + 12u64)
+        salsa20_8_diag(mut d0, mut d1, mut d2, mut d3)
+        let dst_off: u64 = if (i & 1u64) == 0u64 {
+            (i >> 1u64) * 16u64
+        } else {
+            (16u64 + (i >> 1u64)) * 16u64
+        }
+        std.simd.u32x4.store_slice(d0, mut dst, dst_off + 0u64)
+        std.simd.u32x4.store_slice(d1, mut dst, dst_off + 4u64)
+        std.simd.u32x4.store_slice(d2, mut dst, dst_off + 8u64)
+        std.simd.u32x4.store_slice(d3, mut dst, dst_off + 12u64)
+        i += 1u64
+    }
+}
+
+/// Fused `X ^= V[j]` + `scryptBlockMix` for fixed `r = 16`, eliminating both
+/// the separate XOR pass over `X` and the `Y -> X` copy in `ROMix` phase 2.
+priv fn scrypt_block_mix_xor_r16(
+    src: [u32],
+    v_slice: [u32],
+    mut dst: [u32],
+) requires src.len == 512u64 && v_slice.len == 512u64 && dst.len == 512u64 {
+    let d0: simd<u32, 4> = std.simd.u32x4.load_slice(src, 496u64) ^ std.simd.u32x4.load_slice(v_slice, 496u64)
+    let d1: simd<u32, 4> = std.simd.u32x4.load_slice(src, 500u64) ^ std.simd.u32x4.load_slice(v_slice, 500u64)
+    let d2: simd<u32, 4> = std.simd.u32x4.load_slice(src, 504u64) ^ std.simd.u32x4.load_slice(v_slice, 504u64)
+    let d3: simd<u32, 4> = std.simd.u32x4.load_slice(src, 508u64) ^ std.simd.u32x4.load_slice(v_slice, 508u64)
+
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let off: u64 = i * 16u64
+        d0 = d0 ^ std.simd.u32x4.load_slice(src, off + 0u64) ^ std.simd.u32x4.load_slice(v_slice, off + 0u64)
+        d1 = d1 ^ std.simd.u32x4.load_slice(src, off + 4u64) ^ std.simd.u32x4.load_slice(v_slice, off + 4u64)
+        d2 = d2 ^ std.simd.u32x4.load_slice(src, off + 8u64) ^ std.simd.u32x4.load_slice(v_slice, off + 8u64)
+        d3 = d3 ^ std.simd.u32x4.load_slice(src, off + 12u64) ^ std.simd.u32x4.load_slice(v_slice, off + 12u64)
+        salsa20_8_diag(mut d0, mut d1, mut d2, mut d3)
+        let dst_off: u64 = if (i & 1u64) == 0u64 {
+            (i >> 1u64) * 16u64
+        } else {
+            (16u64 + (i >> 1u64)) * 16u64
+        }
+        std.simd.u32x4.store_slice(d0, mut dst, dst_off + 0u64)
+        std.simd.u32x4.store_slice(d1, mut dst, dst_off + 4u64)
+        std.simd.u32x4.store_slice(d2, mut dst, dst_off + 8u64)
+        std.simd.u32x4.store_slice(d3, mut dst, dst_off + 12u64)
+        i += 1u64
+    }
+}
+
+/// Copy one 512-word (`2 KiB`) diagonal block into `V[v_offset..]` using
+/// 256-bit `std.simd.u32x8` loads/stores.
+@inline(always)
+priv fn scrypt_copy_block_to_v(
+    src: [u32],
+    mut v_dst: [u32],
+) requires src.len == 512u64 && v_dst.len == 512u64 {
+    let k: u64 = 0u64
+    while k < 512u64 {
+        let chunk: simd<u32, 8> = std.simd.u32x8.load_slice(src, k)
+        std.simd.u32x8.store_slice(chunk, mut v_dst, k)
+        k += 8u64
+    }
+}
+
+/// Fixed Better Auth password KDF (`N = 16384`, `r = 16`, `p = 1`, `dkLen = 64`)
+/// using `std.crypto.pbkdf2_hmac_sha256_into`, diagonal-SIMD `ROMix`, and a
+/// caller-pooled 32 MiB `V` scratch buffer (eliminating per-call `mmap`/`munmap`
+/// and 8,192 minor page faults while still wiping all secret state before return).
+priv fn scrypt_better_auth_with_v(
+    password: [u8],
+    salt: [u8],
+    mut v: Vec<u32>,
+) -> Vec<u8> fails { AuthError } {
+    if v.len() != SCRYPT_V_WORDS {
+        fail scrypt_invalid()
+    }
+    let b_bytes: [u8; 2048] = [0u8; 2048]
+    defer std.mem.volatile_zero_slice<u8>(mut b_bytes)
+    try {
+        std.crypto.pbkdf2_hmac_sha256_into(password, salt, 1u32, mut b_bytes)?
+    } catch {
+        _ => fail scrypt_invalid(),
+    }
+
+    let x: [u32; 512] = [0u32; 512]
+    let y: [u32; 512] = [0u32; 512]
+    defer std.mem.volatile_zero_slice<u32>(mut x)
+    defer std.mem.volatile_zero_slice<u32>(mut y)
+
+    scrypt_bytes_to_diag(b_bytes, mut x)
+
+    // Phase 1: store X_i into V[i] and mix (ping-pong x <-> y, 2 steps per iter).
+    let i: u64 = 0u64
+    while i < SCRYPT_N {
+        let off0: u64 = i * SCRYPT_BLOCK_WORDS
+        scrypt_copy_block_to_v(x, mut v.slice_mut(off0, off0 + SCRYPT_BLOCK_WORDS))
+        scrypt_block_mix_r16(x, mut y)
+
+        let off1: u64 = (i + 1u64) * SCRYPT_BLOCK_WORDS
+        scrypt_copy_block_to_v(y, mut v.slice_mut(off1, off1 + SCRYPT_BLOCK_WORDS))
+        scrypt_block_mix_r16(y, mut x)
+
+        i += 2u64
+    }
+
+    // Phase 2: random lookup V[j] with fused XOR + BlockMix (ping-pong x <-> y).
+    // In diagonal layout, word 0 of the last 64-byte block (x0) stays at index 496.
+    i = 0u64
+    while i < SCRYPT_N {
+        let j0: u64 = (x[496u64] & 16383u32).to_u64()
+        let voff0: u64 = j0 * SCRYPT_BLOCK_WORDS
+        scrypt_block_mix_xor_r16(x, v.view_of()[voff0..(voff0 + SCRYPT_BLOCK_WORDS)], mut y)
+
+        let j1: u64 = (y[496u64] & 16383u32).to_u64()
+        let voff1: u64 = j1 * SCRYPT_BLOCK_WORDS
+        scrypt_block_mix_xor_r16(y, v.view_of()[voff1..(voff1 + SCRYPT_BLOCK_WORDS)], mut x)
+
+        i += 2u64
+    }
+
+    scrypt_diag_to_bytes(x, mut b_bytes)
+
+    let out_arr: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero_slice<u8>(mut out_arr)
+    try {
+        std.crypto.pbkdf2_hmac_sha256_into(password, b_bytes, 1u32, mut out_arr)?
+    } catch {
+        _ => fail scrypt_invalid(),
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(SCRYPT_DKLEN)
+    out.push_bytes(out_arr)
+    out
+}
+
+/// Derives a key with Blood's public `std.crypto.scrypt` under validated
+/// RFC 7914 parameters (used for parameterized RFC 7914 KAT coverage).
 priv fn scrypt_with_params(
     password: [u8],
     salt: [u8],
@@ -48,22 +359,6 @@ priv fn scrypt_with_params(
         err => fail scrypt_error(err),
     };
     out
-}
-
-/// Fixed Better Auth password KDF: scrypt with `N = 16384` (`log_n = 14`),
-/// `r = 16`, `p = 1`, and a 64-byte derived key.
-priv fn scrypt_better_auth(
-    password: [u8],
-    salt: [u8],
-) -> Vec<u8> fails { AuthError } {
-    scrypt_with_params(
-        password,
-        salt,
-        SCRYPT_LOG_N,
-        SCRYPT_R.to_u32(),
-        SCRYPT_P.to_u32(),
-        SCRYPT_DKLEN,
-    )?
 }
 
 /// RFC 7914 scrypt wrapper over `std.crypto.scrypt`: `password` and `salt` are

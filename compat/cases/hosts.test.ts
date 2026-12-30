@@ -80,6 +80,7 @@ function startupToml(overrides: {
   plugins?: string[];
   maxHeaderBytes?: number;
   idGeneration?: string;
+  serverExtra?: string[];
   authExtra?: string[];
 }): string {
   const secretEnv = overrides.secretEnv ?? "BETTER_AUTH_SECRET";
@@ -100,6 +101,7 @@ function startupToml(overrides: {
     "port = 0",
     'ready_host = "127.0.0.1"',
     "ready_port = 0",
+    ...(overrides.serverExtra ?? []),
     "",
     "[server.pool]",
     "max_size = 2",
@@ -293,6 +295,44 @@ describe("host startup validation", () => {
       expect(result.stderr).not.toContain(SYNTHETIC_SECRET);
       expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
       expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
+    },
+    { timeout: 120_000 },
+  );
+
+  it(
+    "validates [server] workers, max_in_flight, and password_kdf_budget_bytes before serving",
+    async () => {
+      const accepted = await runStartup(
+        startupToml({
+          serverExtra: [
+            "workers = 4",
+            "max_in_flight = 128",
+            "password_kdf_budget_bytes = 134250496",
+          ],
+        }),
+        startupEnv(),
+      );
+      expect(accepted.exitCode).not.toBeNull();
+      expect(accepted.stderr).not.toContain("invalid_config");
+      expect(accepted.stderr).not.toContain(SYNTHETIC_SECRET);
+      expect(accepted.stderr).not.toContain(SYNTHETIC_DB_URL);
+
+      for (const badServerLine of [
+        "max_in_flight = 0",
+        "password_kdf_budget_bytes = 1024",
+      ]) {
+        const rejected = await runStartup(
+          startupToml({ serverExtra: [badServerLine] }),
+          startupEnv(),
+        );
+        expect(rejected.exitCode).not.toBe(0);
+        expect(rejected.exitCode).not.toBeNull();
+        expect(rejected.ready).toBe(false);
+        expect(rejected.stderr).toContain("invalid_config");
+        expect(rejected.stderr).not.toContain(SYNTHETIC_SECRET);
+        expect(rejected.stderr).not.toContain(SYNTHETIC_DB_URL);
+        expect(rejected.stderr).not.toContain(SYNTHETIC_PASSWORD);
+      }
     },
     { timeout: 120_000 },
   );
