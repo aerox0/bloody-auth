@@ -209,6 +209,28 @@ pub fn KeyRing.empty() -> KeyRing {
 pub enum RateLimitStorage {
     Memory,
     Database,
+    SecondaryStorage,
+}
+
+/// Optional secondary key-value storage configuration (`options.secondaryStorage`,
+/// `options.session.storeSessionInDatabase`, `options.session.preserveSessionInDatabase`).
+@derive(Eq)
+pub struct SecondaryStorageSettings {
+    pub enabled: bool = false,
+    pub kind: str = "redis",
+    pub key_prefix: str = "better-auth:",
+    pub store_session_in_database: bool = false,
+    pub preserve_session_in_database: bool = false,
+}
+
+pub fn SecondaryStorageSettings.default() -> SecondaryStorageSettings {
+    SecondaryStorageSettings {
+        enabled: false,
+        kind: "redis".clone(),
+        key_prefix: DEFAULT_SECONDARY_STORAGE_KEY_PREFIX.clone(),
+        store_session_in_database: false,
+        preserve_session_in_database: false,
+    }
 }
 
 /// One static rate-limit override. Patterns are relative to the configured
@@ -4808,6 +4830,7 @@ pub struct Config {
     pub base_url_allowed_hosts: Vec<str> = Vec.new<str>(),
     pub base_url_fallback: str = "",
     pub base_url_protocol: str = "",
+    pub secondary_storage: SecondaryStorageSettings = SecondaryStorageSettings.default(),
 }
 
 pub fn Limits.default() -> Limits {
@@ -5211,6 +5234,38 @@ priv fn validate_key_ring(keys: KeyRing) -> () fails { AuthError } {
     }
 }
 
+priv fn valid_secondary_key_prefix(prefix: str) -> bool {
+    if prefix.len > MAX_SECONDARY_STORAGE_KEY_PREFIX_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        let b: u8 = prefix.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_secondary_storage(config: Config) -> () fails { AuthError } {
+    let sec: SecondaryStorageSettings = config.secondary_storage
+    if sec.enabled {
+        if sec.kind != "redis" && sec.kind != "memory" {
+            fail invalid_config()
+        }
+        if !valid_secondary_key_prefix(sec.key_prefix.clone()) {
+            fail invalid_config()
+        }
+    }
+    if config.limits.rate_limit_storage is RateLimitStorage.SecondaryStorage
+        && !sec.enabled
+    {
+        fail invalid_config()
+    }
+}
+
 priv fn validate_limits(limits: Limits) -> () fails { AuthError } {
     if limits.max_body_bytes == 0u64 || limits.max_header_bytes == 0u64 {
         fail invalid_config()
@@ -5425,7 +5480,7 @@ priv fn valid_verification_mode(mode: VerificationIdentifierMode, salt: str) -> 
 
 priv fn validate_verification(config: Config) -> () fails { AuthError } {
     let settings: VerificationSettings = config.verification
-    if !settings.store_in_database {
+    if !settings.store_in_database && !config.secondary_storage.enabled {
         fail unsupported_feature()
     }
     if !valid_verification_mode(settings.identifier_mode, settings.identifier_salt.clone()) {
@@ -11229,6 +11284,7 @@ pub fn validate_config(config: Config) -> () fails { AuthError } {
         fail invalid_config()
     }
     validate_limits(config.limits)?
+    validate_secondary_storage(config.clone())?
     validate_request_policy(config.clone())?
     validate_verification(config.clone())?
     validate_verification_hooks(config.verification_hooks.clone())?

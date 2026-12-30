@@ -428,6 +428,7 @@ priv layer AuthExchange(auth: bloody_auth.Auth): http.Exchange needs {
     bloody_auth.OAuthContext,
     bloody_auth.OrganizationServices,
     http.Client,
+    bloody_auth.SecondaryStorage,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let max_body: u64 = auth.config.limits.max_body_bytes
@@ -853,6 +854,7 @@ priv fn execute_direct(
     bloody_auth.OAuthContext,
     bloody_auth.OrganizationServices,
     http.Client,
+    bloody_auth.SecondaryStorage,
 } {
     if operation.starts_with("identity.")
         || operation.starts_with("mapping.")
@@ -1079,6 +1081,7 @@ priv fn ipc_handle_line(
     bloody_auth.OAuthContext,
     bloody_auth.OrganizationServices,
     http.Client,
+    bloody_auth.SecondaryStorage,
 } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() {
@@ -1160,6 +1163,7 @@ priv fn ipc_loop(
     bloody_auth.OrganizationServices,
     bloody_auth.EmailServices,
     http.Client,
+    bloody_auth.SecondaryStorage,
 } {
     let poll: std.sys.Poller = try {
         std.sys.Poll.open()?
@@ -1291,6 +1295,7 @@ priv fn run_ipc_context(
     bloody_auth.VerificationHooks,
     bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
+    bloody_auth.SecondaryStorage,
 } {
     let pool_result: Result<sql.pg.PoolConfig, bloody_auth_settings.HostError> = pool_config_for(ctx.settings)
     let pool_cfg: sql.pg.PoolConfig = match pool_result {
@@ -1359,6 +1364,7 @@ priv fn run_ipc_shared(
     bloody_auth.VerificationHooks,
     bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
+    bloody_auth.SecondaryStorage,
 } {
     std.sync.Shared.with_mutex<IpcContext, bool>(
         ipc_shared,
@@ -1366,6 +1372,61 @@ priv fn run_ipc_shared(
             run_ipc_context(ctx, handle, stop)
         },
     )
+}
+
+priv fn run_sidecar_inner(
+    ctx: IpcContext,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<bool, bloody_auth_settings.HostError> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    crypto.Crypto,
+    tls.Tls,
+    sql.Db,
+    ProbeDirect,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    bloody_auth.CacheSigner,
+    bloody_auth.SecondaryStorage,
+} fails { bloody_auth_settings.HostError } {
+    let sidecar_delivery: bloody_auth.DeliveryRuntime = ctx.settings.delivery.clone()
+    let sidecar_oauth: bloody_auth.OAuthRuntime = ctx.settings.oauth.clone()
+    let sidecar_roots: Option<std.sys.RootSource> =
+        host_root_source(sidecar_delivery.clone(), sidecar_oauth.clone())
+    provide { bloody_auth.DeliveryTlsRoots(sidecar_roots) } {
+        provide {
+            bloody_auth.IdentityHooks.None,
+            bloody_auth.VerificationHooks.None,
+            bloody_auth.VerificationCleanup.Default,
+            bloody_auth.PasswordKdfBudget.Limited(
+                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+            ),
+            bloody_auth.CacheSigner.Default,
+            bloody_auth.EmailServices.None,
+            bloody_auth.OAuthProviderService.None,
+            bloody_auth.SsoDnsService.Live(ctx.settings.config.sso.dns_resolver.clone()),
+            bloody_auth.OAuthContext.None,
+            bloody_auth.OrganizationServices.None,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {
+                allow_http: false,
+                allow_private_ips: sidecar_delivery.allow_private_ips || sidecar_oauth.allow_private_ips,
+            }),
+        } {
+            check_schema_host(ctx.settings.config.clone())?
+            seed_oauth_resources_host(ctx.settings.config.clone())?
+            print_ready(0u16, 0u16, false)?
+            let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
+            Result.Ok(ok)
+        }
+    }
 }
 
 pub fn run_sidecar(path: str) -> u8 needs {
@@ -1401,34 +1462,51 @@ pub fn run_sidecar(path: str) -> u8 needs {
             return 1u8
         },
     }
+    let sec_cfg: bloody_auth.SecondaryStorageSettings = ctx.settings.config.secondary_storage.clone()
+    let redis_cfg_opt: Option<redis.Config> = if sec_cfg.enabled && sec_cfg.kind == "redis" {
+        let url: str = match ctx.settings.secondary_storage_url.clone() {
+            .Some(v) => v,
+            .None => {
+                report_probe_error("missing_secondary_storage_url".clone())
+                return 1u8
+            },
+        }
+        let parsed: Result<redis.Config, bloody_auth_settings.HostError> = try {
+            Result.Ok(parse_redis_config(url)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match parsed {
+            .Ok(cfg) => .Some(cfg),
+            .Err(err) => {
+                report_probe_error(err.code.clone())
+                return 1u8
+            },
+        }
+    } else {
+        .None
+    }
     let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     let outcome: Result<bool, bloody_auth_settings.HostError> = try {
-        let sidecar_delivery: bloody_auth.DeliveryRuntime = ctx.settings.delivery.clone()
-        let sidecar_oauth: bloody_auth.OAuthRuntime = ctx.settings.oauth.clone()
-        let sidecar_roots: Option<std.sys.RootSource> =
-            host_root_source(sidecar_delivery.clone(), sidecar_oauth.clone())
-        provide { bloody_auth.DeliveryTlsRoots(sidecar_roots) } {
-            provide {
-                sql.pg.Open(pool_cfg),
-                bloody_auth.IdentityHooks.None,
-                bloody_auth.VerificationHooks.None,
-                bloody_auth.VerificationCleanup.Default,
-                bloody_auth.PasswordKdfBudget.Limited(
-                    bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
-                ),
-                bloody_auth.CacheSigner.Default,
-                bloody_auth.EmailServices.None, bloody_auth.OAuthProviderService.None, bloody_auth.SsoDnsService.Live(ctx.settings.config.sso.dns_resolver.clone()), bloody_auth.OAuthContext.None, bloody_auth.OrganizationServices.None,
-                http.DnsLookup,
-                http.ClientFetch(http.ClientFetchConfig {
-                    allow_http: false,
-                    allow_private_ips: sidecar_delivery.allow_private_ips || sidecar_oauth.allow_private_ips,
-                }),
-            } {
-                check_schema_host(ctx.settings.config.clone())?
-                seed_oauth_resources_host(ctx.settings.config.clone())?
-            print_ready(0u16, 0u16, false)?
-                let ok: bool = ipc_loop(ctx.auth, ctx.settings, stop)
-                Result.Ok(ok)
+        provide { sql.pg.Open(pool_cfg) } {
+            if sec_cfg.enabled && sec_cfg.kind == "redis" {
+                match redis_cfg_opt {
+                    .Some(rcfg) => provide { RedisSecondaryStorage(rcfg, sec_cfg.key_prefix.clone()) } {
+                        run_sidecar_inner(ctx, stop)?
+                    },
+                    .None => Result.Err(bloody_auth_settings.HostError.new(
+                        "missing_secondary_storage_url",
+                        "missing redis secondary storage configuration",
+                    )),
+                }
+            } else if sec_cfg.enabled && sec_cfg.kind == "memory" {
+                provide { bloody_auth.SecondaryStorage.Memory } {
+                    run_sidecar_inner(ctx, stop)?
+                }
+            } else {
+                provide { bloody_auth.SecondaryStorage.None } {
+                    run_sidecar_inner(ctx, stop)?
+                }
             }
         }
     } catch {
@@ -1436,6 +1514,11 @@ pub fn run_sidecar(path: str) -> u8 needs {
             code: code.clone(),
             message: message.clone(),
         }),
+        bloody_auth.SecondaryStorageError.Unavailable { .. }
+        | bloody_auth.SecondaryStorageError.InvalidConfig { .. } => Result.Err(bloody_auth_settings.HostError.new(
+            "secondary_storage_error",
+            "secondary storage initialization failed",
+        )),
         _ => Result.Err(bloody_auth_settings.HostError.new("database_error", "database operation failed")),
     }
     std.sync.Shared.release_atomic<bool>(move stop)
@@ -1502,6 +1585,7 @@ priv fn serve_bound(
     bloody_auth.VerificationCleanup,
     bloody_auth.CacheSigner,
     bloody_auth.OAuthCustomProvider,
+    bloody_auth.SecondaryStorage,
 } fails { bloody_auth_settings.HostError } {
     let ipc_context: IpcContext = if ipc {
         let ipc_prepared: Result<IpcContext, bloody_auth_settings.HostError> =
@@ -1763,18 +1847,68 @@ priv fn host_http(path: str, ipc: bool) -> Result<(), bloody_auth_settings.HostE
         .Ok(value) => value,
         .Err(err) => return Result.Err(err),
     }
+    let sec_cfg: bloody_auth.SecondaryStorageSettings = settings.config.secondary_storage.clone()
+    let redis_cfg_opt: Option<redis.Config> = if sec_cfg.enabled && sec_cfg.kind == "redis" {
+        let url: str = match settings.secondary_storage_url.clone() {
+            .Some(v) => v,
+            .None => return Result.Err(bloody_auth_settings.HostError.new(
+                "missing_secondary_storage_url",
+                "missing redis secondary storage URL",
+            )),
+        }
+        let parsed: Result<redis.Config, bloody_auth_settings.HostError> = try {
+            Result.Ok(parse_redis_config(url)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match parsed {
+            .Ok(cfg) => .Some(cfg),
+            .Err(err) => return Result.Err(err),
+        }
+    } else {
+        .None
+    }
     let outcome: Result<(), bloody_auth_settings.HostError> = try {
         provide { sql.pg.Open(pool_cfg) } {
-            check_schema_host(settings.config.clone())?
-            seed_oauth_resources_host(settings.config.clone())?
-            serve_bound(settings, auth, path, ipc)?
-            Result.Ok(())
+            if sec_cfg.enabled && sec_cfg.kind == "redis" {
+                match redis_cfg_opt {
+                    .Some(rcfg) => provide { RedisSecondaryStorage(rcfg, sec_cfg.key_prefix.clone()) } {
+                        check_schema_host(settings.config.clone())?
+                        seed_oauth_resources_host(settings.config.clone())?
+                        serve_bound(settings, auth, path, ipc)?
+                        Result.Ok(())
+                    },
+                    .None => Result.Err(bloody_auth_settings.HostError.new(
+                        "missing_secondary_storage_url",
+                        "missing redis secondary storage URL",
+                    )),
+                }
+            } else if sec_cfg.enabled && sec_cfg.kind == "memory" {
+                provide { bloody_auth.SecondaryStorage.Memory } {
+                    check_schema_host(settings.config.clone())?
+                    seed_oauth_resources_host(settings.config.clone())?
+                    serve_bound(settings, auth, path, ipc)?
+                    Result.Ok(())
+                }
+            } else {
+                provide { bloody_auth.SecondaryStorage.None } {
+                    check_schema_host(settings.config.clone())?
+                    seed_oauth_resources_host(settings.config.clone())?
+                    serve_bound(settings, auth, path, ipc)?
+                    Result.Ok(())
+                }
+            }
         }
     } catch {
         bloody_auth_settings.HostError { code, message } => Result.Err(bloody_auth_settings.HostError {
             code: code.clone(),
             message: message.clone(),
         }),
+        bloody_auth.SecondaryStorageError.Unavailable { .. }
+        | bloody_auth.SecondaryStorageError.InvalidConfig { .. } => Result.Err(bloody_auth_settings.HostError.new(
+            "secondary_storage_error",
+            "secondary storage initialization failed",
+        )),
         _ => Result.Err(bloody_auth_settings.HostError.new("database_error", "database operation failed")),
     }
     outcome

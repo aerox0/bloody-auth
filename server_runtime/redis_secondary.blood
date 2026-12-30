@@ -1,0 +1,519 @@
+namespace bloody_auth_server_runtime
+
+priv const REDIS_POOL_MAX_SIZE: u64 = 16u64
+priv const REDIS_POOL_IDLE_TTL_NS: u64 = 60_000_000_000u64
+priv const REDIS_POOL_MAX_LIFETIME_NS: u64 = 1_800_000_000_000u64
+
+priv const REDIS_GETDEL_LUA: str =
+    "local value = redis.call(\"GET\", KEYS[1])\nif value ~= false then\n  redis.call(\"DEL\", KEYS[1])\nend\nreturn value\n"
+
+// Matches `@better-auth/redis-storage`: INCR then set EXPIRE only when the
+// counter was just created (`value == 1`), so the window is fixed from first
+// creation and never extended.
+priv const REDIS_INCREMENT_LUA: str =
+    "local value = redis.call(\"INCR\", KEYS[1])\nif value == 1 then\n  redis.call(\"EXPIRE\", KEYS[1], ARGV[1])\nend\nreturn value\n"
+
+/// Validate and parse a `redis://` or `rediss://` URL without leaking credentials.
+pub fn parse_redis_config(url: str) -> redis.Config fails { bloody_auth_settings.HostError } {
+    let trimmed: str = url.trim()
+    if trimmed.is_empty() {
+        fail bloody_auth_settings.HostError.new(
+            "invalid_config",
+            "secondary storage redis URL must not be empty",
+        )
+    }
+    let cfg: redis.Config = try {
+        redis.Config.from_url(trimmed)?
+    } catch {
+        _ => fail bloody_auth_settings.HostError.new(
+            "invalid_config",
+            "secondary storage redis URL is invalid",
+        ),
+    }
+    let _ = try {
+        redis.validate_config(cfg.clone())?
+    } catch {
+        _ => fail bloody_auth_settings.HostError.new(
+            "invalid_config",
+            "secondary storage redis configuration is invalid",
+        ),
+    }
+    cfg
+}
+
+priv fn redis_now_ns() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0i64 { 0u64 } else { ns.to_u64() }
+}
+
+priv fn redis_close_vec(move clients: Vec<redis.Client>) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    tls.Tls,
+} {
+    for client in move clients {
+        client.close()
+    }
+}
+
+priv fn redis_acquire(
+    pool_mutex: std.sync.Shared<std.sync.Mutex<pool.Pool<redis.Client>>>,
+    config: redis.Config,
+) -> (redis.Client, pool.LeaseTicket, bool) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { bloody_auth.SecondaryStorageError } {
+    let now_ns: u64 = redis_now_ns()
+    let (acquired, retired): (
+        Result<pool.AcquireOutcome<redis.Client>, pool.Error>,
+        Vec<redis.Client>,
+    ) = std.sync.Shared.with_mutex<
+        pool.Pool<redis.Client>,
+        (Result<pool.AcquireOutcome<redis.Client>, pool.Error>, Vec<redis.Client>),
+    >(
+        pool_mutex,
+        |mut p: pool.Pool<redis.Client>| -> (
+            Result<pool.AcquireOutcome<redis.Client>, pool.Error>,
+            Vec<redis.Client>,
+        ) {
+            let outcome: Result<pool.AcquireOutcome<redis.Client>, pool.Error> = try {
+                Result.Ok(p.acquire(now_ns)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let expired: Vec<redis.Client> = p.drain_retired()
+            (move outcome, move expired)
+        },
+    )
+    redis_close_vec(move retired)
+    match move acquired {
+        .Ok(.Reused { value, ticket }) => (move value, move ticket, true),
+        .Ok(.Create { ticket }) => {
+            let connected: Result<redis.Client, redis.Error> = try {
+                Result.Ok(redis.Client.connect(config)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move connected {
+                .Ok(client) => (move client, move ticket, false),
+                .Err(_) => {
+                    std.sync.Shared.with_mutex<pool.Pool<redis.Client>, ()>(
+                        pool_mutex,
+                        |mut p: pool.Pool<redis.Client>| {
+                            p.discard(move ticket)
+                        },
+                    )
+                    fail bloody_auth.SecondaryStorageError.Unavailable(
+                        "failed to connect to redis secondary storage".clone(),
+                    )
+                },
+            }
+        },
+        .Err(_) => fail bloody_auth.SecondaryStorageError.Unavailable(
+            "redis secondary storage pool exhausted".clone(),
+        ),
+    }
+}
+
+priv fn redis_release(
+    pool_mutex: std.sync.Shared<std.sync.Mutex<pool.Pool<redis.Client>>>,
+    move client: redis.Client,
+    move ticket: pool.LeaseTicket,
+    healthy: bool,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    tls.Tls,
+} {
+    let now_ns: u64 = redis_now_ns()
+    let keep_healthy: bool = healthy && !client.is_closed()
+    let to_close: Option<redis.Client> =
+        std.sync.Shared.with_mutex<pool.Pool<redis.Client>, Option<redis.Client>>(
+            pool_mutex,
+            |mut p: pool.Pool<redis.Client>| -> Option<redis.Client> {
+                p.release_if_healthy(move ticket, move client, keep_healthy, now_ns)
+            },
+        )
+    match move to_close {
+        .Some(c) => c.close(),
+        .None => (),
+    }
+}
+
+priv fn redis_is_unknown_command(err: redis.Error) -> bool {
+    match err {
+        .Server(srv) => {
+            let msg: str = srv.message()
+            msg.contains("unknown command") || msg.contains("UNKNOWN COMMAND")
+        },
+        _ => false,
+    }
+}
+
+priv fn redis_value_to_opt_str(value: redis.Value) -> Result<Option<str>, bloody_auth.SecondaryStorageError> {
+    match value {
+        .Null => Result.Ok(.None),
+        .SimpleString(s) => Result.Ok(.Some(s.clone())),
+        .Bulk(bytes) => try {
+            Result.Ok(.Some(std.bytes.to_str(bytes.view_of())?))
+        } catch {
+            _ => Result.Err(bloody_auth.SecondaryStorageError.Unavailable(
+                "redis returned non-utf8 value".clone(),
+            )),
+        },
+        _ => Result.Err(bloody_auth.SecondaryStorageError.Unavailable(
+            "redis returned unexpected value type".clone(),
+        )),
+    }
+}
+
+priv fn redis_value_to_i64(value: redis.Value) -> Result<i64, bloody_auth.SecondaryStorageError> {
+    match value {
+        .Int(n) => Result.Ok(n),
+        _ => Result.Err(bloody_auth.SecondaryStorageError.Unavailable(
+            "redis increment returned unexpected value type".clone(),
+        )),
+    }
+}
+
+priv fn redis_run_get(
+    pool_mutex: std.sync.Shared<std.sync.Mutex<pool.Pool<redis.Client>>>,
+    config: redis.Config,
+    full_key: str,
+) -> Option<str> needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { bloody_auth.SecondaryStorageError } {
+    let attempt: u64 = 0u64
+    loop {
+        let (client, ticket, reused): (redis.Client, pool.LeaseTicket, bool) =
+            redis_acquire(pool_mutex, config.clone())?
+        let res: Result<Option<str>, redis.Error> = try {
+            Result.Ok(client.get_str(full_key.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(val) => {
+                redis_release(pool_mutex, move client, move ticket, true)
+                return val
+            },
+            .Err(_) => {
+                redis_release(pool_mutex, move client, move ticket, false)
+                if reused && attempt == 0u64 {
+                    attempt += 1u64
+                    continue
+                }
+                fail bloody_auth.SecondaryStorageError.Unavailable(
+                    "redis get failed".clone(),
+                )
+            },
+        }
+    }
+}
+
+priv fn redis_run_set(
+    pool_mutex: std.sync.Shared<std.sync.Mutex<pool.Pool<redis.Client>>>,
+    config: redis.Config,
+    full_key: str,
+    value: str,
+    ttl_seconds: Option<u64>,
+) -> () needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { bloody_auth.SecondaryStorageError } {
+    let attempt: u64 = 0u64
+    loop {
+        let (client, ticket, reused): (redis.Client, pool.LeaseTicket, bool) =
+            redis_acquire(pool_mutex, config.clone())?
+        let res: Result<(), redis.Error> = try {
+            match ttl_seconds {
+                .Some(ttl) => if ttl > 0u64 {
+                    client.set_ex(full_key.clone(), value.clone(), ttl)?
+                } else {
+                    client.set(full_key.clone(), value.clone())?
+                },
+                .None => client.set(full_key.clone(), value.clone())?,
+            }
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(()) => {
+                redis_release(pool_mutex, move client, move ticket, true)
+                return
+            },
+            .Err(_) => {
+                redis_release(pool_mutex, move client, move ticket, false)
+                if reused && attempt == 0u64 {
+                    attempt += 1u64
+                    continue
+                }
+                fail bloody_auth.SecondaryStorageError.Unavailable(
+                    "redis set failed".clone(),
+                )
+            },
+        }
+    }
+}
+
+priv fn redis_run_delete(
+    pool_mutex: std.sync.Shared<std.sync.Mutex<pool.Pool<redis.Client>>>,
+    config: redis.Config,
+    full_key: str,
+) -> () needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { bloody_auth.SecondaryStorageError } {
+    let attempt: u64 = 0u64
+    loop {
+        let (client, ticket, reused): (redis.Client, pool.LeaseTicket, bool) =
+            redis_acquire(pool_mutex, config.clone())?
+        let res: Result<i64, redis.Error> = try {
+            Result.Ok(client.del(full_key.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(_) => {
+                redis_release(pool_mutex, move client, move ticket, true)
+                return
+            },
+            .Err(_) => {
+                redis_release(pool_mutex, move client, move ticket, false)
+                if reused && attempt == 0u64 {
+                    attempt += 1u64
+                    continue
+                }
+                fail bloody_auth.SecondaryStorageError.Unavailable(
+                    "redis delete failed".clone(),
+                )
+            },
+        }
+    }
+}
+
+priv fn redis_run_get_and_delete(
+    pool_mutex: std.sync.Shared<std.sync.Mutex<pool.Pool<redis.Client>>>,
+    config: redis.Config,
+    full_key: str,
+) -> Option<str> needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { bloody_auth.SecondaryStorageError } {
+    let attempt: u64 = 0u64
+    loop {
+        let (client, ticket, reused): (redis.Client, pool.LeaseTicket, bool) =
+            redis_acquire(pool_mutex, config.clone())?
+        let res: Result<Option<str>, redis.Error> = try {
+            Result.Ok(client.getdel(full_key.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(val) => {
+                redis_release(pool_mutex, move client, move ticket, true)
+                return val
+            },
+            .Err(err) => {
+                if redis_is_unknown_command(err) {
+                    let keys: Vec<str> = Vec.new<str>()
+                    keys.push(full_key.clone())
+                    let args: Vec<str> = Vec.new<str>()
+                    let eval_res: Result<redis.Value, redis.Error> = try {
+                        Result.Ok(client.eval(REDIS_GETDEL_LUA, keys.view_of(), args.view_of())?)
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match eval_res {
+                        .Ok(v) => {
+                            redis_release(pool_mutex, move client, move ticket, true)
+                            match redis_value_to_opt_str(v) {
+                                .Ok(opt) => return opt,
+                                .Err(se) => fail se,
+                            }
+                        },
+                        .Err(_) => {
+                            redis_release(pool_mutex, move client, move ticket, false)
+                            fail bloody_auth.SecondaryStorageError.Unavailable(
+                                "redis get_and_delete failed".clone(),
+                            )
+                        },
+                    }
+                }
+                redis_release(pool_mutex, move client, move ticket, false)
+                if reused && attempt == 0u64 {
+                    attempt += 1u64
+                    continue
+                }
+                fail bloody_auth.SecondaryStorageError.Unavailable(
+                    "redis get_and_delete failed".clone(),
+                )
+            },
+        }
+    }
+}
+
+priv fn redis_run_increment(
+    pool_mutex: std.sync.Shared<std.sync.Mutex<pool.Pool<redis.Client>>>,
+    config: redis.Config,
+    full_key: str,
+    ttl_seconds: u64,
+) -> i64 needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { bloody_auth.SecondaryStorageError } {
+    if ttl_seconds == 0u64 {
+        fail bloody_auth.SecondaryStorageError.InvalidConfig(
+            "increment ttl must be positive".clone(),
+        )
+    }
+    let attempt: u64 = 0u64
+    loop {
+        let (client, ticket, reused): (redis.Client, pool.LeaseTicket, bool) =
+            redis_acquire(pool_mutex, config.clone())?
+        let keys: Vec<str> = Vec.new<str>()
+        keys.push(full_key.clone())
+        let args: Vec<str> = Vec.new<str>()
+        args.push("${ttl_seconds}")
+        let eval_res: Result<redis.Value, redis.Error> = try {
+            Result.Ok(client.eval(REDIS_INCREMENT_LUA, keys.view_of(), args.view_of())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match eval_res {
+            .Ok(v) => {
+                redis_release(pool_mutex, move client, move ticket, true)
+                match redis_value_to_i64(v) {
+                    .Ok(n) => return n,
+                    .Err(se) => fail se,
+                }
+            },
+            .Err(_) => {
+                redis_release(pool_mutex, move client, move ticket, false)
+                if reused && attempt == 0u64 {
+                    attempt += 1u64
+                    continue
+                }
+                fail bloody_auth.SecondaryStorageError.Unavailable(
+                    "redis increment failed".clone(),
+                )
+            },
+        }
+    }
+}
+
+priv struct RedisPoolHandle {
+    pub mutex: std.sync.Shared<std.sync.Mutex<pool.Pool<redis.Client>>>,
+}
+
+priv fn RedisPoolHandle.open() -> RedisPoolHandle fails { bloody_auth.SecondaryStorageError } {
+    let initial_pool: pool.Pool<redis.Client> = try {
+        pool.Pool.new<redis.Client>(pool.Config {
+            max_size: REDIS_POOL_MAX_SIZE,
+            min_idle: 0u64,
+            idle_ttl_ns: REDIS_POOL_IDLE_TTL_NS,
+            max_lifetime_ns: REDIS_POOL_MAX_LIFETIME_NS,
+            max_keys: 0u64,
+        })?
+    } catch {
+        _ => fail bloody_auth.SecondaryStorageError.InvalidConfig(
+            "failed to initialize redis pool".clone(),
+        ),
+    }
+    RedisPoolHandle {
+        mutex: std.sync.Shared.new_mutex<pool.Pool<redis.Client>>(move initial_pool),
+    }
+}
+
+priv fn RedisPoolHandle.close(move handle: RedisPoolHandle) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    tls.Tls,
+} {
+    let RedisPoolHandle { mutex } = move handle
+    std.sync.Shared.release_mutex_with<pool.Pool<redis.Client>>(
+        move mutex,
+        |move p: pool.Pool<redis.Client>| {
+            let idle: Vec<redis.Client> = p.into_idle()
+            redis_close_vec(move idle)
+        },
+    )
+}
+
+/// Pure-Blood pooled Redis provider for `bloody_auth.SecondaryStorage` backed
+/// by Blood's built-in `pkg/redis` and `pkg/pool` packages.
+///
+/// Honors `key_prefix` (default `"better-auth:"`) matching `@better-auth/redis-storage`,
+/// reuses warm TCP/TLS connections in LIFO order, supports `rediss://` via the
+/// ambient `tls.Tls` capability (so AWS-LC TLS swaps work automatically), and
+/// cleanly closes all idle connections on `provide` exit.
+pub layer RedisSecondaryStorage(
+    config: redis.Config,
+    key_prefix: str,
+): bloody_auth.SecondaryStorage needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { bloody_auth.SecondaryStorageError } {
+    let handle: RedisPoolHandle = RedisPoolHandle.open()?
+    defer RedisPoolHandle.close(move handle)
+
+    fn is_enabled() -> bool { true }
+
+    fn get(key: str) -> Option<str> fails { bloody_auth.SecondaryStorageError } {
+        redis_run_get(handle.mutex, config.clone(), "${key_prefix}${key}")?
+    }
+
+    fn set(key: str, value: str, ttl_seconds: Option<u64>) -> () fails { bloody_auth.SecondaryStorageError } {
+        redis_run_set(handle.mutex, config.clone(), "${key_prefix}${key}", value, ttl_seconds)?
+    }
+
+    fn delete(key: str) -> () fails { bloody_auth.SecondaryStorageError } {
+        redis_run_delete(handle.mutex, config.clone(), "${key_prefix}${key}")?
+    }
+
+    fn get_and_delete(key: str) -> Option<str> fails { bloody_auth.SecondaryStorageError } {
+        redis_run_get_and_delete(handle.mutex, config.clone(), "${key_prefix}${key}")?
+    }
+
+    fn increment(key: str, ttl_seconds: u64) -> i64 fails { bloody_auth.SecondaryStorageError } {
+        redis_run_increment(handle.mutex, config.clone(), "${key_prefix}${key}", ttl_seconds)?
+    }
+}

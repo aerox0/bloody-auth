@@ -401,6 +401,7 @@ priv fn identity_run_operation(
     bloody_auth.IdentityHooks,
     std.sys.Clock,
     std.sys.Random,
+    bloody_auth.SecondaryStorage,
 } {
     if operation == "identity.create" {
         let user: bloody_auth.User = identity_parse_user(input.clone())?
@@ -753,6 +754,7 @@ pub layer IdentityDirect: bloody_auth_server_runtime.ProbeDirect needs {
     OAuthFixtureStore,
     OtpSinkFixture,
     bloody_auth.OAuthCustomProvider,
+    bloody_auth.SecondaryStorage,
 } {
     fn execute(
         auth: bloody_auth.Auth,
@@ -813,7 +815,72 @@ pub layer IdentityDirect: bloody_auth_server_runtime.ProbeDirect needs {
                     bloody_auth.SsoDnsService.Live(settings.config.sso.dns_resolver.clone()),
                     ProbeOAuthContext(oauth_runtime.server_context_json.clone()),
                 } {
-                    if core_probe_handles(operation.clone()) {
+                    if settings.config.secondary_storage.enabled
+                        && settings.config.secondary_storage.kind == "redis"
+                    {
+                        let url: str = match settings.secondary_storage_url.clone() {
+                            .Some(v) => v,
+                            .None => return Result.Err(identity_input_error(
+                                "missing redis secondary storage URL",
+                            )),
+                        }
+                        let rcfg_res: Result<redis.Config, bloody_auth_settings.HostError> = try {
+                            Result.Ok(bloody_auth_server_runtime.parse_redis_config(url)?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        let rcfg: redis.Config = match rcfg_res {
+                            .Ok(v) => v,
+                            .Err(_) => return Result.Err(identity_input_error(
+                                "invalid redis secondary storage URL",
+                            )),
+                        }
+                        let run_res: Result<
+                            Result<std.json.Value, bloody_auth_server_runtime.IpcError>,
+                            bloody_auth.SecondaryStorageError,
+                        > = try {
+                            let inner: Result<std.json.Value, bloody_auth_server_runtime.IpcError> =
+                                provide {
+                                    bloody_auth_server_runtime.RedisSecondaryStorage(
+                                        rcfg,
+                                        settings.config.secondary_storage.key_prefix.clone(),
+                                    )
+                                } {
+                                    if core_probe_handles(operation.clone()) {
+                                        provide {
+                                            bloody_auth.CustomOperations.None,
+                                            bloody_auth.PasswordKdfBudget.Limited(
+                                                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                                            ),
+                                        } {
+                                            core_probe_execute(auth, operation, input)
+                                        }
+                                    } else if protocols_probe_handles(operation.clone()) {
+                                        provide {
+                                            bloody_auth.CustomOperations.None,
+                                            bloody_auth.PasswordKdfBudget.Limited(
+                                                bloody_auth.DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES,
+                                            ),
+                                        } {
+                                            protocols_probe_execute(auth, operation, input)
+                                        }
+                                    } else if test_utils_probe_handles(operation.clone()) {
+                                        test_utils_probe_execute(auth, operation, input)
+                                    } else {
+                                        identity_run_operation(auth, operation, input)
+                                    }
+                                }
+                            Result.Ok(inner)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match run_res {
+                            .Ok(v) => v,
+                            .Err(_) => Result.Err(identity_input_error(
+                                "redis secondary storage unavailable",
+                            )),
+                        }
+                    } else if core_probe_handles(operation.clone()) {
                         provide {
                             bloody_auth.CustomOperations.None,
                             bloody_auth.PasswordKdfBudget.Limited(

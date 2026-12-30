@@ -1,0 +1,1013 @@
+namespace bloody_auth
+
+pub const DEFAULT_SECONDARY_STORAGE_KEY_PREFIX: str = "better-auth:"
+pub const MAX_SECONDARY_STORAGE_KEY_PREFIX_BYTES: u64 = 128u64
+
+@derive(Eq)
+pub enum SecondaryStorageError {
+    Unavailable(str),
+    InvalidConfig(str),
+}
+
+/// Optional secondary key-value store matching Better Auth's `SecondaryStorage`
+/// contract (`get`, `set`, `delete`, `getAndDelete`, `increment`).
+///
+/// Provide `SecondaryStorage.None` when disabled (zero overhead),
+/// `SecondaryStorage.Memory` for in-process testing, or a durable/shared
+/// provider such as `bloody_auth_server_runtime.RedisSecondaryStorage` (backed
+/// by Blood's pure-Blood `pkg/redis` package).
+pub service SecondaryStorage {
+    fn is_enabled() -> bool;
+    fn get(key: str) -> Option<str> fails { SecondaryStorageError };
+    fn set(key: str, value: str, ttl_seconds: Option<u64>) -> () fails { SecondaryStorageError };
+    fn delete(key: str) -> () fails { SecondaryStorageError };
+    fn get_and_delete(key: str) -> Option<str> fails { SecondaryStorageError };
+    fn increment(key: str, ttl_seconds: u64) -> i64 fails { SecondaryStorageError };
+}
+
+/// Disabled no-op secondary storage provider. PostgreSQL remains the sole
+/// backing store when this layer is active.
+pub layer SecondaryStorage.None: SecondaryStorage {
+    fn is_enabled() -> bool { false }
+    fn get(_key: str) -> Option<str> fails { SecondaryStorageError } { Option.None }
+    fn set(_key: str, _value: str, _ttl_seconds: Option<u64>) -> () fails { SecondaryStorageError } {}
+    fn delete(_key: str) -> () fails { SecondaryStorageError } {}
+    fn get_and_delete(_key: str) -> Option<str> fails { SecondaryStorageError } { Option.None }
+    fn increment(_key: str, _ttl_seconds: u64) -> i64 fails { SecondaryStorageError } {
+        fail SecondaryStorageError.Unavailable("secondary storage is not configured".clone())
+    }
+}
+
+@derive(Eq)
+priv struct MemorySecondaryEntry {
+    pub key: str,
+    pub value: str,
+    pub expires_at_ms: Option<i64>,
+}
+
+priv fn memory_secondary_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn memory_entry_live(entry: MemorySecondaryEntry, now_ms: i64) -> bool {
+    match entry.expires_at_ms {
+        .None => true,
+        .Some(exp) => now_ms < exp,
+    }
+}
+
+priv fn memory_sweep_expired(mut entries: Vec<MemorySecondaryEntry>, now_ms: i64) {
+    let live: Vec<MemorySecondaryEntry> = Vec.new<MemorySecondaryEntry>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if memory_entry_live(entries[i].clone(), now_ms) {
+            live.push(entries[i].clone())
+        }
+        i += 1u64
+    }
+    entries = live
+}
+
+priv fn memory_find_index(entries: Vec<MemorySecondaryEntry>, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn memory_remove_index(mut entries: Vec<MemorySecondaryEntry>, idx: u64) {
+    let out: Vec<MemorySecondaryEntry> = Vec.with_capacity<MemorySecondaryEntry>(
+        std.u64.saturating_sub(entries.len(), 1u64),
+    )
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i != idx {
+            out.push(entries[i].clone())
+        }
+        i += 1u64
+    }
+    entries = out
+}
+
+priv fn memory_parse_i64(text: str) -> Option<i64> {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let start: u64 = 0u64
+    let negative: bool = false
+    if trimmed.byte(0u64) == 45u8 {
+        negative = true
+        start = 1u64
+    }
+    if start >= trimmed.len {
+        return .None
+    }
+    let acc: i64 = 0i64
+    let i: u64 = start
+    while i < trimmed.len {
+        let b: u8 = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    .Some(if negative { 0i64 - acc } else { acc })
+}
+
+/// In-process `SecondaryStorage` provider with exact Better Auth TTL, atomic
+/// `get_and_delete`, and fixed-window `increment` semantics (suitable for unit
+/// tests and single-process embedding).
+pub layer SecondaryStorage.Memory: SecondaryStorage needs { std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<Vec<MemorySecondaryEntry>>> =
+        std.sync.Shared.new_mutex<Vec<MemorySecondaryEntry>>(
+            Vec.new<MemorySecondaryEntry>(),
+        )
+
+    fn is_enabled() -> bool { true }
+
+    fn get(key: str) -> Option<str> fails { SecondaryStorageError } {
+        let now_ms: i64 = memory_secondary_now_ms()
+        std.sync.Shared.with_mutex<Vec<MemorySecondaryEntry>, Option<str>>(
+            store,
+            |mut entries: Vec<MemorySecondaryEntry>| -> Option<str> {
+                memory_sweep_expired(mut entries, now_ms)
+                match memory_find_index(entries.clone(), key.clone()) {
+                    .Some(idx) => .Some(entries[idx].value.clone()),
+                    .None => .None,
+                }
+            },
+        )
+    }
+
+    fn set(key: str, value: str, ttl_seconds: Option<u64>) -> () fails { SecondaryStorageError } {
+        let now_ms: i64 = memory_secondary_now_ms()
+        let expires_at_ms: Option<i64> = match ttl_seconds {
+            .Some(ttl) => if ttl > 0u64 {
+                .Some(now_ms + std.u64.saturating_mul(ttl, 1000u64).to_i64())
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+        std.sync.Shared.with_mutex<Vec<MemorySecondaryEntry>, ()>(
+            store,
+            |mut entries: Vec<MemorySecondaryEntry>| {
+                memory_sweep_expired(mut entries, now_ms)
+                let next: MemorySecondaryEntry = MemorySecondaryEntry {
+                    key: key.clone(),
+                    value: value.clone(),
+                    expires_at_ms: expires_at_ms,
+                }
+                match memory_find_index(entries.clone(), key.clone()) {
+                    .Some(idx) => entries[idx] = next,
+                    .None => entries.push(next),
+                }
+            },
+        )
+    }
+
+    fn delete(key: str) -> () fails { SecondaryStorageError } {
+        let now_ms: i64 = memory_secondary_now_ms()
+        std.sync.Shared.with_mutex<Vec<MemorySecondaryEntry>, ()>(
+            store,
+            |mut entries: Vec<MemorySecondaryEntry>| {
+                memory_sweep_expired(mut entries, now_ms)
+                match memory_find_index(entries.clone(), key.clone()) {
+                    .Some(idx) => memory_remove_index(mut entries, idx),
+                    .None => (),
+                }
+            },
+        )
+    }
+
+    fn get_and_delete(key: str) -> Option<str> fails { SecondaryStorageError } {
+        let now_ms: i64 = memory_secondary_now_ms()
+        std.sync.Shared.with_mutex<Vec<MemorySecondaryEntry>, Option<str>>(
+            store,
+            |mut entries: Vec<MemorySecondaryEntry>| -> Option<str> {
+                memory_sweep_expired(mut entries, now_ms)
+                match memory_find_index(entries.clone(), key.clone()) {
+                    .Some(idx) => {
+                        let found: str = entries[idx].value.clone()
+                        memory_remove_index(mut entries, idx)
+                        .Some(found)
+                    },
+                    .None => .None,
+                }
+            },
+        )
+    }
+
+    fn increment(key: str, ttl_seconds: u64) -> i64 fails { SecondaryStorageError } {
+        if ttl_seconds == 0u64 {
+            fail SecondaryStorageError.InvalidConfig("increment ttl must be positive".clone())
+        }
+        let now_ms: i64 = memory_secondary_now_ms()
+        let result: Result<i64, SecondaryStorageError> =
+            std.sync.Shared.with_mutex<Vec<MemorySecondaryEntry>, Result<i64, SecondaryStorageError>>(
+                store,
+                |mut entries: Vec<MemorySecondaryEntry>| -> Result<i64, SecondaryStorageError> {
+                    memory_sweep_expired(mut entries, now_ms)
+                    match memory_find_index(entries.clone(), key.clone()) {
+                        .Some(idx) => {
+                            let current: i64 = match memory_parse_i64(entries[idx].value.clone()) {
+                                .Some(v) => v,
+                                .None => return Result.Err(SecondaryStorageError.Unavailable(
+                                    "secondary storage counter is not an integer".clone(),
+                                )),
+                            }
+                            let next_val: i64 = current + 1i64
+                            entries[idx].value = "${next_val}"
+                            Result.Ok(next_val)
+                        },
+                        .None => {
+                            let exp: i64 = now_ms
+                                + std.u64.saturating_mul(ttl_seconds, 1000u64).to_i64()
+                            entries.push(MemorySecondaryEntry {
+                                key: key.clone(),
+                                value: "1".clone(),
+                                expires_at_ms: .Some(exp),
+                            })
+                            Result.Ok(1i64)
+                        },
+                    }
+                },
+            )
+        match result {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+    }
+}
+
+priv fn secondary_storage_auth_error() -> AuthError {
+    AuthError.new(
+        .Unavailable,
+        503u16,
+        "secondary_storage_unavailable",
+        "secondary storage operation failed",
+    )
+}
+
+/// Active secondary-storage check: both config and runtime layer must be enabled.
+pub fn secondary_storage_active(config: Config) -> bool needs { SecondaryStorage } {
+    config.secondary_storage.enabled && SecondaryStorage.is_enabled()
+}
+
+/// Upstream `getTTLSeconds`: ceil((expiresAtMs - nowMs) / 1000), or 0 when expired.
+pub fn secondary_ttl_seconds(expires_at_ms: i64, now_ms: i64) -> u64 {
+    let remaining: i64 = expires_at_ms - now_ms
+    if remaining <= 0i64 {
+        0u64
+    } else {
+        ((remaining + 999i64) / 1000i64).to_u64()
+    }
+}
+
+pub fn secondary_active_sessions_key(user_id: str) -> str {
+    "active-sessions-${user_id}"
+}
+
+pub fn secondary_revoked_before_key(user_id: str) -> str {
+    "revoked-sessions-before-${user_id}"
+}
+
+pub fn secondary_verification_key(stored_identifier: str) -> str {
+    "verification:${stored_identifier}"
+}
+
+/// Upstream `revokedBeforeTTL`: max(sessionExpiration, 86400, admin.impersonationSessionDuration).
+pub fn secondary_revoked_before_ttl(config: Config) -> u64 {
+    let mut_ttl: u64 = if config.durations.session_expires_in_seconds == 0u64 {
+        DEFAULT_SESSION_EXPIRES_IN_SECONDS
+    } else {
+        config.durations.session_expires_in_seconds
+    }
+    if mut_ttl < 86400u64 {
+        mut_ttl = 86400u64
+    }
+    if config.features.admin && config.admin.enabled {
+        match config.admin.impersonation_session_duration {
+            .Some(imp) => if imp.is_finite() && imp > 0.0 {
+                let imp_u64: u64 = imp.to_u64()
+                if imp_u64 > mut_ttl {
+                    mut_ttl = imp_u64
+                }
+            },
+            .None => (),
+        }
+    }
+    mut_ttl
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ActiveSessionRef {
+    pub token: str,
+    pub expires_at: i64,
+}
+
+priv fn secondary_json_field(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    return .Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn secondary_json_str(obj: std.json.Value, name: str) -> Option<str> {
+    match secondary_json_field(obj, name) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn secondary_json_opt_str(obj: std.json.Value, name: str) -> Option<str> {
+    match secondary_json_field(obj, name) {
+        .Some(.Str { value }) => if value.is_empty() { .None } else { .Some(value) },
+        _ => .None,
+    }
+}
+
+priv fn secondary_json_i64(obj: std.json.Value, name: str) -> Option<i64> {
+    match secondary_json_field(obj, name) {
+        .Some(.Number { value }) => memory_parse_i64(value.text),
+        .Some(.Str { value }) => memory_parse_i64(value),
+        _ => .None,
+    }
+}
+
+priv fn secondary_json_bool(obj: std.json.Value, name: str) -> Option<bool> {
+    match secondary_json_field(obj, name) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn secondary_parse_active_refs(raw: str) -> Vec<ActiveSessionRef> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(raw)?)
+    } catch {
+        _ => Option.None,
+    }
+    let out: Vec<ActiveSessionRef> = Vec.new<ActiveSessionRef>()
+    match parsed {
+        .Some(.List { items }) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let item: std.json.Value = items[i].clone()
+                match (
+                    secondary_json_str(item.clone(), "token".clone()),
+                    secondary_json_i64(item, "expiresAt".clone()),
+                ) {
+                    (.Some(token), .Some(expires_at)) => {
+                        out.push(ActiveSessionRef {
+                            token: token,
+                            expires_at: expires_at,
+                        })
+                    },
+                    _ => (),
+                }
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn secondary_sort_refs(mut refs: Vec<ActiveSessionRef>) -> () {
+    // Simple insertion sort ascending by expires_at (lists are small per user).
+    let i: u64 = 1u64
+    while i < refs.len() {
+        let j: u64 = i
+        while j > 0u64 && refs[j - 1u64].expires_at > refs[j].expires_at {
+            let tmp: ActiveSessionRef = refs[j - 1u64].clone()
+            refs[j - 1u64] = refs[j].clone()
+            refs[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn secondary_encode_active_refs(refs: Vec<ActiveSessionRef>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < refs.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"token\":")
+        out.push(json_quote(refs[i].token.clone()))
+        out.push(",\"expiresAt\":")
+        out.push("${refs[i].expires_at}")
+        out.push("}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn secondary_get_active_refs(user_id: str) -> Vec<ActiveSessionRef> needs {
+    SecondaryStorage,
+} fails { AuthError } {
+    let raw: Option<str> = try {
+        SecondaryStorage.get(secondary_active_sessions_key(user_id))?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+    match raw {
+        .Some(text) => secondary_parse_active_refs(text),
+        .None => Vec.new<ActiveSessionRef>(),
+    }
+}
+
+priv fn secondary_set_active_refs(
+    user_id: str,
+    refs: Vec<ActiveSessionRef>,
+    now_ms: i64,
+) -> () needs { SecondaryStorage } fails { AuthError } {
+    let sorted: Vec<ActiveSessionRef> = refs.clone()
+    secondary_sort_refs(mut sorted)
+    let key: str = secondary_active_sessions_key(user_id)
+    if sorted.len() == 0u64 {
+        let _ = try {
+            SecondaryStorage.delete(key)?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+        return
+    }
+    let last_exp: i64 = sorted[sorted.len() - 1u64].expires_at
+    let ttl: u64 = secondary_ttl_seconds(last_exp, now_ms)
+    if ttl > 0u64 {
+        let encoded: str = secondary_encode_active_refs(sorted)
+        let _ = try {
+            SecondaryStorage.set(key, encoded, .Some(ttl))?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+    } else {
+        let _ = try {
+            SecondaryStorage.delete(key)?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+    }
+}
+
+priv fn secondary_parse_session_from_value(session_obj: std.json.Value) -> Option<Session> {
+    let id: str = match secondary_json_str(session_obj.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let token: str = match secondary_json_str(session_obj.clone(), "token".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let user_id: str = match secondary_json_str(session_obj.clone(), "userId".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let expires_at: str = match secondary_json_str(session_obj.clone(), "expiresAt".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let created_at: str = match secondary_json_str(session_obj.clone(), "createdAt".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let updated_at: str = match secondary_json_str(session_obj.clone(), "updatedAt".clone()) {
+        .Some(v) => v,
+        .None => created_at.clone(),
+    }
+    let ip_address: Option<str> = secondary_json_opt_str(session_obj.clone(), "ipAddress".clone())
+    let user_agent: Option<str> = secondary_json_opt_str(session_obj, "userAgent".clone())
+    .Some(Session {
+        id: id,
+        expires_at: normalize_iso_millis(expires_at),
+        token: token,
+        created_at: normalize_iso_millis(created_at),
+        updated_at: normalize_iso_millis(updated_at),
+        ip_address: ip_address,
+        user_agent: user_agent,
+        user_id: user_id,
+    })
+}
+
+priv fn secondary_parse_user_from_value(user_obj: std.json.Value) -> Option<User> {
+    let id: str = match secondary_json_str(user_obj.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let name: str = match secondary_json_str(user_obj.clone(), "name".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let email: str = match secondary_json_str(user_obj.clone(), "email".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let email_verified: bool = match secondary_json_bool(user_obj.clone(), "emailVerified".clone()) {
+        .Some(v) => v,
+        .None => false,
+    }
+    let image: Option<str> = secondary_json_opt_str(user_obj.clone(), "image".clone())
+    let created_at: str = match secondary_json_str(user_obj.clone(), "createdAt".clone()) {
+        .Some(v) => normalize_iso_millis(v),
+        .None => "".clone(),
+    }
+    let updated_at: str = match secondary_json_str(user_obj, "updatedAt".clone()) {
+        .Some(v) => normalize_iso_millis(v),
+        .None => created_at.clone(),
+    }
+    .Some(User {
+        id: id,
+        name: name,
+        email: email,
+        email_verified: email_verified,
+        image: image,
+        created_at: created_at,
+        updated_at: updated_at,
+    })
+}
+
+priv struct ParsedSecondarySession {
+    pub session: Session,
+    pub session_json: str,
+    pub user: Option<User>,
+    pub user_json: str,
+}
+
+priv fn secondary_parse_entry(raw: str) -> Option<ParsedSecondarySession> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(raw)?)
+    } catch {
+        _ => Option.None,
+    }
+    let root: std.json.Value = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let session_val: std.json.Value = match secondary_json_field(root.clone(), "session".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let session: Session = match secondary_parse_session_from_value(session_val.clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let (user_opt, user_json): (Option<User>, str) =
+        match secondary_json_field(root, "user".clone()) {
+            .Some(u) => (secondary_parse_user_from_value(u.clone()), u.encode()),
+            .None => (.None, "null".clone()),
+        }
+    .Some(ParsedSecondarySession {
+        session: session,
+        session_json: session_val.encode(),
+        user: user_opt,
+        user_json: user_json,
+    })
+}
+
+/// Checks `revoked-sessions-before-<userId>` cutoff in secondary storage.
+pub fn secondary_is_session_revoked(
+    user_id: str,
+    created_at: str,
+) -> bool needs { SecondaryStorage } fails { AuthError } {
+    let cutoff_raw: Option<str> = try {
+        SecondaryStorage.get(secondary_revoked_before_key(user_id))?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+    let cutoff_ms: i64 = match cutoff_raw {
+        .Some(text) => match memory_parse_i64(text) {
+            .Some(v) => v,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    match session_timestamp_ms(created_at) {
+        .Some(created_ms) => created_ms < cutoff_ms,
+        .None => false,
+    }
+}
+
+/// Persist one session + user snapshot into secondary storage and update the
+/// user's `active-sessions-<userId>` index, matching Better Auth's
+/// `mirrorSessionToSecondaryStorage`.
+pub fn secondary_store_session(
+    session: Session,
+    session_full_json: str,
+    user_json: str,
+) -> () needs { SecondaryStorage, std.sys.Clock } fails { AuthError } {
+    let now_ms: i64 = memory_secondary_now_ms()
+    let expires_ms: i64 = match session_timestamp_ms(session.expires_at.clone()) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let current_refs: Vec<ActiveSessionRef> =
+        secondary_get_active_refs(session.user_id.clone())?
+    let next_refs: Vec<ActiveSessionRef> = Vec.new<ActiveSessionRef>()
+    let i: u64 = 0u64
+    while i < current_refs.len() {
+        let entry: ActiveSessionRef = current_refs[i].clone()
+        if entry.expires_at > now_ms && entry.token != session.token {
+            next_refs.push(entry)
+        }
+        i += 1u64
+    }
+    next_refs.push(ActiveSessionRef {
+        token: session.token.clone(),
+        expires_at: expires_ms,
+    })
+    secondary_set_active_refs(session.user_id.clone(), next_refs, now_ms)?
+    let ttl: u64 = secondary_ttl_seconds(expires_ms, now_ms)
+    if ttl > 0u64 {
+        let payload: str = "{\"session\":${session_full_json},\"user\":${user_json}}"
+        let _ = try {
+            SecondaryStorage.set(session.token.clone(), payload, .Some(ttl))?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+    }
+}
+
+/// Look up one session from secondary storage, enforcing the per-user bulk
+/// revocation cutoff (`revoked-sessions-before-<userId>`).
+pub fn secondary_find_session(token: str) -> Option<Session> needs {
+    SecondaryStorage,
+} fails { AuthError } {
+    let raw: Option<str> = try {
+        SecondaryStorage.get(token)?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+    let text: str = match raw {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parsed: ParsedSecondarySession = match secondary_parse_entry(text) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if secondary_is_session_revoked(
+        parsed.session.user_id.clone(),
+        parsed.session.created_at.clone(),
+    )? {
+        return .None
+    }
+    .Some(parsed.session)
+}
+
+/// Return the raw cached session JSON object stored in secondary storage for
+/// `token` (preserving additional session fields when `storeSessionInDatabase`
+/// is disabled).
+pub fn secondary_find_session_json(token: str) -> Option<str> needs {
+    SecondaryStorage,
+} fails { AuthError } {
+    let raw: Option<str> = try {
+        SecondaryStorage.get(token)?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+    let text: str = match raw {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match secondary_parse_entry(text) {
+        .Some(parsed) => .Some(parsed.session_json),
+        .None => .None,
+    }
+}
+
+/// Update one cached session in secondary storage by merging `patch_json` into
+/// the stored session JSON, recomputing TTL, and refreshing `active-sessions-<userId>`.
+/// When `require_live_now_ms` is `.Some(now)`, returns `.None` if the cached
+/// session is already expired or revoked.
+pub fn secondary_update_session(
+    token: str,
+    patch_json: str,
+    require_live_now_ms: Option<i64>,
+) -> Option<Session> needs { SecondaryStorage, std.sys.Clock } fails { AuthError } {
+    let raw: Option<str> = try {
+        SecondaryStorage.get(token.clone())?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+    let text: str = match raw {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parsed: ParsedSecondarySession = match secondary_parse_entry(text) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if secondary_is_session_revoked(
+        parsed.session.user_id.clone(),
+        parsed.session.created_at.clone(),
+    )? {
+        return .None
+    }
+    match require_live_now_ms {
+        .Some(now_check) => {
+            let live: bool = match session_timestamp_ms(parsed.session.expires_at.clone()) {
+                .Some(exp) => exp > now_check,
+                .None => false,
+            }
+            if !live {
+                return .None
+            }
+        },
+        .None => (),
+    }
+    let merged_json: str = merge_json_objects(parsed.session_json.clone(), patch_json)?
+    let merged_val: std.json.Value = try {
+        std.json.Value.parse(merged_json.clone())?
+    } catch {
+        _ => return .None,
+    }
+    let updated_session: Session = match secondary_parse_session_from_value(merged_val) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let now_ms: i64 = memory_secondary_now_ms()
+    let expires_ms: i64 = match session_timestamp_ms(updated_session.expires_at.clone()) {
+        .Some(v) => v,
+        .None => return .Some(updated_session),
+    }
+    let ttl: u64 = secondary_ttl_seconds(expires_ms, now_ms)
+    if ttl > 0u64 {
+        let payload: str = "{\"session\":${merged_json},\"user\":${parsed.user_json}}"
+        let _ = try {
+            SecondaryStorage.set(token.clone(), payload, .Some(ttl))?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+        let current_refs: Vec<ActiveSessionRef> =
+            secondary_get_active_refs(updated_session.user_id.clone())?
+        let next_refs: Vec<ActiveSessionRef> = Vec.new<ActiveSessionRef>()
+        let i: u64 = 0u64
+        while i < current_refs.len() {
+            let entry: ActiveSessionRef = current_refs[i].clone()
+            if entry.expires_at > now_ms && entry.token != token {
+                next_refs.push(entry)
+            }
+            i += 1u64
+        }
+        next_refs.push(ActiveSessionRef {
+            token: token.clone(),
+            expires_at: expires_ms,
+        })
+        secondary_set_active_refs(updated_session.user_id.clone(), next_refs, now_ms)?
+    }
+    .Some(updated_session)
+}
+
+/// Delete one session from secondary storage and prune it from
+/// `active-sessions-<userId>`.
+pub fn secondary_delete_session(token: str) -> () needs {
+    SecondaryStorage,
+    std.sys.Clock,
+} fails { AuthError } {
+    let raw: Option<str> = try {
+        SecondaryStorage.get(token.clone())?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+    match raw {
+        .Some(text) => match secondary_parse_entry(text) {
+            .Some(parsed) => {
+                let now_ms: i64 = memory_secondary_now_ms()
+                let current_refs: Vec<ActiveSessionRef> =
+                    secondary_get_active_refs(parsed.session.user_id.clone())?
+                let next_refs: Vec<ActiveSessionRef> = Vec.new<ActiveSessionRef>()
+                let i: u64 = 0u64
+                while i < current_refs.len() {
+                    let entry: ActiveSessionRef = current_refs[i].clone()
+                    if entry.expires_at > now_ms && entry.token != token {
+                        next_refs.push(entry)
+                    }
+                    i += 1u64
+                }
+                secondary_set_active_refs(parsed.session.user_id.clone(), next_refs, now_ms)?
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let _ = try {
+        SecondaryStorage.delete(token)?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+}
+
+/// Bulk-revoke every cached session for `user_id`: sets the monotonic cutoff
+/// key `revoked-sessions-before-<userId>`, deletes each indexed token, and
+/// cleans up `active-sessions-<userId>`.
+pub fn secondary_delete_user_sessions(
+    config: Config,
+    user_id: str,
+) -> () needs { SecondaryStorage, std.sys.Clock } fails { AuthError } {
+    let now_ms: i64 = memory_secondary_now_ms()
+    let refs: Vec<ActiveSessionRef> = secondary_get_active_refs(user_id.clone())?
+    let cutoff_key: str = secondary_revoked_before_key(user_id.clone())
+    let prev_raw: Option<str> = try {
+        SecondaryStorage.get(cutoff_key.clone())?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+    let prev_ms: i64 = match prev_raw {
+        .Some(t) => match memory_parse_i64(t) {
+            .Some(v) => v,
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+    let next_cutoff: i64 = if now_ms > prev_ms { now_ms } else { prev_ms }
+    let cutoff_ttl: u64 = secondary_revoked_before_ttl(config)
+    let _ = try {
+        SecondaryStorage.set(cutoff_key, "${next_cutoff}", .Some(cutoff_ttl))?
+    } catch {
+        _ => fail secondary_storage_auth_error(),
+    }
+    let deleted: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < refs.len() {
+        let tok: str = refs[i].token.clone()
+        if !deleted.contains(tok.clone()) {
+            deleted.push(tok.clone())
+            let _ = try {
+                SecondaryStorage.delete(tok)?
+            } catch {
+                _ => fail secondary_storage_auth_error(),
+            }
+        }
+        i += 1u64
+    }
+    let refreshed_refs: Vec<ActiveSessionRef> = secondary_get_active_refs(user_id.clone())?
+    let after_ms: i64 = memory_secondary_now_ms()
+    let remaining: Vec<ActiveSessionRef> = Vec.new<ActiveSessionRef>()
+    let j: u64 = 0u64
+    while j < refreshed_refs.len() {
+        let entry: ActiveSessionRef = refreshed_refs[j].clone()
+        if entry.expires_at > after_ms && !deleted.contains(entry.token.clone()) {
+            remaining.push(entry)
+        }
+        j += 1u64
+    }
+    secondary_set_active_refs(user_id, remaining, after_ms)?
+}
+
+/// List sessions for `user_id` from secondary storage, matching Better Auth's
+/// `listSessions` active-sessions index walk + cutoff check.
+pub fn secondary_list_user_sessions(
+    user_id: str,
+    only_active: bool,
+    now_ms: i64,
+) -> Vec<Session> needs { SecondaryStorage } fails { AuthError } {
+    let refs: Vec<ActiveSessionRef> = secondary_get_active_refs(user_id.clone())?
+    let seen: Vec<str> = Vec.new<str>()
+    let out: Vec<Session> = Vec.new<Session>()
+    let i: u64 = 0u64
+    while i < refs.len() {
+        let entry: ActiveSessionRef = refs[i].clone()
+        if (only_active && entry.expires_at <= now_ms)
+            || entry.expires_at <= now_ms
+            || seen.contains(entry.token.clone())
+        {
+            i += 1u64
+            continue
+        }
+        seen.push(entry.token.clone())
+        match secondary_find_session(entry.token.clone())? {
+            .Some(session) => out.push(session),
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Refresh the cached `user` snapshot inside every active secondary-storage
+/// session for `user_id` (matching Better Auth `refreshUserSessions`).
+pub fn secondary_refresh_user_sessions(
+    user_id: str,
+    user_json: str,
+) -> () needs { SecondaryStorage, std.sys.Clock } fails { AuthError } {
+    let refs: Vec<ActiveSessionRef> = secondary_get_active_refs(user_id)?
+    let now_ms: i64 = memory_secondary_now_ms()
+    let seen: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < refs.len() {
+        let entry: ActiveSessionRef = refs[i].clone()
+        if entry.expires_at <= now_ms || seen.contains(entry.token.clone()) {
+            i += 1u64
+            continue
+        }
+        seen.push(entry.token.clone())
+        let raw: Option<str> = try {
+            SecondaryStorage.get(entry.token.clone())?
+        } catch {
+            _ => fail secondary_storage_auth_error(),
+        }
+        match raw {
+            .Some(text) => match secondary_parse_entry(text) {
+                .Some(parsed) => {
+                    let exp_ms: i64 = match session_timestamp_ms(parsed.session.expires_at.clone()) {
+                        .Some(v) => v,
+                        .None => 0i64,
+                    }
+                    let ttl: u64 = secondary_ttl_seconds(exp_ms, now_ms)
+                    if ttl > 0u64 {
+                        let payload: str =
+                            "{\"session\":${parsed.session_json},\"user\":${user_json}}"
+                        let _ = try {
+                            SecondaryStorage.set(entry.token.clone(), payload, .Some(ttl))?
+                        } catch {
+                            _ => fail secondary_storage_auth_error(),
+                        }
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+/// Encode one verification record for secondary storage under `verification:<id>`.
+pub fn secondary_encode_verification(row: Verification) -> str {
+    let out: str = "{"
+    let first: bool = true
+    first = json_object_entry(mut out, first, "id".clone(), json_quote(row.id.clone()))
+    first = json_object_entry(mut out, first, "identifier".clone(), json_quote(row.identifier.clone()))
+    first = json_object_entry(mut out, first, "value".clone(), json_quote(row.value.clone()))
+    first = json_object_entry(mut out, first, "expiresAt".clone(), json_quote(normalize_iso_millis(row.expires_at.clone())))
+    first = json_object_entry(mut out, first, "createdAt".clone(), json_quote(normalize_iso_millis(row.created_at.clone())))
+    let _ = json_object_entry(mut out, first, "updatedAt".clone(), json_quote(normalize_iso_millis(row.updated_at.clone())))
+    out.push("}")
+    out
+}
+
+/// Decode one verification record from secondary storage JSON.
+pub fn secondary_parse_verification(raw: str) -> Option<Verification> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(raw)?)
+    } catch {
+        _ => Option.None,
+    }
+    let root: std.json.Value = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let id: str = match secondary_json_str(root.clone(), "id".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let identifier: str = match secondary_json_str(root.clone(), "identifier".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let value: str = match secondary_json_str(root.clone(), "value".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let expires_at: str = match secondary_json_str(root.clone(), "expiresAt".clone()) {
+        .Some(v) => normalize_iso_millis(v),
+        .None => return .None,
+    }
+    let created_at: str = match secondary_json_str(root.clone(), "createdAt".clone()) {
+        .Some(v) => normalize_iso_millis(v),
+        .None => expires_at.clone(),
+    }
+    let updated_at: str = match secondary_json_str(root, "updatedAt".clone()) {
+        .Some(v) => normalize_iso_millis(v),
+        .None => created_at.clone(),
+    }
+    .Some(Verification {
+        id: id,
+        identifier: identifier,
+        value: value,
+        expires_at: expires_at,
+        created_at: created_at,
+        updated_at: updated_at,
+    })
+}
