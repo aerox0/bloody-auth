@@ -2,7 +2,6 @@ import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   chmod,
-  chown,
   mkdir,
   mkdtemp,
   readFile,
@@ -23,8 +22,6 @@ import { ensureProbe } from "../harness/probes.js";
 const execFileAsync = promisify(execFile);
 const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(compatRoot, "..");
-const POSTGRES_UID = 999;
-const POSTGRES_GID = 999;
 const READY_TIMEOUT_MS = 30_000;
 const UNDER_LIMIT_HEAD_BYTES = 8192;
 const OVER_LIMIT_HEAD_BYTES = 8193;
@@ -177,10 +174,9 @@ async function generateCertificates(dir: string): Promise<{
   const mountedCert = join(mountDir, "server.crt");
   const mountedKey = join(mountDir, "server.key");
   await writeFile(mountedCert, await readFile(serverCert));
-  await writeFile(mountedKey, await readFile(serverKeyPath), { mode: 0o600 });
+  await writeFile(mountedKey, await readFile(serverKeyPath), { mode: 0o644 });
   await chmod(tlsDir, 0o700);
   await chmod(mountDir, 0o755);
-  await chown(mountDir, POSTGRES_UID, POSTGRES_GID);
   for (const path of [caPath, serverCert, serverChainPath, wrongCaPath]) {
     await chmod(path, 0o644);
   }
@@ -188,9 +184,7 @@ async function generateCertificates(dir: string): Promise<{
     await chmod(path, 0o600);
   }
   await chmod(mountedCert, 0o644);
-  await chmod(mountedKey, 0o600);
-  await chown(mountedCert, POSTGRES_UID, POSTGRES_GID);
-  await chown(mountedKey, POSTGRES_UID, POSTGRES_GID);
+  await chmod(mountedKey, 0o644);
   return { caPath, wrongCaPath, serverChainPath, serverKeyPath, mountDir };
 }
 
@@ -216,18 +210,12 @@ async function startTlsPostgres(
         "--env",
         "POSTGRES_HOST_AUTH_METHOD=scram-sha-256",
         "--volume",
-        `${mountDir}:/tls:ro`,
+        `${mountDir}:/tls-src:ro`,
+        "--entrypoint",
+        "sh",
         POSTGRES_IMAGE,
         "-c",
-        "ssl=on",
-        "-c",
-        "ssl_cert_file=/tls/server.crt",
-        "-c",
-        "ssl_key_file=/tls/server.key",
-        "-c",
-        "password_encryption=scram-sha-256",
-        "-c",
-        "log_connections=on",
+        "mkdir -p /tls && cp /tls-src/server.crt /tls/server.crt && cp /tls-src/server.key /tls/server.key && chown postgres:postgres /tls /tls/server.crt /tls/server.key && chmod 600 /tls/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key -c password_encryption=scram-sha-256 -c log_connections=on",
       ],
       env,
     );
