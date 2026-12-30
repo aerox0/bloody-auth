@@ -1,0 +1,519 @@
+namespace bloody_auth
+
+// End-to-end regression tests covering Better Auth v1.7.31 parity fixes
+// discovered by external standalone Bun + Blood differential projects.
+
+priv fn parity_resp_text(resp: http.Response) -> str {
+    test_response_text(resp)
+}
+
+priv fn parity_has_set_cookie(resp: http.Response, name_prefix: str) -> bool {
+    let lines: Vec<str> = resp.headers.split("\r\n")
+    for line in lines {
+        let lower: str = ascii_lower(line.clone())
+        if lower.starts_with("set-cookie:".clone()) {
+            let val: str = line[11u64..line.len].trim().clone()
+            if val.starts_with(name_prefix.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn parity_extract_totp_secret(uri: str) -> str {
+    let marker: str = "secret="
+    try {
+        let idx: u64 = uri.find(marker.clone())?
+        let tail: str = uri[(idx + marker.len)..uri.len].clone()
+        try {
+            let amp: u64 = tail.find("&".clone())?
+            tail[0u64..amp].clone()
+        } catch {
+            _ => tail,
+        }
+    } catch {
+        _ => "".clone(),
+    }
+}
+
+priv fn parity_json_str(body: str, key: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(body)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        .Some(.Object { keys, values }) => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == key {
+                    match values[i].clone() {
+                        .Str { value } => return Option.Some(value),
+                        _ => return Option.None,
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+test "parity_session_ip_ua_cache_cookie_joined_org_metadata_and_2fa_replace_session" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        DispatchHooks.None,
+        CustomOperations.None,
+        RateLimitMemory.Default,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Live(.None),
+        OAuthContext.None,
+        OrganizationServices.None,
+        SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+    } {
+        let base: Config = sqlite_test_config(.Text)
+        let cfg: Config = apply_two_factor_models(
+            apply_organization_models(Config {
+                database_joins: true,
+                features: Features {
+                    email_and_password: true,
+                    session_cache: true,
+                    organization: true,
+                    two_factor: true,
+                    ..base.features.clone()
+                },
+                session_cache: SessionCacheSettings {
+                    enabled: true,
+                    strategy: .Compact,
+                    max_age_seconds: 300u64,
+                    ..SessionCacheSettings.default()
+                },
+                organization: OrganizationSettings {
+                    enabled: true,
+                    ..OrganizationSettings.default()
+                },
+                two_factor: TwoFactorSettings {
+                    enabled: true,
+                    issuer: "Parity App".clone(),
+                    ..TwoFactorSettings.default()
+                },
+                ..base
+            }),
+        )
+        let expected: Schema = schema(cfg.clone())?
+        apply(expected)?
+        let auth: Auth = configure(cfg)?
+
+        // 1. Sign up without IP / User-Agent headers -> ipAddress & userAgent must be "" (not null).
+        let signup: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/sign-up/email".clone(),
+            "{\"name\":\"Parity User\",\"email\":\"parity@example.test\",\"password\":\"StrongPass123!\"}".clone(),
+            .None,
+        )
+        assert signup.status == 200u16
+        let token_cookie: str = sqlite_extract_cookie_pair(signup.clone(), "better-auth.session_token=".clone())
+        let data_cookie: str = sqlite_extract_cookie_pair(signup, "better-auth.session_data=".clone())
+        assert !token_cookie.is_empty()
+        assert !data_cookie.is_empty()
+        let full_cookie: str = "${token_cookie}; ${data_cookie}"
+
+        let sess: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "GET".clone(),
+            "/api/auth/get-session".clone(),
+            "".clone(),
+            .Some(full_cookie.clone()),
+        )
+        assert sess.status == 200u16
+        let sess_body: str = parity_resp_text(sess)
+        assert sess_body.contains("\"ipAddress\":\"\"".clone())
+        assert sess_body.contains("\"userAgent\":\"\"".clone())
+
+        // 2. Create organization with metadata, then GET /organization/list (with database_joins=true).
+        let created_org: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/organization/create".clone(),
+            "{\"name\":\"Acme\",\"slug\":\"acme\",\"metadata\":{\"tier\":\"pro\"}}".clone(),
+            .Some(full_cookie.clone()),
+        )
+        assert created_org.status == 200u16
+        let org_id: str = parity_json_str(parity_resp_text(created_org), "id".clone()) ?? "".clone()
+        assert !org_id.is_empty()
+
+        // Non-sensitive middleware check with fresh session_data cookie must NOT re-emit session_data.
+        let org_list: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "GET".clone(),
+            "/api/auth/organization/list".clone(),
+            "".clone(),
+            .Some(full_cookie.clone()),
+        )
+        assert org_list.status == 200u16
+        assert !parity_has_set_cookie(org_list.clone(), "better-auth.session_data=".clone())
+        // Joined organization list must keep metadata as raw JSON string (matching upstream Better Auth).
+        let org_list_body: str = parity_resp_text(org_list)
+        assert org_list_body.contains("\"metadata\":\"{\\\"tier\\\":\\\"pro\\\"}\"".clone())
+
+        // 3. Set active organization, then enroll 2FA (replaceSession must preserve activeOrganizationId,
+        //    and verify-totp response must return pre-update twoFactorEnabled:false while /get-session is true).
+        let set_active: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/organization/set-active".clone(),
+            "{\"organizationId\":${json_quote(org_id.clone())}}".clone(),
+            .Some(full_cookie.clone()),
+        )
+        assert set_active.status == 200u16
+
+        let enable_2fa: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/two-factor/enable".clone(),
+            "{\"password\":\"StrongPass123!\"}".clone(),
+            .Some(full_cookie.clone()),
+        )
+        assert enable_2fa.status == 200u16
+        let totp_uri: str = parity_json_str(parity_resp_text(enable_2fa), "totpURI".clone()) ?? "".clone()
+        let b32_secret: str = parity_extract_totp_secret(totp_uri)
+        assert !b32_secret.is_empty()
+        let key_bytes: Vec<u8> = two_factor_totp_key_bytes(b32_secret) ?? Vec.new<u8>()
+        assert key_bytes.len() > 0u64
+        let code: str = two_factor_totp_now(key_bytes.view_of(), 30u64, 6u64)
+
+        let verify_2fa: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/two-factor/verify-totp".clone(),
+            "{\"code\":${json_quote(code)}}".clone(),
+            .Some(full_cookie),
+        )
+        assert verify_2fa.status == 200u16
+        let verify_body: str = parity_resp_text(verify_2fa.clone())
+        assert verify_body.contains("\"twoFactorEnabled\":false".clone())
+        let rotated_token: str = sqlite_extract_cookie_pair(verify_2fa, "better-auth.session_token=".clone())
+        assert !rotated_token.is_empty()
+
+        let post_2fa_sess: http.Response = sqlite_dispatch_json(
+            auth,
+            "GET".clone(),
+            "/api/auth/get-session?disableCookieCache=true".clone(),
+            "".clone(),
+            .Some(rotated_token),
+        )
+        assert post_2fa_sess.status == 200u16
+        let post_2fa_body: str = parity_resp_text(post_2fa_sess)
+        assert post_2fa_body.contains("\"twoFactorEnabled\":true".clone())
+        assert post_2fa_body.contains("\"activeOrganizationId\":${json_quote(org_id)}".clone())
+    }
+}
+
+test "parity_admin_impersonation_preserves_empty_ip_and_user_agent" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        DispatchHooks.None,
+        CustomOperations.None,
+        RateLimitMemory.Default,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Live(.None),
+        OAuthContext.None,
+        OrganizationServices.None,
+        SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+    } {
+        let base: Config = sqlite_test_config(.Text)
+        let cfg: Config = apply_admin_models(Config {
+            features: Features {
+                email_and_password: true,
+                admin: true,
+                ..base.features.clone()
+            },
+            admin: AdminSettings {
+                enabled: true,
+                default_role: "admin".clone(),
+                ..AdminSettings.default()
+            },
+            ..base
+        })
+        let expected: Schema = schema(cfg.clone())?
+        apply(expected)?
+        let auth: Auth = configure(cfg)?
+
+        let admin_signup: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/sign-up/email".clone(),
+            "{\"name\":\"Admin\",\"email\":\"admin@example.test\",\"password\":\"StrongPass123!\"}".clone(),
+            .None,
+        )
+        assert admin_signup.status == 200u16
+        let admin_cookie: str = sqlite_extract_cookie_pair(admin_signup, "better-auth.session_token=".clone())
+
+        let target_created: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/admin/create-user".clone(),
+            "{\"name\":\"Target\",\"email\":\"target@example.test\",\"password\":\"StrongPass123!\",\"role\":\"user\"}".clone(),
+            .Some(admin_cookie.clone()),
+        )
+        assert target_created.status == 200u16
+        let target_json: std.json.Value = std.json.Value.parse(parity_resp_text(target_created))?
+        let target_id: str = match target_json {
+            .Object { keys, values } => {
+                let mut_id: str = "".clone()
+                let i: u64 = 0u64
+                while i < keys.len() && i < values.len() {
+                    if keys[i] == "user" {
+                        match values[i].clone() {
+                            .Object { keys: ukeys, values: uvals } => {
+                                let j: u64 = 0u64
+                                while j < ukeys.len() && j < uvals.len() {
+                                    if ukeys[j] == "id" {
+                                        match uvals[j].clone() {
+                                            .Str { value } => mut_id = value,
+                                            _ => (),
+                                        }
+                                    }
+                                    j += 1u64
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                    i += 1u64
+                }
+                mut_id
+            },
+            _ => "".clone(),
+        }
+        assert !target_id.is_empty()
+
+        let imp: http.Response = sqlite_dispatch_json(
+            auth,
+            "POST".clone(),
+            "/api/auth/admin/impersonate-user".clone(),
+            "{\"userId\":${json_quote(target_id)}}".clone(),
+            .Some(admin_cookie),
+        )
+        assert imp.status == 200u16
+        let imp_body: str = parity_resp_text(imp)
+        assert imp_body.contains("\"ipAddress\":\"\"".clone())
+        assert imp_body.contains("\"userAgent\":\"\"".clone())
+    }
+}
+
+test "parity_oauth2_token_415_lazy_mcp_resource_seeding_and_empty_401_resolve_user" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        DispatchHooks.None,
+        CustomOperations.None,
+        RateLimitMemory.Default,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Live(.None),
+        OAuthContext.None,
+        OrganizationServices.None,
+        SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+    } {
+        let base: Config = sqlite_test_config(.Text)
+        let scopes: Vec<str> = Vec.new<str>()
+        scopes.push("openid".clone())
+        scopes.push("profile".clone())
+        let oauth_cfg: OAuthProviderSettings = OAuthProviderSettings {
+            enabled: true,
+            login_page: "/sign-in".clone(),
+            consent_page: "/consent".clone(),
+            allow_dynamic_client_registration: true,
+            allow_unauthenticated_client_registration: true,
+            scopes: scopes,
+            ..OAuthProviderSettings.default()
+        }
+        let models: Vec<ModelConfig> = apply_oauth_provider_model_entries(
+            apply_jwt_model_entries(base.models.clone()),
+        )
+        let cfg: Config = Config {
+            models: models,
+            features: Features {
+                email_and_password: true,
+                jwt: true,
+                oauth_provider: true,
+                mcp: true,
+                ..base.features.clone()
+            },
+            jwt: JwtSettings {
+                enabled: true,
+                ..JwtSettings.default()
+            },
+            oauth_provider: oauth_cfg,
+            mcp: McpSettings {
+                enabled: true,
+                resource: .Some("http://127.0.0.1:4100/mcp".clone()),
+                ..McpSettings.default()
+            },
+            ..base
+        }
+        let expected: Schema = schema(cfg.clone())?
+        apply(expected)?
+        // Deliberately do NOT call oauth_resource_seed manually (embedded library path).
+        let auth: Auth = configure(cfg)?
+
+        // 1. POST /oauth2/token rejects application/json with 415 UNSUPPORTED_MEDIA_TYPE.
+        let bad_ct: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/oauth2/token".clone(),
+            "{\"grant_type\":\"authorization_code\"}".clone(),
+            .None,
+        )
+        assert bad_ct.status == 415u16
+        let bad_ct_body: str = parity_resp_text(bad_ct)
+        assert bad_ct_body.contains("\"code\":\"UNSUPPORTED_MEDIA_TYPE\"".clone())
+
+        // 2. MCP dynamic client registration lazily seeds the configured MCP resource.
+        let dcr: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/oauth2/register".clone(),
+            "{\"client_name\":\"MCP Parity\",\"redirect_uris\":[\"https://mcp.example.test/cb\"],\"grant_types\":[\"authorization_code\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}".clone(),
+            .None,
+        )
+        assert dcr.status == 201u16
+        let dcr_body: str = parity_resp_text(dcr)
+        assert dcr_body.contains("\"http://127.0.0.1:4100/mcp\"".clone())
+
+        // 3. Unauthenticated POST /get-access-token returns empty-body 401 (matching upstream resolveUserId).
+        let unauth_tok: http.Response = sqlite_dispatch_json(
+            auth,
+            "POST".clone(),
+            "/api/auth/get-access-token".clone(),
+            "{\"accountId\":\"missing\"}".clone(),
+            .None,
+        )
+        assert unauth_tok.status == 401u16
+        assert parity_resp_text(unauth_tok).is_empty()
+    }
+}
+
+test "parity_sso_register_includes_id_and_saml_sp_metadata_missing_404_raw_json" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        DispatchHooks.None,
+        CustomOperations.None,
+        RateLimitMemory.Default,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        CacheSigner.Default,
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Live(.None),
+        OAuthContext.None,
+        OrganizationServices.None,
+        SecondaryStorage.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+    } {
+        let base: Config = sqlite_test_config(.Text)
+        let models: Vec<ModelConfig> = apply_sso_model_entries(base.models.clone())
+        let cfg: Config = Config {
+            models: models,
+            features: Features {
+                email_and_password: true,
+                sso: true,
+                ..base.features.clone()
+            },
+            sso: SsoSettings {
+                enabled: true,
+                ..SsoSettings.default()
+            },
+            ..base
+        }
+        let expected: Schema = schema(cfg.clone())?
+        apply(expected)?
+        let auth: Auth = configure(cfg)?
+
+        let signup: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/sign-up/email".clone(),
+            "{\"name\":\"SSO Admin\",\"email\":\"sso@acme.test\",\"password\":\"StrongPass123!\"}".clone(),
+            .None,
+        )
+        assert signup.status == 200u16
+        let cookie: str = sqlite_extract_cookie_pair(signup, "better-auth.session_token=".clone())
+
+        // 1. POST /sso/register must include "id" in its JSON response.
+        let reg: http.Response = sqlite_dispatch_json(
+            auth.clone(),
+            "POST".clone(),
+            "/api/auth/sso/register".clone(),
+            "{\"providerId\":\"acme-oidc\",\"issuer\":\"https://idp.acme.test\",\"domain\":\"acme.test\",\"oidcConfig\":{\"clientId\":\"cid\",\"clientSecret\":\"csec\",\"authorizationEndpoint\":\"https://idp.acme.test/auth\",\"tokenEndpoint\":\"https://idp.acme.test/token\",\"jwksEndpoint\":\"https://idp.acme.test/jwks\",\"discoveryEndpoint\":\"https://idp.acme.test/.well-known/openid-configuration\"}}".clone(),
+            .Some(cookie),
+        )
+        assert reg.status == 200u16
+        let reg_id: str = parity_json_str(parity_resp_text(reg), "id".clone()) ?? "".clone()
+        assert !reg_id.is_empty()
+
+        // 2. Missing SAML SP metadata returns raw message-only 404 JSON without "code".
+        let missing: http.Response = sqlite_dispatch_json(
+            auth,
+            "GET".clone(),
+            "/api/auth/sso/saml2/sp/metadata?providerId=missing-provider".clone(),
+            "".clone(),
+            .None,
+        )
+        assert missing.status == 404u16
+        assert parity_resp_text(missing) == "{\"message\":\"No provider found for the given providerId\"}"
+    }
+}
