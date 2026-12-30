@@ -1,0 +1,257 @@
+namespace bloody_auth
+
+// Unit tests for API-Key `secondary-storage` mode (pure secondary storage,
+// fallbackToDatabase write-through/read-through cache, deferUpdates, and
+// fail-closed validation when SecondaryStorage is disabled).
+
+priv fn api_key_sec_test_config(
+    secondary_enabled: bool,
+    storage_mode: ApiKeyStorageMode,
+    fallback_to_db: bool,
+    defer_updates: bool,
+) -> Config {
+    let secret: str = "apikey-secondary-secret-0123456789abcdef012345"
+    let ak_cfg: ApiKeyConfiguration = ApiKeyConfiguration {
+        config_id: Option.Some("default".clone()),
+        storage: storage_mode,
+        fallback_to_database: fallback_to_db,
+        defer_updates: defer_updates,
+        rate_limit_enabled: true,
+        rate_limit_time_window: 60_000u64,
+        rate_limit_max_requests: 5u64,
+        ..ApiKeyConfiguration.default()
+    }
+    let models: Vec<ModelConfig> = default_model_configs()
+    models.push(ModelConfig {
+        model: "apikey".clone(),
+        table: "apikey".clone(),
+        fields: Vec.new<FieldMapping>(),
+        additional_fields: Vec.new<AdditionalField>(),
+    })
+    Config {
+        authority: Authority.sqlite(),
+        origin: "http://127.0.0.1:4120".clone(),
+        base_path: "/api/auth".clone(),
+        models: models,
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret,
+            ..CookieSettings.default()
+        },
+        features: Features {
+            api_key: true,
+            ..Features.default()
+        },
+        api_key: ApiKeySettings {
+            enabled: true,
+            configurations: [ak_cfg],
+        },
+        secondary_storage: SecondaryStorageSettings {
+            enabled: secondary_enabled,
+            kind: if secondary_enabled { "memory".clone() } else { "none".clone() },
+            ..SecondaryStorageSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+priv fn api_key_sample_row(hashed_key: str, ref_id: str, remaining: Option<i64>) -> ApiKeyRow {
+    ApiKeyRow {
+        id: "".clone(),
+        config_id: "default".clone(),
+        name: Option.Some("CI key".clone()),
+        start: Option.Some("ba_test".clone()),
+        reference_id: ref_id.clone(),
+        prefix: Option.Some("ba_".clone()),
+        key: hashed_key.clone(),
+        refill_interval: Option.None,
+        refill_amount: Option.None,
+        last_refill_at: Option.None,
+        enabled: Option.Some(true),
+        rate_limit_enabled: Option.Some(true),
+        rate_limit_time_window: Option.Some(60_000i64),
+        rate_limit_max: Option.Some(2i64),
+        request_count: Option.Some(0i64),
+        remaining: remaining,
+        last_request: Option.None,
+        expires_at: Option.None,
+        created_at: "2026-12-30T00:00:00.000Z".clone(),
+        updated_at: "2026-12-30T00:00:00.000Z".clone(),
+        permissions: Option.None,
+        metadata: Option.Some("{\"env\":\"test\"}".clone()),
+    }
+}
+
+test "api_key_secondary_validation_fails_closed_without_secondary_storage" {
+    let missing_sec: Config = api_key_sec_test_config(false, .SecondaryStorage, false, false)
+    let res1: Result<Schema, AuthError> = try {
+        Result.Ok(schema_for_config(missing_sec)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert res1 is Result.Err { .. }
+
+    let bad_fallback: Config = api_key_sec_test_config(true, .Database, true, false)
+    let res2: Result<Schema, AuthError> = try {
+        Result.Ok(schema_for_config(bad_fallback)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert res2 is Result.Err { .. }
+
+    // deferUpdates is accepted cleanly.
+    let deferred: Config = api_key_sec_test_config(true, .SecondaryStorage, false, true)
+    let s: Schema = schema_for_config(deferred)?
+    // Pure secondary-storage mode does not require the `apikey` DB table.
+    let mut_has_apikey_table: bool = false
+    for t in s.tables {
+        if t.name == "apikey" {
+            mut_has_apikey_table = true
+        }
+    }
+    assert !mut_has_apikey_table
+}
+
+test "api_key_pure_secondary_storage_crud_verify_and_rate_limit" {
+    let cfg: Config = api_key_sec_test_config(true, .SecondaryStorage, false, false)
+    let opts: ApiKeyConfiguration = cfg.api_key.configurations[0u64].clone()
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        SecondaryStorage.Memory,
+    } {
+        // Note: `apikey` table is NOT even created in SQLite — pure secondary storage!
+        let raw_key: str = "ba_secret_key_for_pure_secondary_test"
+        let hashed: str = api_key_default_hasher(raw_key.clone())
+        let created: ApiKeyRow = api_key_insert(
+            cfg.clone(),
+            api_key_sample_row(hashed.clone(), "user_1".clone(), Option.Some(2i64)),
+        )?
+        assert !created.id.is_empty()
+
+        // Verify Better Auth v1.7.31 exact secondary-storage keys exist.
+        assert (SecondaryStorage.get("api-key:${hashed}".clone())?) is Option.Some { .. }
+        assert (SecondaryStorage.get("api-key:by-id:${created.id}".clone())?) is Option.Some { .. }
+        assert (SecondaryStorage.get("api-key:by-ref:user_1".clone())?) is Option.Some { .. }
+
+        let by_id: Option<ApiKeyRow> = api_key_find_by_id(cfg.clone(), created.id.clone())?
+        assert by_id is Option.Some { .. }
+
+        let listed: Vec<ApiKeyRow> =
+            api_key_list_by_reference(cfg.clone(), "user_1".clone(), Option.Some("name".clone()), "asc".clone())?
+        assert listed.len() == 1u64
+        assert listed[0u64].id == created.id
+
+        // First verify decrements remaining 2 -> 1 and requestCount 0 -> 1.
+        let v1: Result<ApiKeyRow, ApiKeyFailure> = api_key_validate_and_claim(
+            cfg.clone(),
+            raw_key.clone(),
+            opts.clone(),
+            Option.Some("default".clone()),
+            Option.None,
+        )
+        match v1 {
+            .Ok(row1) => {
+                assert row1.remaining == Option.Some(1i64)
+                assert row1.request_count == Option.Some(1i64)
+            },
+            .Err(_) => assert false,
+        }
+
+        // Second verify decrements remaining 1 -> 0 and requestCount 1 -> 2.
+        let v2: Result<ApiKeyRow, ApiKeyFailure> = api_key_validate_and_claim(
+            cfg.clone(),
+            raw_key.clone(),
+            opts.clone(),
+            Option.Some("default".clone()),
+            Option.None,
+        )
+        match v2 {
+            .Ok(row2) => assert row2.remaining == Option.Some(0i64),
+            .Err(_) => assert false,
+        }
+
+        // Third verify fails with USAGE_EXCEEDED and removes exhausted key.
+        let v3: Result<ApiKeyRow, ApiKeyFailure> = api_key_validate_and_claim(
+            cfg.clone(),
+            raw_key.clone(),
+            opts,
+            Option.Some("default".clone()),
+            Option.None,
+        )
+        match v3 {
+            .Err(f) => assert f.code == "USAGE_EXCEEDED",
+            .Ok(_) => assert false,
+        }
+        assert (SecondaryStorage.get("api-key:by-id:${created.id}".clone())?) is Option.None
+
+        // Update + delete lifecycle.
+        let created2: ApiKeyRow = api_key_insert(
+            cfg.clone(),
+            api_key_sample_row(api_key_default_hasher("ba_second_key".clone()), "user_1".clone(), Option.Some(10i64)),
+        )?
+        let patched: Option<ApiKeyRow> = api_key_update_returning(
+            cfg.clone(),
+            created2.id.clone(),
+            "{\"name\":\"Renamed Key\",\"remaining\":7}".clone(),
+        )?
+        match patched {
+            .Some(p) => {
+                assert p.name == Option.Some("Renamed Key".clone())
+                assert p.remaining == Option.Some(7i64)
+            },
+            .None => assert false,
+        }
+        api_key_delete_by_id(cfg.clone(), created2.id.clone())?
+        assert (api_key_find_by_id(cfg, created2.id)?) is Option.None
+    }
+}
+
+test "api_key_secondary_storage_with_fallback_to_database_read_through" {
+    let cfg: Config = api_key_sec_test_config(true, .SecondaryStorage, true, false)
+    let opts: ApiKeyConfiguration = cfg.api_key.configurations[0u64].clone()
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        SecondaryStorage.Memory,
+    } {
+        let expected: Schema = schema(cfg.clone())?
+        apply(expected)?
+
+        let raw_key: str = "ba_fallback_key_1234567890"
+        let hashed: str = api_key_default_hasher(raw_key.clone())
+        let created: ApiKeyRow = api_key_insert(
+            cfg.clone(),
+            api_key_sample_row(hashed.clone(), "user_fb".clone(), Option.Some(5i64)),
+        )?
+        assert (SecondaryStorage.get("api-key:${hashed}".clone())?) is Option.Some { .. }
+
+        // Evict from secondary storage -> read-through from DB repopulates cache!
+        SecondaryStorage.delete("api-key:${hashed}".clone())?
+        SecondaryStorage.delete("api-key:by-id:${created.id}".clone())?
+        assert (SecondaryStorage.get("api-key:${hashed}".clone())?) is Option.None
+
+        let loaded: Option<ApiKeyRow> = api_key_find_by_key(cfg.clone(), hashed.clone())?
+        assert loaded is Option.Some { .. }
+        assert (SecondaryStorage.get("api-key:${hashed}".clone())?) is Option.Some { .. }
+        assert (SecondaryStorage.get("api-key:by-id:${created.id}".clone())?) is Option.Some { .. }
+
+        // Verify decrements in DB and refreshes cache.
+        let v1: Result<ApiKeyRow, ApiKeyFailure> = api_key_validate_and_claim(
+            cfg.clone(),
+            raw_key,
+            opts,
+            Option.Some("default".clone()),
+            Option.None,
+        )
+        match v1 {
+            .Ok(row1) => assert row1.remaining == Option.Some(4i64),
+            .Err(_) => assert false,
+        }
+        let from_cache: Option<ApiKeyRow> = api_key_secondary_find_by_id(created.id.clone())?
+        match from_cache {
+            .Some(c) => assert c.remaining == Option.Some(4i64),
+            .None => assert false,
+        }
+    }
+}
