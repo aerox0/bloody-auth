@@ -1,0 +1,209 @@
+namespace bloody_auth
+
+priv layer SecondaryTestDb: sql.Db {
+    fn dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn run(
+        _tx: sql.TxScope,
+        _kind: sql.BatchKind,
+        _s: str,
+        _params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Internal
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+priv fn secondary_test_config(
+    enabled: bool,
+    rate_limit_storage: RateLimitStorage,
+    store_verification_in_db: bool,
+) -> Config {
+    let secret: str = "synthetic-secondary-storage-secret-0123456789abcdef"
+    Config {
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret,
+            ..CookieSettings.default()
+        },
+        limits: Limits {
+            rate_limit_enabled: true,
+            rate_limit_storage: rate_limit_storage,
+            rate_limit_window_seconds: 60u64,
+            rate_limit_max_requests: 2u64,
+            ..Limits.default()
+        },
+        verification: VerificationSettings {
+            store_in_database: store_verification_in_db,
+            ..VerificationSettings.default()
+        },
+        secondary_storage: SecondaryStorageSettings {
+            enabled: enabled,
+            kind: "memory".clone(),
+            key_prefix: "better-auth:".clone(),
+            store_session_in_database: false,
+            preserve_session_in_database: false,
+        },
+        ..Config.default()
+    }
+}
+
+test "secondary_storage_memory_operations_and_ttl" {
+    provide { std.sys.Clock.Fixed, SecondaryStorage.Memory } {
+        assert SecondaryStorage.is_enabled()
+        let missing: Option<str> = SecondaryStorage.get("missing-key")?
+        assert missing is .None
+
+        SecondaryStorage.set("k1", "v1", .Some(60u64))?
+        let got: Option<str> = SecondaryStorage.get("k1")?
+        assert got == .Some("v1".clone())
+
+        // Atomic get_and_delete returns value once then None.
+        let consumed1: Option<str> = SecondaryStorage.get_and_delete("k1")?
+        assert consumed1 == .Some("v1".clone())
+        let consumed2: Option<str> = SecondaryStorage.get_and_delete("k1")?
+        assert consumed2 is .None
+
+        // Set + delete.
+        SecondaryStorage.set("k2", "v2", .None)?
+        SecondaryStorage.delete("k2")?
+        assert (SecondaryStorage.get("k2")?) is .None
+
+        // Fixed-window increment counter.
+        assert SecondaryStorage.increment("rl:127.0.0.1|/ok", 60u64)? == 1i64
+        assert SecondaryStorage.increment("rl:127.0.0.1|/ok", 60u64)? == 2i64
+        assert SecondaryStorage.increment("rl:127.0.0.1|/ok", 60u64)? == 3i64
+    }
+}
+
+test "secondary_storage_session_lifecycle_and_cutoff" {
+    let config: Config = secondary_test_config(true, .SecondaryStorage, false)
+    provide { std.sys.Clock.Fixed, SecondaryStorage.Memory } {
+        let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+        let now_ms: i64 = now_ts.ns / 1_000_000i64
+        let created_ts: std.time.Timestamp = std.time.add(now_ts, std.time.seconds(-10i64))?
+        let exp_ts: std.time.Timestamp = std.time.add(now_ts, std.time.seconds(3600i64))?
+        let s1: Session = Session {
+            id: "sess-1".clone(),
+            expires_at: format_iso_millis(exp_ts),
+            token: "tok-1".clone(),
+            created_at: format_iso_millis(created_ts),
+            updated_at: format_iso_millis(created_ts),
+            ip_address: .Some("127.0.0.1".clone()),
+            user_agent: .Some("blood-test".clone()),
+            user_id: "user-1".clone(),
+        }
+        let s1_json: str = std.json.encode(session_json(s1.clone()))
+        let user_json: str = "{\"id\":\"user-1\",\"name\":\"Alice\",\"email\":\"alice@example.com\",\"emailVerified\":true,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}".clone()
+
+        secondary_store_session(s1.clone(), s1_json, user_json)?
+        let found: Option<Session> = secondary_find_session("tok-1")?
+        assert found is .Some(fs) && fs.id == "sess-1" && fs.user_id == "user-1"
+
+        // Refresh user snapshot inside cached session.
+        let updated_user_json: str = "{\"id\":\"user-1\",\"name\":\"Alice Updated\",\"email\":\"alice@example.com\",\"emailVerified\":true,\"image\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:01.000Z\"}".clone()
+        secondary_refresh_user_sessions("user-1", updated_user_json)?
+        let raw_after: Option<str> = SecondaryStorage.get("tok-1")?
+        assert raw_after is .Some(body) && body.contains("Alice Updated")
+
+        // List active sessions.
+        let listed: Vec<Session> = secondary_list_user_sessions("user-1", true, now_ms)?
+        assert listed.len() == 1u64 && listed[0u64].token == "tok-1"
+
+        // Bulk revocation sets cutoff and removes token.
+        secondary_delete_user_sessions(config, "user-1")?
+        assert (secondary_find_session("tok-1")?) is .None
+        let cutoff: Option<str> = SecondaryStorage.get("revoked-sessions-before-user-1")?
+        assert cutoff is .Some(_)
+    }
+}
+
+test "secondary_storage_rate_limit_and_config_validation" {
+    let valid_cfg: Config = secondary_test_config(true, .SecondaryStorage, false)
+    let _ = validate_config(valid_cfg.clone())?
+
+    // Rejects rateLimit.storage=secondary-storage when secondary_storage is disabled.
+    let invalid_rl: Result<(), AuthError> = try {
+        validate_config(secondary_test_config(false, .SecondaryStorage, true))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert invalid_rl is .Err(_)
+
+    // Rejects verification.store_in_database=false when secondary_storage is disabled.
+    let invalid_verif: Result<(), AuthError> = try {
+        validate_config(secondary_test_config(false, .Memory, false))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert invalid_verif is .Err(_)
+
+    // Rate limiter uses SecondaryStorage.increment: 2 allowed, 3rd returns Some(60).
+    let policy: RequestPolicy = RequestPolicy.from_config(
+        valid_cfg.clone(),
+        Vec.new<str>(),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    let call: Call = Call {
+        input: "".clone(),
+        principal: .None,
+        policy: Policy.Public,
+        context: TrustedContext.untrusted(),
+        origin: .None,
+        method: http.Method.Get,
+        path: "/api/auth/ok".clone(),
+        base_path: "/api/auth".clone(),
+        query: "".clone(),
+        host: "127.0.0.1:4317".clone(),
+        remote_addr: "198.51.100.7".clone(),
+        forwarded_for: .None,
+        referer: .None,
+        sec_fetch_site: .None,
+        sec_fetch_mode: .None,
+        sec_fetch_dest: .None,
+        forwarded_proto: .None,
+        body_len: 0u64,
+        cookie: .None,
+        user_agent: .None,
+        content_type: .None,
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: policy,
+        pending_headers: Vec.new<Header>(),
+    }
+    provide {
+        SecondaryTestDb,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        RateLimitMemory.Default,
+        SecondaryStorage.Memory,
+    } {
+        assert (consume_limit(call.clone())?) is .None
+        assert (consume_limit(call.clone())?) is .None
+        assert (consume_limit(call.clone())?) == .Some(60u64)
+    }
+
+    // Fail-closed 503 when SecondaryStorage.None is provided.
+    provide {
+        SecondaryTestDb,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        RateLimitMemory.Default,
+        SecondaryStorage.None,
+    } {
+        let failed: Result<Option<u64>, AuthError> = try {
+            Result.Ok(consume_limit(call)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        assert failed is .Err(err) && err.status == 503u16
+    }
+}

@@ -423,6 +423,16 @@ async function runPairing(
   let runProfile = withOrigin(profile, proxy.url);
   const templateKey = referenceMigrationCacheKey(profile);
   const pairingId = randomBytes(8).toString("hex");
+  if (runProfile.secondaryStorage !== undefined) {
+    const basePrefix = runProfile.secondaryStorage.keyPrefix ?? "better-auth:";
+    runProfile = {
+      ...runProfile,
+      secondaryStorage: {
+        ...runProfile.secondaryStorage,
+        keyPrefix: `${basePrefix}${pairingId}:`,
+      },
+    };
+  }
   let failed = false;
   let runError: unknown;
   try {

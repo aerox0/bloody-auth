@@ -41,7 +41,7 @@ pub fn insert_session_in_tx(
     user_id: str,
     call: Call,
     remember: bool,
-) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random, SecondaryStorage } fails { AuthError } {
     insert_session_with_created_at_in_tx(user_id, call, remember, Option.None)?
 }
 
@@ -53,7 +53,7 @@ pub fn insert_session_with_created_at_in_tx(
     call: Call,
     remember: bool,
     preserved_session: Option<Session>,
-) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random, SecondaryStorage } fails { AuthError } {
     insert_session_with_fields_in_tx(
         user_id,
         call,
@@ -61,6 +61,35 @@ pub fn insert_session_with_created_at_in_tx(
         preserved_session,
         Option.None,
     )?
+}
+
+priv fn secondary_session_user_json(
+    config: Config,
+    user_id: str,
+) -> str needs { sql.Db } fails { AuthError } {
+    match find_user_by_id_with_config(config.clone(), user_id)? {
+        .Some(user) => public_user_json_text(config, user)?,
+        .None => "null".clone(),
+    }
+}
+
+priv fn secondary_session_merged_json(
+    config: Config,
+    session: Session,
+    extra_fields_json: Option<str>,
+) -> str fails { AuthError } {
+    let core: str = std.json.encode(session_json(session))
+    match extra_fields_json {
+        .Some(extra) => {
+            let projected: str = project_canonical_additional_output(
+                extra,
+                "session".clone(),
+                config,
+            )?
+            merge_json_objects(projected, core)?
+        },
+        .None => core,
+    }
 }
 
 /// Insert a session row inside the current transaction, atomically merging
@@ -72,7 +101,7 @@ pub fn insert_session_with_fields_in_tx(
     remember: bool,
     preserved_session: Option<Session>,
     extra_fields_json: Option<str>,
-) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random, SecondaryStorage } fails { AuthError } {
     if user_id.trim().is_empty() {
         fail invalid_session()
     }
@@ -80,10 +109,16 @@ pub fn insert_session_with_fields_in_tx(
     if config.features.admin && config.admin.enabled {
         admin_check_session_creation_allowed(config.clone(), user_id.clone())?
     }
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    let store_in_db: bool = !secondary_on || config.secondary_storage.store_session_in_database
     let explicit_session_id: Option<str> = explicit_insert_id(config.clone(), "session".clone())?
     let session_id: str = match explicit_session_id.clone() {
         .Some(value) => value,
-        .None => "".clone(),
+        .None => if !store_in_db {
+            new_text_id()?
+        } else {
+            "".clone()
+        },
     }
     let token: str = new_session_token()?
     let now_ts: std.time.Timestamp = std.sys.Clock.wall()
@@ -146,7 +181,7 @@ pub fn insert_session_with_fields_in_tx(
         session.clone(),
         explicit_session_id is Option.Some { .. },
     )
-    let row_json: str = match extra_fields_json {
+    let row_json: str = match extra_fields_json.clone() {
         .Some(extra) => merge_json_objects(extra, core_json)?,
         .None => core_json,
     }
@@ -155,18 +190,32 @@ pub fn insert_session_with_fields_in_tx(
         "session".clone(),
         config.clone(),
     )?
-    let inserted_id: str = execute_insert_id(
-        config.clone(),
-        "session".clone(),
-        create_json,
-        explicit_session_id,
-        .Session,
-        true,
-    )?
-    Session {
-        id: inserted_id,
-        ..session.clone()
+    let final_session: Session = if store_in_db {
+        let inserted_id: str = execute_insert_id(
+            config.clone(),
+            "session".clone(),
+            create_json,
+            explicit_session_id,
+            .Session,
+            true,
+        )?
+        Session {
+            id: inserted_id,
+            ..session.clone()
+        }
+    } else {
+        session.clone()
     }
+    if secondary_on {
+        let session_full: str = secondary_session_merged_json(
+            config.clone(),
+            final_session.clone(),
+            extra_fields_json,
+        )?
+        let user_json: str = secondary_session_user_json(config, user_id)?
+        secondary_store_session(final_session.clone(), session_full, user_json)?
+    }
+    final_session
 }
 
 /// Insert one admin impersonation session inside the current transaction.
@@ -179,17 +228,23 @@ pub fn insert_impersonation_session_in_tx(
     call: Call,
     impersonated_by: str,
     duration_seconds: f64,
-) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random, SecondaryStorage } fails { AuthError } {
     if user_id.trim().is_empty() || impersonated_by.trim().is_empty() {
         fail invalid_session()
     }
     let config: Config = call.config.clone()
     admin_check_session_creation_allowed(config.clone(), user_id.clone())?
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    let store_in_db: bool = !secondary_on || config.secondary_storage.store_session_in_database
     let explicit_session_id: Option<str> =
         explicit_insert_id(config.clone(), "session".clone())?
     let session_id: str = match explicit_session_id.clone() {
         .Some(value) => value,
-        .None => "".clone(),
+        .None => if !store_in_db {
+            new_text_id()?
+        } else {
+            "".clone()
+        },
     }
     let token: str = new_session_token()?
     let now_ts: std.time.Timestamp = std.sys.Clock.wall()
@@ -237,21 +292,35 @@ pub fn insert_impersonation_session_in_tx(
     )
     let extra_json: str =
         "{\"impersonatedBy\":${json_quote(impersonated_by.clone())}}"
-    let merged: str = merge_json_objects(core_json, extra_json)?
+    let merged: str = merge_json_objects(core_json, extra_json.clone())?
     let create_json: str =
         project_create_row(merged, "session".clone(), config.clone())?
-    let inserted_id: str = execute_insert_id(
-        config.clone(),
-        "session".clone(),
-        create_json,
-        explicit_session_id,
-        .Session,
-        true,
-    )?
-    Session {
-        id: inserted_id,
-        ..session.clone()
+    let final_session: Session = if store_in_db {
+        let inserted_id: str = execute_insert_id(
+            config.clone(),
+            "session".clone(),
+            create_json,
+            explicit_session_id,
+            .Session,
+            true,
+        )?
+        Session {
+            id: inserted_id,
+            ..session.clone()
+        }
+    } else {
+        session.clone()
     }
+    if secondary_on {
+        let session_full: str = secondary_session_merged_json(
+            config.clone(),
+            final_session.clone(),
+            Option.Some(extra_json),
+        )?
+        let user_json: str = secondary_session_user_json(config, user_id)?
+        secondary_store_session(final_session.clone(), session_full, user_json)?
+    }
+    final_session
 }
 
 /// Issue and persist one remembered session row for `user_id` in its own
@@ -262,7 +331,7 @@ pub fn insert_impersonation_session_in_tx(
 pub fn issue_session(
     user_id: str,
     call: Call,
-) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random, SecondaryStorage } fails { AuthError } {
     issue_session_with_remember(user_id, call, true)?
 }
 
@@ -274,7 +343,7 @@ pub fn issue_session_with_remember(
     user_id: str,
     call: Call,
     remember: bool,
-) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random, SecondaryStorage } fails { AuthError } {
     issue_session_with_fields(user_id, call, remember, Option.None)?
 }
 
@@ -285,7 +354,7 @@ pub fn issue_session_with_fields(
     call: Call,
     remember: bool,
     extra_fields_json: Option<str>,
-) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random, SecondaryStorage } fails { AuthError } {
     if user_id.trim().is_empty() {
         fail invalid_session()
     }
@@ -337,14 +406,29 @@ priv fn read_user_result(
 
 /// Exact lookup of one session row by its raw token using the default
 /// configuration.
-pub fn find_session_by_token(token: str) -> Option<Session> needs { sql.Db } fails { AuthError } {
+pub fn find_session_by_token(token: str) -> Option<Session> needs { sql.Db, SecondaryStorage } fails { AuthError } {
     find_session_by_token_with_config(Config.default(), token)?
 }
 
 pub fn find_session_by_token_with_config(
     config: Config,
     token: str,
-) -> Option<Session> needs { sql.Db } fails { AuthError } {
+) -> Option<Session> needs { sql.Db, SecondaryStorage } fails { AuthError } {
+    if secondary_storage_active(config.clone()) {
+        match secondary_find_session(token.clone())? {
+            .Some(found) => return .Some(found),
+            .None => {
+                // Match Better Auth: skip DB fallback when sessions are not
+                // stored in DB or when preserveSessionInDatabase is enabled
+                // (so preserved revoked rows cannot be revived).
+                if !config.secondary_storage.store_session_in_database
+                    || config.secondary_storage.preserve_session_in_database
+                {
+                    return .None
+                }
+            },
+        }
+    }
     let columns: str = canonical_select_list(config.clone(), "session".clone())
     let table: str = qualified_table(config.clone(), "session".clone())
     let token_col: str = match model_column(config.clone(), "session".clone(), "token".clone()) {
@@ -428,7 +512,7 @@ pub fn refresh_session_by_token(
     new_expires_at: str,
     updated_at: str,
     now: str,
-) -> Option<Session> needs { sql.Db } fails { AuthError } {
+) -> Option<Session> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
     refresh_session_by_token_with_config(
         Config.default(),
         token,
@@ -447,7 +531,33 @@ pub fn refresh_session_by_token_with_config(
     new_expires_at: str,
     updated_at: str,
     now: str,
-) -> Option<Session> needs { sql.Db } fails { AuthError } {
+) -> Option<Session> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    if secondary_on && !config.secondary_storage.store_session_in_database {
+        let now_ms: i64 = match session_timestamp_ms(now.clone()) {
+            .Some(v) => v,
+            .None => std.sys.Clock.wall().ns / 1_000_000i64,
+        }
+        if config.features.admin && config.admin.enabled {
+            match secondary_find_session(token.clone())? {
+                .Some(current) => {
+                    let allowed: Result<(), AuthError> = try {
+                        admin_check_session_creation_allowed(config.clone(), current.user_id.clone())?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match allowed {
+                        .Ok(()) => (),
+                        .Err(_) => return .None,
+                    }
+                },
+                .None => return .None,
+            }
+        }
+        let patch: str = "{\"expiresAt\":${json_quote(normalize_iso_millis(new_expires_at))},\"updatedAt\":${json_quote(normalize_iso_millis(updated_at))}}"
+        return secondary_update_session(token, patch, .Some(now_ms))?
+    }
     let columns: str = canonical_select_list(config.clone(), "session".clone())
     let table: str = qualified_table(config.clone(), "session".clone())
     let expires_col: str = match model_column(config.clone(), "session".clone(), "expiresAt".clone()) {
@@ -509,7 +619,17 @@ pub fn refresh_session_by_token_with_config(
     } catch {
         err => Result.Err(err),
     }
-    read_session_result(result)?
+    let refreshed: Option<Session> = read_session_result(result)?
+    if secondary_on {
+        match refreshed.clone() {
+            .Some(updated_row) => {
+                let patch: str = "{\"expiresAt\":${json_quote(normalize_iso_millis(updated_row.expires_at.clone()))},\"updatedAt\":${json_quote(normalize_iso_millis(updated_row.updated_at.clone()))}}"
+                let _ = secondary_update_session(token, patch, .None)?
+            },
+            .None => (),
+        }
+    }
+    refreshed
 }
 
 priv fn prepared_session_update_json(
@@ -558,7 +678,7 @@ pub fn update_session_by_token_with_config(
     config: Config,
     token: str,
     update_json: str,
-) -> Option<Session> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+) -> Option<Session> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
     if token.trim().is_empty() {
         fail invalid_session()
     }
@@ -566,6 +686,10 @@ pub fn update_session_by_token_with_config(
     let prepared: str = match prepared_session_update_json(update_json, now_text) {
         .Ok(value) => value,
         .Err(err) => fail err,
+    }
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    if secondary_on && !config.secondary_storage.store_session_in_database {
+        return secondary_update_session(token, prepared, .None)?
     }
     let token_bind: sql.Val = bind_field_text(
         config.clone(),
@@ -576,7 +700,7 @@ pub fn update_session_by_token_with_config(
     let (statement_base, params) = build_update(
         config.clone(),
         "session".clone(),
-        prepared,
+        prepared.clone(),
         "token".clone(),
         token_bind,
     )?
@@ -588,7 +712,12 @@ pub fn update_session_by_token_with_config(
         err => Result.Err(err),
     }
     match updated {
-        .Ok(.Some(value)) => Option.Some(value),
+        .Ok(.Some(value)) => {
+            if secondary_on {
+                let _ = secondary_update_session(token, prepared, .None)?
+            }
+            Option.Some(value)
+        },
         .Ok(.None) => Option.None,
         .Err(err) => fail storage_error_for(err, .Session),
     }
@@ -600,12 +729,13 @@ pub fn update_session_by_token(
 ) -> Option<Session> needs {
     sql.Db,
     std.sys.Clock,
+    SecondaryStorage,
 } fails { AuthError } {
     update_session_by_token_with_config(Config.default(), token, update_json)?
 }
 
 /// Delete one session row by its raw token using the default configuration.
-pub fn delete_session_by_token(token: str) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+pub fn delete_session_by_token(token: str) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
     delete_session_by_token_with_config(Config.default(), token)?
 }
 
@@ -617,11 +747,83 @@ pub fn delete_session_by_token(token: str) -> Vec<OAuthLogoutPlan> needs { sql.D
 pub fn delete_session_by_token_with_config(
     config: Config,
     token: str,
-) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    if secondary_on {
+        secondary_delete_session(token.clone())?
+        if !config.secondary_storage.store_session_in_database {
+            return Vec.new<OAuthLogoutPlan>()
+        }
+    }
     let table: str = qualified_table(config.clone(), "session".clone())
     let token_col: str = match model_column(config.clone(), "session".clone(), "token".clone()) {
         .Some(value) => value,
         .None => "token".clone(),
+    }
+    let preserve_in_db: bool = secondary_on
+        && config.secondary_storage.store_session_in_database
+        && config.secondary_storage.preserve_session_in_database
+    if preserve_in_db {
+        let expires_col: str = match model_column(config.clone(), "session".clone(), "expiresAt".clone()) {
+            .Some(value) => value,
+            .None => "expiresAt".clone(),
+        }
+        let now_text: str = format_iso_millis(std.sys.Clock.wall())
+        let preserve_stmt: str =
+            "UPDATE ${table} SET ${quote_ident(expires_col.clone())} = CAST(? AS timestamptz) WHERE ${quote_ident(token_col.clone())} = ? AND ${quote_ident(expires_col)} > CAST(? AS timestamptz)"
+        if !(config.features.oauth_provider && config.oauth_provider.enabled) {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(
+                    preserve_stmt,
+                    [sql.text(now_text.clone()), sql.text(token.clone()), sql.text(now_text)],
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(_) => (),
+                .Err(err) => fail storage_error_for(err, .Session),
+            }
+            return Vec.new<OAuthLogoutPlan>()
+        }
+        let attempt: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+            let plans: Vec<OAuthLogoutPlan> =
+                sql.tx(|mut tx: sql.Tx| -> Vec<OAuthLogoutPlan> {
+                    provide { sql.InTx(tx.id()) } {
+                        let captured: Vec<OAuthLogoutPlan> =
+                            oauth_token_capture_revoke_session_by_token_in_tx(
+                                config.clone(),
+                                token.clone(),
+                            )?
+                        let result: Result<i64, sql.Error> = try {
+                            Result.Ok(sql.exec(
+                                preserve_stmt.clone(),
+                                [sql.text(now_text.clone()), sql.text(token.clone()), sql.text(now_text.clone())],
+                            )?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match result {
+                            .Ok(_) => (),
+                            .Err(err) => fail storage_error_for(err, .Session),
+                        }
+                        captured
+                    }
+                })?
+            Result.Ok(plans)
+        } catch {
+            AuthError { cause, status, code, message } => Result.Err(AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            }),
+            _ => Result.Err(storage_error()),
+        };
+        return match attempt {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
     }
     let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(token_col)} = ?"
     if !(config.features.oauth_provider && config.oauth_provider.enabled) {
@@ -681,7 +883,14 @@ pub fn list_sessions_by_user_with_config(
     user_id: str,
     only_active: bool,
     now_text: str,
-) -> Vec<Session> needs { sql.Db } fails { AuthError } {
+) -> Vec<Session> needs { sql.Db, SecondaryStorage } fails { AuthError } {
+    if secondary_storage_active(config.clone()) {
+        let now_ms: i64 = match session_timestamp_ms(now_text.clone()) {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        return secondary_list_user_sessions(user_id, only_active, now_ms)?
+    }
     let columns: str = canonical_select_list(config.clone(), "session".clone())
     let table: str = qualified_table(config.clone(), "session".clone())
     let user_col: str = match model_column(config.clone(), "session".clone(), "userId".clone()) {
@@ -732,7 +941,12 @@ pub fn list_sessions_by_user_with_config(
 pub fn delete_sessions_by_user_with_config(
     config: Config,
     user_id: str,
-) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock } fails { AuthError } {
+) -> Vec<OAuthLogoutPlan> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
+    let secondary_on: bool = secondary_storage_active(config.clone())
+    if secondary_on && !config.secondary_storage.store_session_in_database {
+        secondary_delete_user_sessions(config, user_id)?
+        return Vec.new<OAuthLogoutPlan>()
+    }
     let table: str = qualified_table(config.clone(), "session".clone())
     let user_col: str = match model_column(config.clone(), "session".clone(), "userId".clone()) {
         .Some(value) => value,
@@ -744,6 +958,74 @@ pub fn delete_sessions_by_user_with_config(
         "userId".clone(),
         user_id.clone(),
     )?
+    let preserve_in_db: bool = secondary_on
+        && config.secondary_storage.store_session_in_database
+        && config.secondary_storage.preserve_session_in_database
+    if preserve_in_db {
+        let expires_col: str = match model_column(config.clone(), "session".clone(), "expiresAt".clone()) {
+            .Some(value) => value,
+            .None => "expiresAt".clone(),
+        }
+        let now_text: str = format_iso_millis(std.sys.Clock.wall())
+        let preserve_stmt: str =
+            "UPDATE ${table} SET ${quote_ident(expires_col.clone())} = CAST(? AS timestamptz) WHERE ${quote_ident(user_col.clone())} = ? AND ${quote_ident(expires_col)} > CAST(? AS timestamptz)"
+        if !(config.features.oauth_provider && config.oauth_provider.enabled) {
+            let result: Result<i64, sql.Error> = try {
+                Result.Ok(sql.exec(
+                    preserve_stmt,
+                    [sql.text(now_text.clone()), user_bind, sql.text(now_text)],
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(_) => (),
+                .Err(err) => fail storage_error_for(err, .Session),
+            }
+            secondary_delete_user_sessions(config, user_id)?
+            return Vec.new<OAuthLogoutPlan>()
+        }
+        let attempt: Result<Vec<OAuthLogoutPlan>, AuthError> = try {
+            let plans: Vec<OAuthLogoutPlan> =
+                sql.tx(|mut tx: sql.Tx| -> Vec<OAuthLogoutPlan> {
+                    provide { sql.InTx(tx.id()) } {
+                        let captured: Vec<OAuthLogoutPlan> =
+                            oauth_token_capture_revoke_sessions_by_user_in_tx(
+                                config.clone(),
+                                user_id.clone(),
+                            )?
+                        let result: Result<i64, sql.Error> = try {
+                            Result.Ok(sql.exec(
+                                preserve_stmt.clone(),
+                                [sql.text(now_text.clone()), user_bind.clone(), sql.text(now_text.clone())],
+                            )?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match result {
+                            .Ok(_) => (),
+                            .Err(err) => fail storage_error_for(err, .Session),
+                        }
+                        captured
+                    }
+                })?
+            Result.Ok(plans)
+        } catch {
+            AuthError { cause, status, code, message } => Result.Err(AuthError {
+                cause: cause,
+                status: status,
+                code: code,
+                message: message,
+            }),
+            _ => Result.Err(storage_error()),
+        };
+        let plans: Vec<OAuthLogoutPlan> = match attempt {
+            .Ok(value) => value,
+            .Err(err) => fail err,
+        }
+        secondary_delete_user_sessions(config, user_id)?
+        return plans
+    }
     let statement: str = "DELETE FROM ${table} WHERE ${quote_ident(user_col)} = ?"
     if !(config.features.oauth_provider && config.oauth_provider.enabled) {
         let result: Result<i64, sql.Error> = try {
@@ -754,6 +1036,9 @@ pub fn delete_sessions_by_user_with_config(
         match result {
             .Ok(_) => (),
             .Err(err) => fail storage_error_for(err, .Session),
+        }
+        if secondary_on {
+            secondary_delete_user_sessions(config, user_id)?
         }
         return Vec.new<OAuthLogoutPlan>()
     }
@@ -788,8 +1073,12 @@ pub fn delete_sessions_by_user_with_config(
         }),
         _ => Result.Err(storage_error()),
     };
-    match attempt {
+    let plans: Vec<OAuthLogoutPlan> = match attempt {
         .Ok(value) => value,
         .Err(err) => fail err,
     }
+    if secondary_on {
+        secondary_delete_user_sessions(config, user_id)?
+    }
+    plans
 }

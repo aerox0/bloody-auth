@@ -10,6 +10,10 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import {
+  createBunRedisSecondaryStorage,
+  type BunRedisSecondaryStorage,
+} from "./redis.js";
+import {
   CORE_TABLES,
   referenceAuthOptions,
   referenceProfile,
@@ -11102,6 +11106,7 @@ async function runReferenceWorker(): Promise<void> {
   let hibpIsPasswordCompromised:
     | ((password: string) => Promise<boolean>)
     | null = null;
+  let secondaryStore: BunRedisSecondaryStorage | null = null;
   let shuttingDown = false;
   const baseFetch = globalThis.fetch.bind(globalThis);
 
@@ -11118,6 +11123,11 @@ async function runReferenceWorker(): Promise<void> {
       const activePool = pool;
       pool = null;
       await activePool.end().catch(() => {});
+    }
+    if (secondaryStore) {
+      const activeSecondary = secondaryStore;
+      secondaryStore = null;
+      activeSecondary.close();
     }
     globalThis.fetch = baseFetch;
     authApi = null;
@@ -11260,6 +11270,14 @@ async function runReferenceWorker(): Promise<void> {
           const options = applyReferenceOptionFixtures(
             referenceAuthOptions(workerConfig.profile, database),
           );
+          if (workerConfig.profile.secondaryStorage !== undefined) {
+            const sec = workerConfig.profile.secondaryStorage;
+            secondaryStore = createBunRedisSecondaryStorage(
+              sec.url,
+              sec.keyPrefix ?? "better-auth:",
+            );
+            options.secondaryStorage = secondaryStore;
+          }
           const baseLogger = isRecord(options.logger) ? options.logger : {};
           options.logger = {
             ...baseLogger,
