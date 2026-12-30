@@ -1,0 +1,135 @@
+namespace bloody_auth
+
+// Unit tests for OAuth Provider `scopeExpirations` config validation & minimum-TTL
+// selection plus cross-request `oauth_query` persistence in server-only OAuth state.
+
+priv fn oauth_parity_test_call(config: Config, path: str, body: str) -> Call {
+    let request_policy: RequestPolicy = RequestPolicy.from_config(
+        config.clone(),
+        Vec.new<str>(),
+        Option.None,
+        Option.None,
+        Option.None,
+    )
+    Call {
+        input: body.clone(),
+        principal: Option.None,
+        policy: .Public,
+        context: TrustedContext.untrusted(),
+        origin: Option.Some(config.origin.clone()),
+        method: .Post,
+        path: join_path(config.base_path.clone(), path),
+        base_path: config.base_path.clone(),
+        query: "".clone(),
+        host: "127.0.0.1:3000".clone(),
+        remote_addr: "127.0.0.1".clone(),
+        forwarded_for: Option.None,
+        referer: Option.None,
+        sec_fetch_site: Option.None,
+        sec_fetch_mode: Option.None,
+        sec_fetch_dest: Option.None,
+        forwarded_proto: Option.None,
+        body_len: body.len,
+        cookie: Option.None,
+        user_agent: Option.None,
+        content_type: Option.Some("application/json".clone()),
+        ip_header_values: Vec.new<Option<str>>(),
+        request_policy: request_policy,
+        pending_headers: Vec.new<Header>(),
+        config: config.clone(),
+        headers: Vec.new<Header>(),
+    }
+}
+
+test "oauth_provider_parity_scope_expirations_validation_and_server_context_extra" {
+    let mut_cfg: Config = Config.default()
+    let secret: str = "oauth-parity-test-secret-0123456789abcdef".clone()
+    mut_cfg.keys = KeyRing.single(secret.clone())
+    mut_cfg.cookies.secret = secret
+    mut_cfg.features.oauth_provider = true
+    mut_cfg.oauth_provider.enabled = true
+    mut_cfg.oauth_provider.disable_jwt_plugin = true
+    mut_cfg.oauth_provider.store_client_secret = .Encrypted
+    mut_cfg.models = apply_oauth_provider_model_entries(mut_cfg.models.clone())
+    mut_cfg.oauth_provider.access_token_expires_in_seconds = 3600u64
+    mut_cfg.oauth_provider.scope_expirations.push(OAuthScopeExpiration {
+        scope: "read:payments".clone(),
+        expires_in_seconds: 1800u64,
+    })
+    mut_cfg.oauth_provider.scope_expirations.push(OAuthScopeExpiration {
+        scope: "write:payments".clone(),
+        expires_in_seconds: 300u64,
+    })
+    validate_config(mut_cfg.clone())?
+
+    // Duplicate scope rejected fail-closed
+    let mut_dup: Config = mut_cfg.clone()
+    mut_dup.oauth_provider.scope_expirations.push(OAuthScopeExpiration {
+        scope: "write:payments".clone(),
+        expires_in_seconds: 120u64,
+    })
+    let dup_res: Result<(), AuthError> = try {
+        validate_config(mut_dup)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert dup_res is Result.Err { .. }
+
+    // Zero expiration rejected fail-closed
+    let mut_zero: Config = mut_cfg.clone()
+    mut_zero.oauth_provider.scope_expirations.push(OAuthScopeExpiration {
+        scope: "zero:scope".clone(),
+        expires_in_seconds: 0u64,
+    })
+    let zero_res: Result<(), AuthError> = try {
+        validate_config(mut_zero)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert zero_res is Result.Err { .. }
+
+    // Signed oauth_query is verified, stripped of sig/exp, and merged with existing serverContext
+    provide { std.sys.Host } {
+        let params: Vec<OAuthParam> = Vec.new<OAuthParam>()
+        params.push(OAuthParam { name: "client_id".clone(), value: "client-social-resume".clone() })
+        params.push(OAuthParam { name: "redirect_uri".clone(), value: "https://app.example/cb".clone() })
+        params.push(OAuthParam { name: "response_type".clone(), value: "code".clone() })
+        params.push(OAuthParam { name: "scope".clone(), value: "openid email".clone() })
+        let signed_query: str = oauthp_sign_query(
+            params,
+            mut_cfg.clone(),
+            Option.None,
+        )
+        let body: str = "{\"provider\":\"github\",\"oauth_query\":${std.json.encode(std.json.Value.Str { value: signed_query.clone() })}}".clone()
+        let call: Call = oauth_parity_test_call(mut_cfg.clone(), "/sign-in/social".clone(), body)
+        let merged_opt: Option<str> = oauth_provider_server_context_extra(
+            call,
+            mut_cfg.clone(),
+            Option.Some("{\"ssoProviderRef\":\"prov-1\"}".clone()),
+        )
+        let merged: str = match merged_opt {
+            .Some(v) => v,
+            .None => {
+                assert false
+                "".clone()
+            },
+        }
+        assert merged.contains("\"ssoProviderRef\":\"prov-1\"".clone())
+        assert merged.contains("\"query\":".clone())
+        assert merged.contains("client_id=client-social-resume".clone())
+        assert !merged.contains("sig=".clone())
+        assert !merged.contains("exp=".clone())
+
+        // Forged/tampered oauth_query must NOT be merged into serverContext
+        let forged_body: str = "{\"provider\":\"github\",\"oauth_query\":\"client_id=evil&sig=bad&exp=9999999999\"}".clone()
+        let forged_call: Call = oauth_parity_test_call(mut_cfg.clone(), "/sign-in/social".clone(), forged_body)
+        let unchanged: Option<str> = oauth_provider_server_context_extra(
+            forged_call,
+            mut_cfg,
+            Option.Some("{\"keep\":true}".clone()),
+        )
+        assert unchanged == Option.Some("{\"keep\":true}".clone())
+    }
+}
