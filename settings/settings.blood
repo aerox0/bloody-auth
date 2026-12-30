@@ -1023,6 +1023,17 @@ priv fn default_ip_fallback_text() -> str needs { std.sys.Env } {
     }
 }
 
+priv fn opt_env_secret_option(
+    table: toml.Value,
+    key: str,
+    code: str,
+) -> Option<str> needs { std.sys.Env } fails { HostError } {
+    match opt_str_option(table, key)? {
+        .None => Option.None,
+        .Some(env_name) => Option.Some(resolve_env_required(env_name, code)?),
+    }
+}
+
 priv fn resolve_env_required(name: str, code: str) -> str needs { std.sys.Env } fails { HostError } {
     match std.sys.Env.var(name) {
         .Some(value) => {
@@ -2275,6 +2286,11 @@ priv fn oauth_provider_allowed_keys(id: str) -> Vec<str> {
         keys.push("authority".clone())
         keys.push("disable_profile_photo".clone())
         keys.push("profile_photo_size".clone())
+        keys.push("token_endpoint_auth".clone())
+        keys.push("client_assertion_private_key_jwk_env".clone())
+        keys.push("client_assertion_kid".clone())
+        keys.push("client_assertion_algorithm".clone())
+        keys.push("client_assertion_expires_in".clone())
     } else if id == "cognito" {
         keys.push("domain".clone())
         keys.push("region".clone())
@@ -2304,6 +2320,12 @@ priv fn oauth_provider_allowed_keys(id: str) -> Vec<str> {
         keys.push("login_url".clone())
     } else if id == "cloudflare" || id == "vercel" {
         keys.push("token_endpoint_auth".clone())
+        if id == "vercel" {
+            keys.push("client_assertion_private_key_jwk_env".clone())
+            keys.push("client_assertion_kid".clone())
+            keys.push("client_assertion_algorithm".clone())
+            keys.push("client_assertion_expires_in".clone())
+        }
     } else if id == "zoom" {
         keys.push("pkce".clone())
     } else if id == "paybin" || id == "gitlab" {
@@ -2514,6 +2536,15 @@ priv fn parse_oauth_provider(
             .None => cfg.profile_photo_size = Option.None,
             .Some(_) => cfg.profile_photo_size = Option.Some(opt_u64(table.clone(), "profile_photo_size", 48u64)?),
         }
+        cfg.token_endpoint_auth = opt_str_option(table.clone(), "token_endpoint_auth".clone())?
+        cfg.client_assertion_private_key_jwk = opt_env_secret_option(
+            table.clone(),
+            "client_assertion_private_key_jwk_env",
+            "missing_client_assertion_key",
+        )?
+        cfg.client_assertion_kid = opt_str_option(table.clone(), "client_assertion_kid".clone())?
+        cfg.client_assertion_algorithm = opt_str_option(table.clone(), "client_assertion_algorithm".clone())?
+        cfg.client_assertion_expires_in = opt_u64(table.clone(), "client_assertion_expires_in", 120u64)?
     } else if id == "cognito" {
         cfg.domain = opt_str_option(table.clone(), "domain".clone())?
         cfg.aws_region = opt_str_option(table.clone(), "region".clone())?
@@ -2543,6 +2574,16 @@ priv fn parse_oauth_provider(
         cfg.login_url = opt_str_option(table.clone(), "login_url".clone())?
     } else if id == "cloudflare" || id == "vercel" {
         cfg.token_endpoint_auth = opt_str_option(table.clone(), "token_endpoint_auth".clone())?
+        if id == "vercel" {
+            cfg.client_assertion_private_key_jwk = opt_env_secret_option(
+                table.clone(),
+                "client_assertion_private_key_jwk_env",
+                "missing_client_assertion_key",
+            )?
+            cfg.client_assertion_kid = opt_str_option(table.clone(), "client_assertion_kid".clone())?
+            cfg.client_assertion_algorithm = opt_str_option(table.clone(), "client_assertion_algorithm".clone())?
+            cfg.client_assertion_expires_in = opt_u64(table.clone(), "client_assertion_expires_in", 120u64)?
+        }
     } else if id == "zoom" {
         cfg.pkce = opt_bool(table.clone(), "pkce", true)?
     }
@@ -6932,7 +6973,7 @@ priv fn parse_cimd_settings(
 priv fn parse_sso_settings(
     auth: toml.Value,
     features: bloody_auth.Features,
-) -> bloody_auth.SsoSettings fails { HostError } {
+) -> bloody_auth.SsoSettings needs { std.sys.Env } fails { HostError } {
     let defaults: bloody_auth.SsoSettings = bloody_auth.SsoSettings.default()
     match table_field(auth, "sso")? {
         .None => bloody_auth.SsoSettings {
@@ -6999,12 +7040,37 @@ priv fn parse_sso_settings(
                                         "pkce".clone(),
                                         "scopes".clone(),
                                         "override_user_info".clone(),
+                                        "private_key_jwk_env".clone(),
+                                        "private_key_jwk".clone(),
+                                        "private_key_id".clone(),
+                                        "private_key_algorithm".clone(),
+                                        "mapping_json".clone(),
+                                        "saml_config_json".clone(),
                                     ], "auth.sso.default_sso")?
+                                    let pkey_from_env: Option<str> = opt_env_secret_option(
+                                        item.clone(),
+                                        "private_key_jwk_env",
+                                        "missing_sso_private_key",
+                                    )?
+                                    let pkey_inline: Option<str> = opt_str_option(item.clone(), "private_key_jwk".clone())?
+                                    if pkey_from_env is Option.Some { .. } && pkey_inline is Option.Some { .. } {
+                                        fail invalid_config("auth.sso.default_sso cannot specify both private_key_jwk and private_key_jwk_env")
+                                    }
+                                    let pkey_resolved: Option<str> = match pkey_from_env {
+                                        .Some(v) => Option.Some(v),
+                                        .None => pkey_inline,
+                                    }
+                                    let saml_cfg_opt: Option<str> = opt_str_option(item.clone(), "saml_config_json".clone())?
+                                    let client_id_val: str = if saml_cfg_opt is Option.Some { .. } {
+                                        opt_str(item.clone(), "client_id", "".clone())?
+                                    } else {
+                                        required_str(item.clone(), "client_id")?
+                                    }
                                     out.push(bloody_auth.DefaultSsoProvider {
                                         provider_id: required_str(item.clone(), "provider_id")?,
                                         domain: required_str(item.clone(), "domain")?,
                                         issuer: required_str(item.clone(), "issuer")?,
-                                        client_id: required_str(item.clone(), "client_id")?,
+                                        client_id: client_id_val,
                                         client_secret: opt_str_option(item.clone(), "client_secret".clone())?,
                                         authorization_endpoint: opt_str_option(item.clone(), "authorization_endpoint".clone())?,
                                         token_endpoint: opt_str_option(item.clone(), "token_endpoint".clone())?,
@@ -7015,6 +7081,11 @@ priv fn parse_sso_settings(
                                         pkce: opt_bool_option(item.clone(), "pkce".clone())?,
                                         scopes: opt_str_array_option(item.clone(), "scopes".clone())?,
                                         override_user_info: opt_bool_option(item.clone(), "override_user_info".clone())?,
+                                        private_key_jwk: pkey_resolved,
+                                        private_key_id: opt_str_option(item.clone(), "private_key_id".clone())?,
+                                        private_key_algorithm: opt_str_option(item.clone(), "private_key_algorithm".clone())?,
+                                        mapping_json: opt_str_option(item.clone(), "mapping_json".clone())?,
+                                        saml_config_json: saml_cfg_opt,
                                     })
                                 },
                                 _ => fail invalid_config("auth.sso.default_sso entries must be tables"),

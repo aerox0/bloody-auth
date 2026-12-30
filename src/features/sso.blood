@@ -2531,6 +2531,18 @@ priv fn sso_oidc_config_value(oidc: std.json.Value, key: str) -> Option<str> {
     }
 }
 
+priv fn sso_default_private_key_entry(
+    config: Config,
+    provider_id: str,
+) -> Option<DefaultSsoProvider> {
+    for entry in config.sso.default_sso.clone() {
+        if entry.provider_id == provider_id && entry.private_key_jwk is Option.Some { .. } {
+            return Option.Some(entry.clone())
+        }
+    }
+    Option.None
+}
+
 priv fn sso_make_oidc_provider(
     config: Config,
     provider_id: str,
@@ -2547,6 +2559,23 @@ priv fn sso_make_oidc_provider(
     let auth_method: str = sso_oidc_config_value(oidc.clone(), "tokenEndpointAuthentication".clone()) ?? "client_secret_basic".clone()
     let pkce: bool = sso_json_bool(oidc.clone(), "pkce".clone()) ?? true
     let override_user: bool = sso_json_bool(oidc.clone(), "overrideUserInfo".clone()) ?? config.sso.default_override_user_info
+    let mut_pkey_jwk: Option<str> = Option.None
+    let mut_pkey_kid: Option<str> = sso_oidc_config_value(oidc.clone(), "privateKeyId".clone())
+    let mut_pkey_alg: Option<str> = sso_oidc_config_value(oidc.clone(), "privateKeyAlgorithm".clone())
+    if auth_method == "private_key_jwt" {
+        match sso_default_private_key_entry(config.clone(), provider_id.clone()) {
+            .Some(entry) => {
+                mut_pkey_jwk = entry.private_key_jwk.clone()
+                if mut_pkey_kid is Option.None {
+                    mut_pkey_kid = entry.private_key_id.clone()
+                }
+                if mut_pkey_alg is Option.None {
+                    mut_pkey_alg = entry.private_key_algorithm.clone()
+                }
+            },
+            .None => (),
+        }
+    }
     let cfg: GenericOAuthProviderConfig = GenericOAuthProviderConfig {
         provider_id: provider_id.clone(),
         name: provider_id.clone(),
@@ -2557,6 +2586,9 @@ priv fn sso_make_oidc_provider(
         token_url: Option.Some(token_endpoint.clone()),
         user_info_url: userinfo_endpoint.clone(),
         token_endpoint_auth: Option.Some(auth_method.clone()),
+        client_assertion_private_key_jwk: mut_pkey_jwk,
+        client_assertion_kid: mut_pkey_kid,
+        client_assertion_algorithm: mut_pkey_alg,
         pkce: pkce,
         override_user_info: override_user,
         disable_implicit_sign_up: config.sso.disable_implicit_sign_up,
@@ -3188,7 +3220,9 @@ pub fn sso_handle_register(call: Call) -> Reply needs {
     if auth_method != "private_key_jwt" && sso_oidc_config_value(mut_final_config.clone(), "clientSecret".clone()) is Option.None {
         return sso_bad_request("clientSecret is required when using client_secret_basic or client_secret_post authentication".clone())
     }
-    if auth_method == "private_key_jwt" {
+    if auth_method == "private_key_jwt"
+        && sso_default_private_key_entry(call.config.clone(), provider_id.clone()) is Option.None
+    {
         return sso_bad_request("private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO".clone())
     }
     let token_prefix: str = if settings.domain_verification_token_prefix.is_empty() {
@@ -3540,7 +3574,9 @@ pub fn sso_handle_update(call: Call) -> Reply needs {
                     if auth_method != "private_key_jwt" && sso_oidc_config_value(merged.clone(), "clientSecret".clone()) is Option.None {
                         fail sso_err(400u16, "BAD_REQUEST".clone(), "clientSecret is required when using client_secret_basic or client_secret_post authentication".clone())
                     }
-                    if auth_method == "private_key_jwt" {
+                    if auth_method == "private_key_jwt"
+                        && sso_default_private_key_entry(call.config.clone(), provider_id.clone()) is Option.None
+                    {
                         fail sso_err(400u16, "BAD_REQUEST".clone(), "private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO".clone())
                     }
                     for field in ["authorizationEndpoint".clone(), "clientId".clone(), "discoveryEndpoint".clone(), "jwksEndpoint".clone(), "tokenEndpoint".clone(), "userInfoEndpoint".clone()] {
@@ -4093,58 +4129,77 @@ priv fn sso_default_provider_build(
     config: Config,
     entry: DefaultSsoProvider,
 ) -> std.json.Value {
-    let oidc_json: str = "{"
-    let mut_first: bool = true
-    mut_first = json_object_entry(mut oidc_json, mut_first, "issuer".clone(), json_quote(entry.issuer.clone()))
-    mut_first = json_object_entry(mut oidc_json, mut_first, "clientId".clone(), json_quote(entry.client_id.clone()))
-    match entry.client_secret.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "clientSecret".clone(), json_quote(value)),
-        .None => (),
-    }
-    match entry.authorization_endpoint.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "authorizationEndpoint".clone(), json_quote(value)),
-        .None => (),
-    }
-    match entry.token_endpoint.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "tokenEndpoint".clone(), json_quote(value)),
-        .None => (),
-    }
-    match entry.jwks_endpoint.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "jwksEndpoint".clone(), json_quote(value)),
-        .None => (),
-    }
-    match entry.user_info_endpoint.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "userInfoEndpoint".clone(), json_quote(value)),
-        .None => (),
-    }
-    match entry.discovery_endpoint.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "discoveryEndpoint".clone(), json_quote(value)),
-        .None => (),
-    }
-    match entry.token_endpoint_authentication.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "tokenEndpointAuthentication".clone(), json_quote(value)),
-        .None => (),
-    }
-    match entry.pkce.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "pkce".clone(), if value { "true".clone() } else { "false".clone() }),
-        .None => (),
-    }
-    match entry.scopes.clone() {
-        .Some(list) => mut_first = json_object_entry(mut oidc_json, mut_first, "scopes".clone(), oauthp_encode_string_array(list)),
-        .None => (),
-    }
-    match entry.override_user_info.clone() {
-        .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "overrideUserInfo".clone(), if value { "true".clone() } else { "false".clone() }),
-        .None => (),
-    }
-    oidc_json.push("}")
-    let _ = mut_first;
     let row: str = "{"
     let mut_row_first: bool = true
     mut_row_first = json_object_entry(mut row, mut_row_first, "providerId".clone(), json_quote(entry.provider_id.clone()))
     mut_row_first = json_object_entry(mut row, mut_row_first, "issuer".clone(), json_quote(entry.issuer.clone()))
     mut_row_first = json_object_entry(mut row, mut_row_first, "domain".clone(), json_quote(entry.domain.clone()))
-    mut_row_first = json_object_entry(mut row, mut_row_first, "oidcConfig".clone(), json_quote(oidc_json))
+    match entry.saml_config_json.clone() {
+        .Some(saml_raw) if !saml_raw.trim().is_empty() => {
+            mut_row_first = json_object_entry(mut row, mut_row_first, "samlConfig".clone(), json_quote(saml_raw))
+        },
+        _ => {
+            let oidc_json: str = "{"
+            let mut_first: bool = true
+            mut_first = json_object_entry(mut oidc_json, mut_first, "issuer".clone(), json_quote(entry.issuer.clone()))
+            mut_first = json_object_entry(mut oidc_json, mut_first, "clientId".clone(), json_quote(entry.client_id.clone()))
+            match entry.client_secret.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "clientSecret".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.authorization_endpoint.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "authorizationEndpoint".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.token_endpoint.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "tokenEndpoint".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.jwks_endpoint.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "jwksEndpoint".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.user_info_endpoint.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "userInfoEndpoint".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.discovery_endpoint.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "discoveryEndpoint".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.token_endpoint_authentication.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "tokenEndpointAuthentication".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.private_key_id.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "privateKeyId".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.private_key_algorithm.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "privateKeyAlgorithm".clone(), json_quote(value)),
+                .None => (),
+            }
+            match entry.mapping_json.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "mapping".clone(), value),
+                .None => (),
+            }
+            match entry.pkce.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "pkce".clone(), if value { "true".clone() } else { "false".clone() }),
+                .None => (),
+            }
+            match entry.scopes.clone() {
+                .Some(list) => mut_first = json_object_entry(mut oidc_json, mut_first, "scopes".clone(), oauthp_encode_string_array(list)),
+                .None => (),
+            }
+            match entry.override_user_info.clone() {
+                .Some(value) => mut_first = json_object_entry(mut oidc_json, mut_first, "overrideUserInfo".clone(), if value { "true".clone() } else { "false".clone() }),
+                .None => (),
+            }
+            oidc_json.push("}")
+            let _ = mut_first;
+            mut_row_first = json_object_entry(mut row, mut_row_first, "oidcConfig".clone(), json_quote(oidc_json))
+        },
+    }
     if config.sso.domain_verification_enabled {
         mut_row_first = json_object_entry(mut row, mut_row_first, "domainVerified".clone(), "true".clone())
     }
@@ -4901,7 +4956,9 @@ priv fn sso_handle_oidc_callback(
         ),
     };
     let auth_method: str = sso_oidc_config_value(oidc.clone(), "tokenEndpointAuthentication".clone()) ?? "client_secret_basic".clone()
-    if auth_method == "private_key_jwt" {
+    if auth_method == "private_key_jwt"
+        && sso_default_private_key_entry(config.clone(), provider_id.clone()) is Option.None
+    {
         return sso_redirect_uri_error(
             config,
             state.clone(),

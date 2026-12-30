@@ -508,6 +508,10 @@ pub struct OAuthProviderConfig {
     pub disable_profile_photo: bool,
     pub profile_photo_size: Option<u64>,
     pub token_endpoint_auth: Option<str>,
+    pub client_assertion_private_key_jwk: Option<str> = Option.None,
+    pub client_assertion_kid: Option<str> = Option.None,
+    pub client_assertion_algorithm: Option<str> = Option.None,
+    pub client_assertion_expires_in: u64 = 120u64,
     pub permissions: Option<str>,
     pub disable_id_token_sign_in: bool,
 }
@@ -916,6 +920,7 @@ pub struct GenericOAuthProviderConfig {
     pub client_assertion_static: Option<str>,
     pub client_assertion_private_key_jwk: Option<str>,
     pub client_assertion_kid: Option<str>,
+    pub client_assertion_algorithm: Option<str> = Option.None,
     pub get_token: Option<GenericOAuthTokenFixture>,
     pub get_user_info: Option<GenericOAuthUserInfoFixture>,
     pub map_profile_to_user: Option<GenericOAuthMapFixture>,
@@ -1720,6 +1725,11 @@ pub struct DefaultSsoProvider {
     pub pkce: Option<bool>,
     pub scopes: Option<Vec<str>>,
     pub override_user_info: Option<bool>,
+    pub private_key_jwk: Option<str> = Option.None,
+    pub private_key_id: Option<str> = Option.None,
+    pub private_key_algorithm: Option<str> = Option.None,
+    pub mapping_json: Option<str> = Option.None,
+    pub saml_config_json: Option<str> = Option.None,
 }
 
 /// Matched SSO options. Secrets stay in provider configuration rows and are
@@ -5696,6 +5706,7 @@ priv fn valid_oauth_provider_config(provider: OAuthProviderConfig) -> bool {
         }
     }
     let secretless_allowed: bool = oauth_provider_allows_secretless(provider.id.clone())
+        || provider.token_endpoint_auth == Option.Some("private_key_jwt".clone())
     if provider.client_secret.is_empty() {
         if !secretless_allowed {
             return false
@@ -5924,22 +5935,47 @@ priv fn valid_oauth_provider_config(provider: OAuthProviderConfig) -> bool {
     }
     match provider.token_endpoint_auth.clone() {
         .Some(value) => {
-            if provider.id != "cloudflare" && provider.id != "vercel" {
-                return false
-            }
-            if value == "none" {
+            if value == "private_key_jwt" {
+                if provider.id != "microsoft" && provider.id != "vercel" {
+                    return false
+                }
                 if !provider.client_secret.is_empty() {
                     return false
                 }
-            } else if value == "client_secret_basic" || value == "client_secret_post" {
-                if provider.client_secret.is_empty() {
+                let jwk: str = match provider.client_assertion_private_key_jwk.clone() {
+                    .Some(raw) => raw,
+                    .None => return false,
+                }
+                if !oauth_private_key_jwt_validate_jwk(jwk, provider.client_assertion_algorithm.clone()) {
+                    return false
+                }
+                if provider.client_assertion_expires_in == 0u64
+                    || provider.client_assertion_expires_in > OAUTH_CLIENT_ASSERTION_MAX_TTL
+                {
                     return false
                 }
             } else {
+                if provider.id != "cloudflare" && provider.id != "vercel" {
+                    return false
+                }
+                if value == "none" {
+                    if !provider.client_secret.is_empty() {
+                        return false
+                    }
+                } else if value == "client_secret_basic" || value == "client_secret_post" {
+                    if provider.client_secret.is_empty() {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        },
+        .None => {
+            if provider.client_assertion_private_key_jwk is Option.Some { .. } {
                 return false
             }
         },
-        .None => (),
     }
     true
 }
@@ -7934,26 +7970,50 @@ priv fn validate_sso(config: Config) -> () fails { AuthError } {
     for entry in settings.default_sso.clone() {
         if entry.provider_id.is_empty() || entry.domain.is_empty()
             || !valid_oauth_issuer(entry.issuer.clone())
-            || entry.client_id.is_empty()
             || mut_seen_default.contains(entry.provider_id.clone())
         {
             fail invalid_config()
         }
         mut_seen_default.push(entry.provider_id.clone())
-        let secret_ok: bool = match entry.client_secret.clone() {
-            .Some(value) => !value.is_empty(),
-            .None => false,
-        };
-        if !secret_ok {
-            fail invalid_config()
-        }
-        match entry.token_endpoint_authentication.clone() {
-            .Some(method) => if method != "client_secret_basic"
-                && method != "client_secret_post"
-            {
+        match entry.mapping_json.clone() {
+            .Some(raw) => if !valid_json_object_text(raw) {
                 fail invalid_config()
             },
             .None => (),
+        }
+        let is_saml_default: bool = match entry.saml_config_json.clone() {
+            .Some(raw) => {
+                if !valid_json_object_text(raw) {
+                    fail invalid_config()
+                }
+                true
+            },
+            .None => false,
+        }
+        if !is_saml_default {
+            if entry.client_id.is_empty() {
+                fail invalid_config()
+            }
+            let auth_method: str = entry.token_endpoint_authentication.clone() ?? "client_secret_basic".clone()
+            if auth_method == "private_key_jwt" {
+                let jwk: str = match entry.private_key_jwk.clone() {
+                    .Some(raw) => raw,
+                    .None => fail invalid_config(),
+                }
+                if !oauth_private_key_jwt_validate_jwk(jwk, entry.private_key_algorithm.clone()) {
+                    fail invalid_config()
+                }
+            } else if auth_method == "client_secret_basic" || auth_method == "client_secret_post" {
+                let secret_ok: bool = match entry.client_secret.clone() {
+                    .Some(value) => !value.is_empty(),
+                    .None => false,
+                }
+                if !secret_ok {
+                    fail invalid_config()
+                }
+            } else {
+                fail invalid_config()
+            }
         }
         for endpoint in [
             entry.authorization_endpoint.clone(),
