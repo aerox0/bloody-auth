@@ -1000,3 +1000,170 @@ pub fn siwe_verify_eip191(
         .None => false,
     }
 }
+
+// ---------------------------------------------------------------------------
+// EIP-1271 Smart-Contract Wallet Signature Verification (`isValidSignature`)
+// ---------------------------------------------------------------------------
+
+/// First 4 bytes of `keccak256("isValidSignature(bytes32,bytes)")`.
+pub const SIWE_EIP1271_MAGIC_SELECTOR: str = "1626ba7e"
+pub const SIWE_EIP1271_MAGIC_RETURN: str =
+    "0x1626ba7e00000000000000000000000000000000000000000000000000000000"
+pub const SIWE_EIP1271_MAX_SIG_BYTES: u64 = 8_192u64
+pub const SIWE_EIP1271_RPC_TIMEOUT_MS: u64 = 5_000u64
+pub const SIWE_EIP1271_MAX_RESPONSE_BYTES: u64 = 16_384u64
+
+priv fn siwe_decode_hex_bytes(hex_str: str) -> Option<Vec<u8>> {
+    let trimmed: str = hex_str.trim().clone()
+    let raw: str = if trimmed.starts_with("0x".clone()) || trimmed.starts_with("0X".clone()) {
+        trimmed[2u64..trimmed.len].clone()
+    } else {
+        trimmed
+    }
+    if raw.len % 2u64 != 0u64 {
+        return Option.None
+    }
+    let byte_len: u64 = raw.len / 2u64
+    if byte_len > SIWE_EIP1271_MAX_SIG_BYTES {
+        return Option.None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+    let mut_i: u64 = 0u64
+    while mut_i < raw.len {
+        let hi: u8 = match siwe_hex_nibble(raw.byte(mut_i)) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        let lo: u8 = match siwe_hex_nibble(raw.byte(mut_i + 1u64)) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        out.push((hi << 4u8) | lo)
+        mut_i += 2u64
+    }
+    Option.Some(out)
+}
+
+priv fn siwe_abi_u64_word_hex(value: u64) -> str {
+    let word: [u8; 32] = [0u8; 32]
+    word[24u64] = ((value >> 56u64) & 0xffu64).to_u8()
+    word[25u64] = ((value >> 48u64) & 0xffu64).to_u8()
+    word[26u64] = ((value >> 40u64) & 0xffu64).to_u8()
+    word[27u64] = ((value >> 32u64) & 0xffu64).to_u8()
+    word[28u64] = ((value >> 24u64) & 0xffu64).to_u8()
+    word[29u64] = ((value >> 16u64) & 0xffu64).to_u8()
+    word[30u64] = ((value >> 8u64) & 0xffu64).to_u8()
+    word[31u64] = (value & 0xffu64).to_u8()
+    std.enc.hex_str(word[0u64..32u64])
+}
+
+/// Encode Solidity ABI calldata for `isValidSignature(bytes32,bytes)` over the
+/// EIP-191 personal_sign digest of `message` and the caller's hex signature.
+pub fn siwe_eip1271_calldata(message: str, signature_hex: str) -> Option<str> {
+    let sig_bytes: Vec<u8> = match siwe_decode_hex_bytes(signature_hex) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let digest: [u8; 32] = siwe_eip191_hash(message)
+    let mut_out: str = "0x".clone()
+    mut_out.push(SIWE_EIP1271_MAGIC_SELECTOR.clone())
+    mut_out.push(std.enc.hex_str(digest[0u64..32u64]))
+    // Offset of dynamic `bytes` arg = 64 bytes (0x40)
+    mut_out.push(siwe_abi_u64_word_hex(64u64))
+    // Length of dynamic `bytes` arg
+    mut_out.push(siwe_abi_u64_word_hex(sig_bytes.len()))
+    // Data right-padded to 32-byte word boundary
+    let pad_rem: u64 = sig_bytes.len() % 32u64
+    let pad_len: u64 = if pad_rem == 0u64 { 0u64 } else { 32u64 - pad_rem }
+    let padded: Vec<u8> = Vec.with_capacity<u8>(sig_bytes.len() + pad_len)
+    for b in sig_bytes {
+        padded.push(b)
+    }
+    let mut_p: u64 = 0u64
+    while mut_p < pad_len {
+        padded.push(0u8)
+        mut_p += 1u64
+    }
+    if padded.len() > 0u64 {
+        mut_out.push(std.enc.hex_str(padded.view_of()))
+    }
+    Option.Some(mut_out)
+}
+
+/// Strictly validate an `eth_call` JSON-RPC response for EIP-1271 magic value
+/// `0x1626ba7e00000000000000000000000000000000000000000000000000000000`.
+pub fn siwe_eip1271_response_valid(body_json: str) -> bool {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(body_json)?
+    } catch {
+        _ => return false,
+    }
+    match parsed {
+        .Object { keys, values } => {
+            let mut_result: Option<str> = Option.None
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "error" {
+                    match values[i].clone() {
+                        .Null => (),
+                        _ => return false,
+                    }
+                } else if keys[i] == "result" {
+                    match values[i].clone() {
+                        .Str { value } => mut_result = Option.Some(value),
+                        _ => return false,
+                    }
+                }
+                i += 1u64
+            }
+            match mut_result {
+                .Some(res) => credential_ascii_lower(res.trim().clone()) == SIWE_EIP1271_MAGIC_RETURN,
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Verify an EIP-1271 smart-contract wallet signature by issuing a bounded
+/// JSON-RPC `eth_call` to the configured Ethereum RPC endpoint. Fails closed on
+/// any transport, HTTP, JSON-RPC, or ABI mismatch.
+pub fn siwe_verify_eip1271(
+    rpc_url: str,
+    contract_address: str,
+    message: str,
+    signature_hex: str,
+) -> bool needs { http.Client } {
+    if !siwe_address_hex_valid(contract_address.clone()) || rpc_url.is_empty() {
+        return false
+    }
+    let calldata: str = match siwe_eip1271_calldata(message, signature_hex) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let payload: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":${json_quote(contract_address)},\"data\":${json_quote(calldata)}},\"latest\"]}".clone()
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: SIWE_EIP1271_RPC_TIMEOUT_MS,
+        headers_ms: SIWE_EIP1271_RPC_TIMEOUT_MS,
+        total_ms: SIWE_EIP1271_RPC_TIMEOUT_MS,
+        idle_ms: SIWE_EIP1271_RPC_TIMEOUT_MS,
+    }
+    let request: http.ClientRequest = http.ClientRequest.post(rpc_url)
+        .with_json_body(payload)
+        .with_timeout(timeout)
+        .with_max_response_bytes(SIWE_EIP1271_MAX_RESPONSE_BYTES)
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        _ => return false,
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        return false
+    }
+    let body_text: str = try {
+        std.bytes.to_str(response.body.view_of())?
+    } catch {
+        _ => return false,
+    }
+    siwe_eip1271_response_valid(body_text)
+}

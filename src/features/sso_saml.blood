@@ -1794,6 +1794,107 @@ priv fn saml_body_field(body: std.json.Value, key: str) -> Option<std.json.Value
     saml_json_field(body, key)
 }
 
+/// Fetch remote SAML IdP metadata XML over bounded HTTPS with strict SSRF
+/// rejection (private/loopback/link-local IPs blocked unless `allow_insecure`)
+/// and bounded XML parse validation.
+pub fn saml_fetch_remote_idp_metadata(
+    url: str,
+    max_bytes: u64,
+    allow_insecure: bool,
+) -> Result<str, AuthError> needs { http.Client } {
+    if !telemetry_endpoint_valid(url.clone(), allow_insecure) {
+        return Result.Err(credential_error_val(
+            400u16,
+            "INVALID_METADATA_URL".clone(),
+            "SAML IdP metadata URL must be a valid HTTPS URL without credentials".clone(),
+        ))
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(url.clone())?
+    } catch {
+        _ => return Result.Err(credential_error_val(
+            400u16,
+            "INVALID_METADATA_URL".clone(),
+            "SAML IdP metadata URL is invalid".clone(),
+        )),
+    }
+    if !allow_insecure {
+        let host_lower: str = credential_ascii_lower(parsed.host.clone())
+        if host_lower == "localhost"
+            || host_lower.ends_with(".localhost".clone())
+            || host_lower.ends_with(".local".clone())
+            || host_lower.starts_with("127.".clone())
+            || host_lower.starts_with("10.".clone())
+            || host_lower.starts_with("169.254.".clone())
+            || host_lower.starts_with("192.168.".clone())
+            || host_lower == "::1"
+            || host_lower == "[::1]"
+        {
+            return Result.Err(credential_error_val(
+                400u16,
+                "INVALID_METADATA_URL".clone(),
+                "SAML IdP metadata URL cannot target private or loopback addresses".clone(),
+            ))
+        }
+    }
+    let cap: u64 = if max_bytes == 0u64 { 102_400u64 } else { max_bytes }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: 5_000u64,
+        total_ms: 10_000u64,
+        idle_ms: 5_000u64,
+    }
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(cap)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => return Result.Err(credential_error_val(
+            502u16,
+            "METADATA_FETCH_FAILED".clone(),
+            "Failed to fetch SAML IdP metadata".clone(),
+        )),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Result.Err(credential_error_val(
+            502u16,
+            "METADATA_FETCH_FAILED".clone(),
+            "SAML IdP metadata endpoint returned non-2xx status".clone(),
+        ))
+    }
+    let xml_text: str = try {
+        std.bytes.to_str(resp.body.view_of())?
+    } catch {
+        _ => return Result.Err(credential_error_val(
+            400u16,
+            "INVALID_SAML_METADATA".clone(),
+            "SAML IdP metadata is not valid UTF-8".clone(),
+        )),
+    }
+    match saml_xml_parse(xml_text.clone(), cap, 64u64) {
+        .Ok(_) => Result.Ok(xml_text),
+        .Err(_) => Result.Err(credential_error_val(
+            400u16,
+            "INVALID_SAML_METADATA".clone(),
+            "SAML IdP metadata XML is malformed".clone(),
+        )),
+    }
+}
+
+priv fn credential_error_val(status: u16, code: str, message: str) -> AuthError {
+    AuthError.new(.InvalidInput, status, code, message)
+}
+
+pub fn saml_post_authn_request_form(
+    action_url: str,
+    request_xml: str,
+    relay_state: str,
+) -> Result<Reply, AuthError> {
+    let encoded: str = saml_b64_encode(std.bytes.of_str(request_xml).view_of())
+    saml_post_form_reply(action_url, "SAMLRequest".clone(), encoded, Option.Some(relay_state.clone()))
+}
+
 pub fn sso_saml_sign_in(
     call: Call,
     provider: std.json.Value,
@@ -1971,8 +2072,15 @@ pub fn sso_saml_sign_in(
             return credential_error(500u16, "FAILED_TO_CREATE_VERIFICATION".clone(), "Failed to create verification".clone())
         }
     }
-    let body_text: str = "{\"url\":${json_quote(login_url)},\"redirect\":true}".clone()
-    let reply: Reply = oauthp_json_reply(200u16, body_text)
+    let is_post_only_sso: bool = idp.sso_redirect is Option.None && idp.sso_post is Option.Some { .. }
+    let reply: Reply = if is_post_only_sso {
+        let post_b64: str = saml_b64_encode(std.bytes.of_str(mut_xml.clone()).view_of())
+        let body_text: str = "{\"url\":${json_quote(entry_point.clone())},\"redirect\":false,\"binding\":\"HTTP-POST\",\"samlRequest\":${json_quote(post_b64)},\"relayState\":${json_quote(relay_state.clone())}}".clone()
+        oauthp_json_reply(200u16, body_text)
+    } else {
+        let body_text: str = "{\"url\":${json_quote(login_url)},\"redirect\":true}".clone()
+        oauthp_json_reply(200u16, body_text)
+    }
     for header in generated.headers {
         reply.headers.push(header.clone())
     }
@@ -4581,20 +4689,31 @@ pub fn sso_saml_handle_initiate_slo(call: Call) -> Reply needs {
         .None => "".clone(),
     };
     let request_xml: str = "<samlp:LogoutRequest xmlns:samlp=\"${SAML_NS_PROTOCOL}\" xmlns:saml=\"${SAML_NS_ASSERTION}\" ID=\"${saml_escape_html(logout_id.clone())}\" Version=\"2.0\" IssueInstant=\"${oauthp_iso_from_ms(now_ms)}\" Destination=\"${saml_escape_html(destination.clone())}\"><saml:Issuer>${saml_escape_html(sp_entity_id.clone())}</saml:Issuer><saml:NameID>${saml_escape_html(name_id.clone())}</saml:NameID>${session_index_xml}</saml:LogoutRequest>".clone()
+    let is_post_only_slo: bool = idp.slo_redirect is Option.None && idp.slo_post is Option.Some { .. }
     let sp_key: Option<str> = saml_sp_signing_key(parsed_saml.clone())
     let sig_alg: str = saml_signature_algorithm_uri(parsed_saml.clone())
-    let redirect_url: Result<str, AuthError> = saml_redirect_url_with_message(
-        destination,
-        "SAMLRequest".clone(),
-        request_xml,
-        Option.Some(callback_url.clone()),
-        sp_key,
-        sig_alg,
-    );
-    let location: str = match redirect_url {
-        .Ok(value) => value,
-        .Err(err) => return error_reply(err),
-    };
+    let mut_location: str = "".clone()
+    let mut_post_reply: Option<Reply> = Option.None
+    if is_post_only_slo {
+        let encoded_logout: str = saml_b64_encode(std.bytes.of_str(request_xml.clone()).view_of())
+        match saml_post_form_reply(destination.clone(), "SAMLRequest".clone(), encoded_logout, Option.Some(callback_url.clone())) {
+            .Ok(r) => mut_post_reply = Option.Some(r),
+            .Err(err) => return error_reply(err),
+        }
+    } else {
+        let redirect_url: Result<str, AuthError> = saml_redirect_url_with_message(
+            destination,
+            "SAMLRequest".clone(),
+            request_xml,
+            Option.Some(callback_url.clone()),
+            sp_key,
+            sig_alg,
+        );
+        mut_location = match redirect_url {
+            .Ok(value) => value,
+            .Err(err) => return error_reply(err),
+        };
+    }
     let ttl_ms: i64 = settings.saml_logout_request_ttl.to_i64()
     let _saved_logout: Option<Verification> = try {
         save_verification_with_config(
@@ -4620,7 +4739,15 @@ pub fn sso_saml_handle_initiate_slo(call: Call) -> Reply needs {
     saml_delete_verification(call.config.clone(), lookup_key)
     saml_delete_session_with_logout(call.config.clone(), session.token.clone())
     let headers: Vec<Header> = expire_session_headers(call.config.cookies.clone())
-    oauth_redirect_reply(location, headers)
+    match mut_post_reply {
+        .Some(post_rep) => {
+            for header in headers {
+                post_rep.headers.push(header.clone())
+            }
+            post_rep
+        },
+        .None => oauth_redirect_reply(mut_location, headers),
+    }
 }
 
 pub fn sso_saml_signout_cleanup(config: Config, session_token: str) needs {
