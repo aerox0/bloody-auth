@@ -10,8 +10,8 @@ Bloody Auth implements Better Auth's HTTP wire protocol, cookies, signing/encryp
 
 ## Contents
 
-- [Performance Benchmarks](#performance-benchmarks)
 - [Compatibility with Better Auth `v1.7.31`](#compatibility-with-better-auth-v1731)
+- [Performance Benchmarks](#performance-benchmarks)
 - [Installation](#installation)
   - [Install `bloody_auth` as a Library](#option-1-install-bloody_auth-as-a-library-in-another-blood-project)
   - [Build the Standalone Server & CLI Tools](#option-2-build-the-standalone-server--cli-tools)
@@ -25,6 +25,27 @@ Bloody Auth implements Better Auth's HTTP wire protocol, cookies, signing/encryp
 - [Examples](#examples)
 - [Documentation & Community](#documentation--community)
 - [License](#license)
+
+---
+
+## Compatibility with Better Auth `v1.7.31`
+
+Bloody Auth covers **495 / 844** upstream Better Auth AST inventory rows (**100% of the Blood-compatible surface**, `0` uncovered gaps, `349` explicitly withheld JS/npm/non-Postgres-SQLite rows) and **649 / 649** required compatibility + interaction cases across embedded and standalone host modes. See [docs/compatibility.md](docs/compatibility.md) for the full contract breakdown.
+
+| Capability / Area | Status | Notes |
+| --- | --- | --- |
+| **PostgreSQL** (`sql.pg`) | Supported | Full parity including native SQL JOINs (`database_joins = true`), UUID/text/serial/custom IDs, mapped tables/columns, additive schema CLI |
+| **SQLite** (`sql.sqlite` / `bsqlite`) | Supported | Pure-Blood SQLite (zero FFI), bidirectional `bun:sqlite` ↔ `pkg/bsqlite` interop, offline SQL & Blood migration generator |
+| **Redis Secondary Storage** (`pkg/redis`) | Supported | Pure-Blood pooled Redis via Blood `SecondaryStorage` DI (sessions, rate limits, API key storage, domain verification) |
+| **MySQL / MSSQL / MongoDB** | **Not supported** | Inexistent Blood database drivers (no pure-Blood MySQL, MSSQL, or MongoDB drivers exist yet) |
+| **Core Auth** | Supported | Email & password (scrypt + NFKC), sessions, cookie cache (`compact`/`jwt`/`jwe`), email verification, password reset, user lifecycle, key rotation (`BETTER_AUTH_SECRETS`) |
+| **Social OAuth & One Tap** | Supported | All 36 social providers, Google One Tap, Generic OAuth (all 10 presets), OAuth Popup & Proxy, RFC 7523 `private_key_jwt` |
+| **MFA & Passwordless** | Supported | Two-Factor (TOTP, OTP, backup codes, trusted devices, lockout), Passkey / WebAuthn (incl. `apple`, `android-key`, `android-safetynet`, `tpm` attestation), Magic Link, Email OTP, Phone Number, SIWE (EIP-191 + EIP-1271) |
+| **B2B, Admin & Enterprise** | Supported | Organization, Teams, Dynamic Roles/RBAC, Admin (bans, impersonation, permissions), Enterprise SSO (OIDC + SAML 2.0 POST/Redirect/SLO + DNS verification), SCIM 2.0 |
+| **Tokens, APIs & Integrations** | Supported | API Key, Bearer, JWT/JWKS (`EdDSA`/`ES256`/`ES512`/`PS256`/`RS256`), One-Time Token, Device Authorization, OAuth 2.1 / OIDC Provider, MCP, CIMD, Stripe Billing & Webhooks, Expo, Electron, OpenAPI, i18n, CAPTCHA, HaveIBeenPwned |
+| **Frontend SDKs** | Supported | Wire-compatible with official `better-auth@1.7.31` clients (Vanilla JS/TS, React, Vue, Svelte, Solid, SSR) + `bloody_auth_types` `.d.ts` generator |
+| **JS/npm Server Plugins & Arbitrary JS Callbacks** | **Withheld by design** | Pure Blood provides no JS runtime or npm server exports; callbacks map to typed declarative Blood config or DI services (`needs { ... }`) |
+| **Experimental OpenTelemetry JS Instrumentation** | **Withheld by design** | Non-experimental `AuthTelemetry`, `AuthLogger`, and `BackgroundTasks` DI services are supported natively |
 
 ---
 
@@ -65,27 +86,6 @@ Measured sequentially against **Better Auth `v1.7.31`** on the same PostgreSQL 1
 | Cold Start | **22.1 ms** | 121.7 ms | 303.8 ms | **5.5× faster than Bun · 13.7× faster than Node** |
 | Idle RSS | **14.5 MB** | 58.6 MB | 109.5 MB | **4.04× less than Bun · 7.55× less than Node** |
 | Peak RSS (under scrypt) | **150.4 MB** | 215.2 MB | 413.8 MB | **1.43× less than Bun · 2.75× less than Node** |
-
----
-
-## Compatibility with Better Auth `v1.7.31`
-
-Bloody Auth covers **495 / 844** upstream Better Auth AST inventory rows (**100% of the Blood-compatible surface**, `0` uncovered gaps, `349` explicitly withheld JS/npm/non-Postgres-SQLite rows) and **649 / 649** required compatibility + interaction cases across embedded and standalone host modes. See [docs/compatibility.md](docs/compatibility.md) for the full contract breakdown.
-
-| Capability / Area | Status | Notes |
-| --- | --- | --- |
-| **PostgreSQL** (`sql.pg`) | Supported | Full parity including native SQL JOINs (`database_joins = true`), UUID/text/serial/custom IDs, mapped tables/columns, additive schema CLI |
-| **SQLite** (`sql.sqlite` / `bsqlite`) | Supported | Pure-Blood SQLite (zero FFI), bidirectional `bun:sqlite` ↔ `pkg/bsqlite` interop, offline SQL & Blood migration generator |
-| **Redis Secondary Storage** (`pkg/redis`) | Supported | Pure-Blood pooled Redis via Blood `SecondaryStorage` DI (sessions, rate limits, API key storage, domain verification) |
-| **MySQL / MSSQL / MongoDB** | **Not supported** | Inexistent Blood database drivers (no pure-Blood MySQL, MSSQL, or MongoDB drivers exist yet) |
-| **Core Auth** | Supported | Email & password (scrypt + NFKC), sessions, cookie cache (`compact`/`jwt`/`jwe`), email verification, password reset, user lifecycle, key rotation (`BETTER_AUTH_SECRETS`) |
-| **Social OAuth & One Tap** | Supported | All 36 social providers, Google One Tap, Generic OAuth (all 10 presets), OAuth Popup & Proxy, RFC 7523 `private_key_jwt` |
-| **MFA & Passwordless** | Supported | Two-Factor (TOTP, OTP, backup codes, trusted devices, lockout), Passkey / WebAuthn (incl. `apple`, `android-key`, `android-safetynet`, `tpm` attestation), Magic Link, Email OTP, Phone Number, SIWE (EIP-191 + EIP-1271) |
-| **B2B, Admin & Enterprise** | Supported | Organization, Teams, Dynamic Roles/RBAC, Admin (bans, impersonation, permissions), Enterprise SSO (OIDC + SAML 2.0 POST/Redirect/SLO + DNS verification), SCIM 2.0 |
-| **Tokens, APIs & Integrations** | Supported | API Key, Bearer, JWT/JWKS (`EdDSA`/`ES256`/`ES512`/`PS256`/`RS256`), One-Time Token, Device Authorization, OAuth 2.1 / OIDC Provider, MCP, CIMD, Stripe Billing & Webhooks, Expo, Electron, OpenAPI, i18n, CAPTCHA, HaveIBeenPwned |
-| **Frontend SDKs** | Supported | Wire-compatible with official `better-auth@1.7.31` clients (Vanilla JS/TS, React, Vue, Svelte, Solid, SSR) + `bloody_auth_types` `.d.ts` generator |
-| **JS/npm Server Plugins & Arbitrary JS Callbacks** | **Withheld by design** | Pure Blood provides no JS runtime or npm server exports; callbacks map to typed declarative Blood config or DI services (`needs { ... }`) |
-| **Experimental OpenTelemetry JS Instrumentation** | **Withheld by design** | Non-experimental `AuthTelemetry`, `AuthLogger`, and `BackgroundTasks` DI services are supported natively |
 
 ---
 
