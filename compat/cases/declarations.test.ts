@@ -10,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import { ensureTypesTool } from "../harness/probes.js";
 
 const COMPAT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -429,11 +429,15 @@ async function runIsolatedTsc(
     await copyFile(join(TYPES_DIR, "tsconfig.json"), join(dir, "tsconfig.json"));
     await copyFile(join(TYPES_DIR, "consumer.ts"), join(dir, "consumer.ts"));
     await writeFile(join(dir, authFileName), authContent, "utf8");
-    const run = spawnSync(TSC_BIN, ["-p", join(dir, "tsconfig.json"), "--noEmit"], {
-      cwd: dir,
-      encoding: "utf8",
-      timeout: 60_000,
-    });
+    const run = spawnSync(
+      process.execPath,
+      ["--bun", TSC_BIN, "-p", join(dir, "tsconfig.json"), "--noEmit"],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        timeout: 60_000,
+      },
+    );
     return {
       exitCode: run.status ?? 1,
       output: `${run.stdout ?? ""}\n${run.stderr ?? ""}`.trim(),

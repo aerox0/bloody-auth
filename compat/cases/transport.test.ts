@@ -4,7 +4,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { createConnection } from "node:net";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import { startProxy, type TestProxy } from "../harness/proxy.js";
 
 type FixtureServer = {

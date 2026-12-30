@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
 import {
@@ -894,7 +894,7 @@ scenario("accounts", async (s) => {
   ).toBe(404);
 });
 
-it("accounts anonymous options, placeholders and validation", { timeout: 600_000 }, async () => {
+it("accounts anonymous options, placeholders and validation", async () => {
   await runPair(accountsAnonymousOptionsProfile, async (s) => {
     await clearTables(s);
     const signIn = await anonymousSignIn(s, s.a);
@@ -1069,9 +1069,9 @@ it("accounts anonymous options, placeholders and validation", { timeout: 600_000
       "UNSUPPORTED_MEDIA_TYPE",
     );
   });
-});
+}, { timeout: 600_000 });
 
-it("accounts disabled siblings omit routes and schema", { timeout: 600_000 }, async () => {
+it("accounts disabled siblings omit routes and schema", async () => {
   await runPair(accountsDisabledProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1208,9 +1208,9 @@ it("accounts disabled siblings omit routes and schema", { timeout: 600_000 }, as
       expect(summary.operations.some((op) => op.id === "signInAnonymous")).toBe(false);
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("accounts username options, normalization order, display names and immutability", { timeout: 600_000 }, async () => {
+it("accounts username options, normalization order, display names and immutability", async () => {
   await runPair(accountsUsernameOptionsProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1518,9 +1518,9 @@ it("accounts username options, normalization order, display names and immutabili
       expect(summary.public_types).toContain("SignInUsernameOutput");
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("accounts mapped schema, migrations and schema CLI parity", { timeout: 600_000 }, async () => {
+it("accounts mapped schema, migrations and schema CLI parity", async () => {
   await runPair(accountsMappedProfile, async (s) => {
     await clearTables(s, "auth_alt");
     const origin = s.profile.origin;
@@ -1736,9 +1736,9 @@ it("accounts mapped schema, migrations and schema CLI parity", { timeout: 600_00
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("accounts pending two-factor sign-in and username upgrade", { timeout: 600_000 }, async () => {
+it("accounts pending two-factor sign-in and username upgrade", async () => {
   await runPair(accountsTwoFactorProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1936,9 +1936,9 @@ it("accounts pending two-factor sign-in and username upgrade", { timeout: 600_00
       expect(await rowsFor(s, "user", `"id" = '${guestId}'`)).toHaveLength(0);
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("accounts admin interactions and schema additive migration", { timeout: 600_000 }, async () => {
+it("accounts admin interactions and schema additive migration", async () => {
   await runPair(accountsAdminProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -2568,9 +2568,9 @@ it("accounts admin interactions and schema additive migration", { timeout: 600_0
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("accounts interrupted OAuth upgrade and cookie-less callback link", { timeout: 600_000 }, async () => {
+it("accounts interrupted OAuth upgrade and cookie-less callback link", async () => {
   await runPair(accountsOAuthProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -2840,7 +2840,7 @@ it("accounts interrupted OAuth upgrade and cookie-less callback link", { timeout
       expect(await rowsFor(s, "user", `"id" = '${guestId}'`)).toHaveLength(0);
     }
   });
-});
+}, { timeout: 600_000 });
 
 function indexUniqueIndexRows(rows: unknown[]): string[] {
   return rows

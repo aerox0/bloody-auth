@@ -3,7 +3,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { startGithubPeer, type GithubPeer } from "../harness/github-peer.js";
@@ -411,7 +411,7 @@ async function installResponseCookies(
   await page.context().addCookies(cookies);
 }
 
-it("redirects popup bearer warning and DB state-generation failure", { timeout: 600_000 }, async () => {
+it("redirects popup bearer warning and DB state-generation failure", async () => {
   await runPair(redirectsProfile, async (s) => {
     {
     const githubPeer = requirePeer();
@@ -529,9 +529,9 @@ it("redirects popup bearer warning and DB state-generation failure", { timeout: 
     ).toBe(false);
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("redirects popup bearer feature suppresses missing-bearer warning", { timeout: 600_000 }, async () => {
+it("redirects popup bearer feature suppresses missing-bearer warning", async () => {
   await runPair(redirectsPopupBearerProfile, async (s) => {
     const githubPeer = requirePeer();
     githubPeer.reset();
@@ -564,9 +564,9 @@ it("redirects popup bearer feature suppresses missing-bearer warning", { timeout
       ),
     ).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
-it("redirects proxy link-session DB error propagates as empty 500", { timeout: 600_000 }, async () => {
+it("redirects proxy link-session DB error propagates as empty 500", async () => {
   await runPair(redirectsProfile, async (s) => {
     const githubPeer = requirePeer();
     githubPeer.reset();
@@ -616,7 +616,7 @@ it("redirects proxy link-session DB error propagates as empty 500", { timeout: 6
     );
     expect(accounts.rows).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
 scenario("redirects", async (s) => {
   const githubPeer = requirePeer();
@@ -1681,7 +1681,7 @@ scenario("redirects", async (s) => {
   expect(fallbackAccounts.rows[0].scope).toBe("read:user,user:email");
 });
 
-it("redirects cookie state strategy", { timeout: 600_000 }, async () => {
+it("redirects cookie state strategy", async () => {
   await runPair(redirectsCookieStateProfile, async (s) => {
     const githubPeer = requirePeer();
     githubPeer.reset();
@@ -1759,9 +1759,9 @@ it("redirects cookie state strategy", { timeout: 600_000 }, async () => {
     ).toBe(true);
     expect((await s.db.query('SELECT id FROM "public"."user"')).rows).toHaveLength(1);
   });
-});
+}, { timeout: 600_000 });
 
-it("redirects dedicated and env proxy secrets", { timeout: 600_000 }, async () => {
+it("redirects dedicated and env proxy secrets", async () => {
   for (const profile of [
     redirectsProxySecretProfile,
     redirectsProxySecretEnvProfile,
@@ -1794,9 +1794,9 @@ it("redirects dedicated and env proxy secrets", { timeout: 600_000 }, async () =
       expect((await s.db.query('SELECT id FROM "public"."user"')).rows).toHaveLength(1);
     });
   }
-});
+}, { timeout: 600_000 });
 
-it("redirects disabled siblings and same-origin skip", { timeout: 600_000 }, async () => {
+it("redirects disabled siblings and same-origin skip", async () => {
   for (const profile of [
     redirectsDisabledProfile,
     redirectsPopupOnlyProfile,
@@ -1951,9 +1951,9 @@ it("redirects disabled siblings and same-origin skip", { timeout: 600_000 }, asy
       }
     });
   }
-});
+}, { timeout: 600_000 });
 
-it("redirects proxy request origin trust and vendor env", { timeout: 600_000 }, async () => {
+it("redirects proxy request origin trust and vendor env", async () => {
   const runTrustFlow = async (
     host: string,
     expectedOrigin: string | ((s: Pair) => string),
@@ -2099,9 +2099,9 @@ it("redirects proxy request origin trust and vendor env", { timeout: 600_000 }, 
     if (savedRender === undefined) delete process.env.RENDER_URL;
     else process.env.RENDER_URL = savedRender;
   }
-});
+}, { timeout: 600_000 });
 
-it("redirects same-origin proxy handoff skips after hooks", { timeout: 600_000 }, async () => {
+it("redirects same-origin proxy handoff skips after hooks", async () => {
   await runPair(redirectsProxyFallbackProfile, async (s) => {
     const githubPeer = requirePeer();
     githubPeer.reset();
@@ -2295,9 +2295,9 @@ it("redirects same-origin proxy handoff skips after hooks", { timeout: 600_000 }
       ).rows,
     ).toHaveLength(1);
   });
-});
+}, { timeout: 600_000 });
 
-it("redirects popup custom marker cookie configuration", { timeout: 600_000 }, async () => {
+it("redirects popup custom marker cookie configuration", async () => {
   await runPair(redirectsPopupCookieProfile, async (s) => {
     const githubPeer = requirePeer();
     githubPeer.reset();
@@ -2341,9 +2341,9 @@ it("redirects popup custom marker cookie configuration", { timeout: 600_000 }, a
     expect(expired).toMatch(/Path=\/auth/i);
     expect(expired).toMatch(/SameSite=Strict/i);
   });
-});
+}, { timeout: 600_000 });
 
-it("redirects popup provider start failure", { timeout: 600_000 }, async () => {
+it("redirects popup provider start failure", async () => {
   await runPair(redirectsPopupFailureProfile, async (s) => {
     requirePeer().reset();
     await clearTables(s);
@@ -2373,7 +2373,7 @@ it("redirects popup provider start failure", { timeout: 600_000 }, async () => {
     );
     expect(rows.rows).toHaveLength(1);
   });
-});
+}, { timeout: 600_000 });
 
 describe("redirects configuration", () => {
   function cloneProfile(
@@ -2584,7 +2584,6 @@ describe("redirects configuration", () => {
 
   it(
     "rejects invalid popup and proxy TOML at startup without leaking secrets",
-    { timeout: 360_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/redirects-startup-");
@@ -2784,5 +2783,6 @@ describe("redirects configuration", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 360_000 },
   );
 });

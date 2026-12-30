@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
 import {
@@ -470,7 +470,9 @@ scenario("teams", async (s) => {
   });
   expect(malformedUpdateRole.status).toBe(400);
   const malformedUpdateRoleBody = (await malformedUpdateRole.json()) as { code?: string };
-  expect(["invalid_input", "BAD_REQUEST"]).toContain(malformedUpdateRoleBody.code);
+  expect(["invalid_input", "BAD_REQUEST"]).toContain(
+    malformedUpdateRoleBody.code ?? "",
+  );
   const listRoles = await getJson(s.a, origin, `/organization/list-roles?organizationId=${organizationId}`, admin.cookie);
   expect(listRoles.status).toBe(200);
   const listedRoles = (await listRoles.json()) as Array<{ id: string; role: string; permission?: unknown }>;
@@ -936,7 +938,7 @@ scenario("teams", async (s) => {
   expect(await rowsFor(s, "organizationRole", `"organizationId" = '${organizationId}'`)).toHaveLength(0);
 });
 
-it("teams limits, membership capacity and dynamic role limits", { timeout: 600_000 }, async () => {
+it("teams limits, membership capacity and dynamic role limits", async () => {
   await runPair(teamsLimitsProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1132,9 +1134,9 @@ it("teams limits, membership capacity and dynamic role limits", { timeout: 600_0
       await rowsFor(s, "member", `"organizationId" = '${organizationId}' AND "userId" = '${capacityUser.userId}'`),
     ).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
-it("teams hooks effects, veto and allow removing all teams", { timeout: 600_000 }, async () => {
+it("teams hooks effects, veto and allow removing all teams", async () => {
   await runPair(teamsHooksProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1270,9 +1272,9 @@ it("teams hooks effects, veto and allow removing all teams", { timeout: 600_000 
       ).toHaveLength(0);
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("teams conditional disabled siblings omit routes and schema", { timeout: 600_000 }, async () => {
+it("teams conditional disabled siblings omit routes and schema", async () => {
   const teamPaths: Array<[string, string]> = [
     ["POST", "/organization/create-team"],
     ["POST", "/organization/remove-team"],
@@ -1379,9 +1381,9 @@ it("teams conditional disabled siblings omit routes and schema", { timeout: 600_
   await checkProfile(teamsOffProfile, false, true);
   await checkProfile(dynamicOffProfile, true, false);
   await checkProfile(teamsDisabledProfile, false, false);
-});
+}, { timeout: 600_000 });
 
-it("teams mapped schema, additional fields, ID strategies and schema CLI parity", { timeout: 600_000 }, async () => {
+it("teams mapped schema, additional fields, ID strategies and schema CLI parity", async () => {
   await runPair(teamsMappedProfile, async (s) => {
     await clearTables(s, "auth_alt");
     const origin = s.profile.origin;
@@ -1602,9 +1604,9 @@ it("teams mapped schema, additional fields, ID strategies and schema CLI parity"
       }
     });
   }
-});
+}, { timeout: 600_000 });
 
-it("validates teams profile, TOML startup, additive migrations and Blood schema creation", { timeout: 600_000 }, async () => {
+it("validates teams profile, TOML startup, additive migrations and Blood schema creation", async () => {
   expect(() =>
     referenceProfile({
       ...teamsProfile,
@@ -1922,7 +1924,7 @@ it("validates teams profile, TOML startup, additive migrations and Blood schema 
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
 afterAll(async () => {
   await closeDatabaseFixture();

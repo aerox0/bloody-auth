@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import {
@@ -615,7 +615,7 @@ scenario("sessions", async (s) => {
 // Multi-session device cookies, list, switch, revoke, limits and sign-out
 // ---------------------------------------------------------------------------
 
-it("sessions multi-session device lifecycle and limits", { timeout: 600_000 }, async () => {
+it("sessions multi-session device lifecycle and limits", async () => {
   await runPair(sessionsProfile, async (s) => {
     const origin = s.profile.origin;
     const adaEmail = uniqueEmail("ada");
@@ -1240,9 +1240,9 @@ it("sessions multi-session device lifecycle and limits", { timeout: 600_000 }, a
     expect(activeBody.user.email).toBe(users[2]!.email);
 
   });
-});
+}, { timeout: 600_000 });
 
-it("sessions multi-session same-user replacement and limit", { timeout: 600_000 }, async () => {
+it("sessions multi-session same-user replacement and limit", async () => {
   await runPair(sessionsLimitProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("replace");
@@ -1353,13 +1353,13 @@ it("sessions multi-session same-user replacement and limit", { timeout: 600_000 
     });
     expect(trusted.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Last login method cookies, database field, policies, resolver and methods
 // ---------------------------------------------------------------------------
 
-it("sessions last login method cookie, database field and custom names", { timeout: 600_000 }, async () => {
+it("sessions last login method cookie, database field and custom names", async () => {
   await runPair(sessionsLastLoginDbProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("last-login");
@@ -1694,9 +1694,9 @@ it("sessions last login method cookie, database field and custom names", { timeo
       "custom method/%é",
     );
   });
-});
+}, { timeout: 600_000 });
 
-it("sessions last login method all sign-in paths", { timeout: 600_000 }, async () => {
+it("sessions last login method all sign-in paths", async () => {
   await runPair(sessionsLastLoginMethodsProfile, async (s) => {
     const origin = s.profile.origin;
     const peer = githubPeer;
@@ -1796,13 +1796,13 @@ it("sessions last login method all sign-in paths", { timeout: 600_000 }, async (
     expect((await userRowByEmail(s, oauthEmail))!.lastLoginMethod).toBe("github");
     expect(multiSessionSetCookies(callback)).toHaveLength(1);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Custom session projections, cache/header/null semantics and device lists
 // ---------------------------------------------------------------------------
 
-it("sessions custom session projection, cache and device lists", { timeout: 600_000 }, async () => {
+it("sessions custom session projection, cache and device lists", async () => {
   await runPair(sessionsProfile, async (s) => {
     const origin = s.profile.origin;
     const noSession = await s.a.request("/get-session", {
@@ -1986,13 +1986,13 @@ it("sessions custom session projection, cache and device lists", { timeout: 600_
     expect(body).not.toHaveProperty("user");
     expect(body).not.toHaveProperty("session");
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Additional fields input/output policies, validation, admin and projections
 // ---------------------------------------------------------------------------
 
-it("sessions additional field uppercase transform matches JS Unicode", { timeout: 600_000 }, async () => {
+it("sessions additional field uppercase transform matches JS Unicode", async () => {
   await runPair(sessionsUnicodeUpperProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("unicode-upper");
@@ -2022,9 +2022,9 @@ it("sessions additional field uppercase transform matches JS Unicode", { timeout
     const updatedRow = await userRowByEmail(s, email);
     expect(updatedRow!.upperCode).toBe(updateInput.toUpperCase());
   });
-});
+}, { timeout: 600_000 });
 
-it("sessions additional fields policies, projections and admin paths", { timeout: 600_000 }, async () => {
+it("sessions additional fields policies, projections and admin paths", async () => {
   await runPair(sessionsAdditionalFieldsProfile, async (s) => {
     const origin = s.profile.origin;
     const baseEmail = uniqueEmail("fields");
@@ -2483,13 +2483,13 @@ it("sessions additional fields policies, projections and admin paths", { timeout
     expect(badAdminUpdate.status).toBe(500);
     expect(await badAdminUpdate.text()).toBe("");
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Additional-field layering on OAuth create/override/link updates
 // ---------------------------------------------------------------------------
 
-it("sessions additional fields OAuth override and link transforms", { timeout: 600_000 }, async () => {
+it("sessions additional fields OAuth override and link transforms", async () => {
   await runPair(sessionsAdditionalOAuthProfile, async (s) => {
     const origin = s.profile.origin;
     const peer = githubPeer;
@@ -2617,13 +2617,13 @@ it("sessions additional fields OAuth override and link transforms", { timeout: 6
     expect(linkedRow!.validatedPrefix).toBe("V-LINKED@Example.TEST");
     expect(linkedRow!.validatedOnly).toBe("LINKEDKEEP@Example.TEST");
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Disabled sibling absence, mapped/serial schema + CLI
 // ---------------------------------------------------------------------------
 
-it("sessions disabled sibling has no routes, features or columns", { timeout: 600_000 }, async () => {
+it("sessions disabled sibling has no routes, features or columns", async () => {
   await runPair(sessionsDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     for (const [method, path, body] of [
@@ -2695,9 +2695,9 @@ it("sessions disabled sibling has no routes, features or columns", { timeout: 60
     expect(toml).not.toContain("[auth.last_login_method]");
     expect(toml).not.toContain("[auth.custom_session]");
   });
-});
+}, { timeout: 600_000 });
 
-it("sessions mapped and serial schema and CLI parity", { timeout: 600_000 }, async () => {
+it("sessions mapped and serial schema and CLI parity", async () => {
   await runPair(sessionsMappedProfile, async (s) => {
     const schema = s.profile.schema;
     await s.db.query(
@@ -2796,13 +2796,13 @@ it("sessions mapped and serial schema and CLI parity", { timeout: 600_000 }, asy
     expect(row!.staffNote).toBe("staff-only-note");
     await expectSchemaToolParity(s, "serial");
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Config/TOML/profile validation and startup rejection
 // ---------------------------------------------------------------------------
 
-it("sessions config, TOML rendering and startup validation", { timeout: 600_000 }, async () => {
+it("sessions config, TOML rendering and startup validation", async () => {
   const toml = renderBloodHostConfig(sessionsProfile);
   expect(toml).toContain("multi_session = true");
   expect(toml).toContain("last_login_method = true");
@@ -3024,13 +3024,13 @@ it("sessions config, TOML rendering and startup validation", { timeout: 600_000 
       await rm(directory, { recursive: true, force: true });
     }
   }
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Typed façades, probe isolation and registry metadata
 // ---------------------------------------------------------------------------
 
-it("sessions typed facades and probe isolation", { timeout: 600_000 }, async () => {
+it("sessions typed facades and probe isolation", async () => {
   await runPair(sessionsProfile, async (s) => {
     const origin = s.profile.origin;
     const adaEmail = uniqueEmail("facade-ada");
@@ -3269,4 +3269,4 @@ it("sessions typed facades and probe isolation", { timeout: 600_000 }, async () 
       }
     }
   });
-});
+}, { timeout: 600_000 });

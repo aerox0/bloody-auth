@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import type { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
@@ -267,8 +267,8 @@ scenario("one normalized owner", async (s) => {
     USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL:
       "User already exists. Use another email.",
   };
-  expect(Object.keys(duplicateCodes)).toContain(loserBody.code);
-  expect(loserBody).toEqual({
+  expect(Object.keys(duplicateCodes)).toContain(loserBody.code ?? "");
+  expect<unknown>(loserBody).toEqual({
     message: duplicateCodes[loserBody.code!],
     code: loserBody.code,
   });
@@ -746,7 +746,7 @@ scenario("enforces signup origin and media policy", async (s) => {
   expect(crossSite.status).toBe(403);
   expect(crossSite.cookies).toEqual([]);
   expect(["MISSING_OR_NULL_ORIGIN", "CROSS_SITE_NAVIGATION_LOGIN_BLOCKED"]).toContain(
-    (crossSite.body as { code?: string }).code,
+    (crossSite.body as { code?: string }).code ?? "",
   );
 
   counts = await rowCounts(s.db);
@@ -849,7 +849,6 @@ scenario("manages signup cookies and header lifecycle", async (s) => {
 
 it(
   "matches no-auto-sign-in and generic duplicate responses",
-  { timeout: 240_000 },
   async () => {
     const profile: Profile = {
       ...signupProfile,
@@ -953,11 +952,11 @@ it(
       expect([counts.users, counts.accounts, counts.sessions]).toEqual([3, 2, 0]);
     });
   },
+  { timeout: 240_000 },
 );
 
 it(
   "matches disabled sign-up responses",
-  { timeout: 240_000 },
   async () => {
     const variants: Array<{
       id: string;
@@ -1015,11 +1014,11 @@ it(
       });
     }
   },
+  { timeout: 240_000 },
 );
 
 it(
   "maps session creation failures to FAILED_TO_CREATE_SESSION and storage errors to empty 500",
-  { timeout: 240_000 },
   async () => {
     await runPair(signupProfile, async (s) => {
       const password = "Session-Failure-Pass-1";
@@ -1096,6 +1095,7 @@ it(
       }
     });
   },
+  { timeout: 240_000 },
 );
 
 it("maps matched signup profile options into Blood host TOML", () => {

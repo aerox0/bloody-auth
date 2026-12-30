@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
 import { migrateReference } from "../harness/peer.js";
 import { ensureProbe } from "../harness/probes.js";
@@ -192,7 +192,6 @@ async function catalogSnapshot(pool: Pool): Promise<unknown> {
 
 it(
   "checks without changing catalog",
-  { timeout: 120_000 },
   async () => {
   const probe = await ensureProbe("schema");
 
@@ -273,4 +272,5 @@ it(
     }
   });
   },
+  { timeout: 120_000 },
 );

@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import type { BrowserContext, Page } from "playwright";
 import { Pool } from "pg";
-import { it } from "vitest";
+import { it } from "bun:test";
 import { startBlood, type BloodHostMode } from "./blood.js";
 import { getSharedBrowser } from "./browser-runtime.js";
 import { withPairingScope } from "./ownership.js";
@@ -711,8 +711,8 @@ export function scenario(
   const casePath = callingCasePath();
   const timeout =
     pairMode() === "all" ? ALL_MODE_SCENARIO_TIMEOUT_MS : SCENARIO_TIMEOUT_MS;
-  it(name, { timeout }, async () => {
+  it(name, async () => {
     const profile = await profileForCase(casePath);
     await runScenario(profile, run, { casePath });
-  });
+  }, { timeout });
 }

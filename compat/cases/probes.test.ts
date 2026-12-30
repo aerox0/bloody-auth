@@ -3,17 +3,15 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { ensureProbe, probeFingerprint } from "../harness/probes.js";
 
 const execFileAsync = promisify(execFile);
 const compatRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const tsxCli = resolve(compatRoot, "node_modules/tsx/dist/cli.mjs");
 const probesModule = resolve(compatRoot, "harness/probes.ts");
 
 it(
   "builds a missing probe, rebuilds stale probes and serializes concurrent builds",
-  { timeout: 120_000 },
   async () => {
     const directory = await mkdtemp("/tmp/opencode/probe-bootstrap-");
     try {
@@ -74,10 +72,7 @@ it(
         ].join("\n"),
         "utf8",
       );
-      const isBun = typeof process.versions.bun === "string";
-      const workerArgs = isBun
-        ? ["--smol", script, concurrentOutput, concurrentStamp]
-        : [tsxCli, script, concurrentOutput, concurrentStamp];
+      const workerArgs = ["--smol", script, concurrentOutput, concurrentStamp];
       await Promise.all([
         execFileAsync(process.execPath, workerArgs, {
           cwd: compatRoot,
@@ -100,4 +95,5 @@ it(
       await rm(directory, { recursive: true, force: true });
     }
   },
+  { timeout: 120_000 },
 );

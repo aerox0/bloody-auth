@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
@@ -422,7 +422,6 @@ scenario("device_authorization", async (s: Pair) => {
 
 it(
   "device_authorization flow validation polling ownership denial expiry and concurrency",
-  { timeout: 900_000 },
   async () => {
     await runPair(deviceAuthorizationProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1056,7 +1055,7 @@ it(
         `"deviceCode" = ${sqlText(claimed.device_code)}`,
       );
       expect([owner.body.user.id, racer.body.user.id]).toContain(
-        claimRows[0]!.userId,
+        String(claimRows[0]!.userId),
       );
       const winnerIsOwner = claimRows[0]!.userId === owner.body.user.id;
       const winnerBody = winnerIsOwner ? bodyOne : bodyTwo;
@@ -1151,6 +1150,7 @@ it(
       expect(claimedRows[0]!.status).toBe("pending");
     });
   },
+  { timeout: 900_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1159,7 +1159,6 @@ it(
 
 it(
   "device_authorization generators normalization options verification URI and effects",
-  { timeout: 900_000 },
   async () => {
     await runPair(deviceAuthorizationCustomProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1377,6 +1376,7 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1385,7 +1385,6 @@ it(
 
 it(
   "device_authorization verification rate limit does not limit token polling",
-  { timeout: 600_000 },
   async () => {
     await runPair(deviceAuthorizationRateLimitProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1405,6 +1404,7 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1413,7 +1413,6 @@ it(
 
 it(
   "device_authorization mapped UUID serial configured schema and CLI parity",
-  { timeout: 900_000 },
   async () => {
     const runSchemaTool = async (
       s: Pair,
@@ -1560,6 +1559,7 @@ it(
       await runSchemaTool(s);
     });
   },
+  { timeout: 900_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1568,7 +1568,6 @@ it(
 
 it(
   "device_authorization disabled sibling config TOML validation and startup rejection",
-  { timeout: 900_000 },
   async () => {
     await runPair(deviceAuthorizationDisabledProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2064,6 +2063,7 @@ it(
       expect(result.stderr, testCase.label).not.toContain(startupDbPassword);
     }
   },
+  { timeout: 900_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -2072,7 +2072,6 @@ it(
 
 it(
   "device_authorization typed facades direct probes isolation and registry metadata",
-  { timeout: 600_000 },
   async () => {
     await runPair(deviceAuthorizationProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2298,4 +2297,5 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );

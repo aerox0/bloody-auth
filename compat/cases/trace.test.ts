@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { runSdk } from "../harness/browser.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import {
@@ -294,7 +294,7 @@ function bloodVersion(): { version: string; commit: string } {
   return { version: match[1]!, commit: match[2] ?? "" };
 }
 
-it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
+it("keeps IDs linked and secrets private", async () => {
   const profile: Profile = {
     ...defaultProfile,
     id: "trace",
@@ -472,7 +472,7 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
     if (effectsB) {
       expectedHooks.push({ name: "user.afterCreate", peer: "b", actionIndex: 2 });
     }
-    expect(
+    expect<unknown>(
       base.effects.hooks.map((hook) => ({
         name: hook.name,
         peer: hook.peer,
@@ -504,7 +504,7 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
         target: browserFixture.user.email,
       });
     }
-    expect(
+    expect<unknown>(
       base.effects.deliveries.map((delivery) => ({
         name: delivery.name,
         channel: delivery.channel,
@@ -879,7 +879,7 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       repository: repositoryCommit,
       blood: blood.commit,
     });
-    expect(publicReport.versions).toEqual({
+    expect<unknown>(publicReport.versions).toEqual({
       node: pinned.nodeVersion,
       sdk: pinned.sdkVersion,
       betterAuth: pinned.version,
@@ -1045,4 +1045,4 @@ it("keeps IDs linked and secrets private", { timeout: 120_000 }, async () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 120_000 });

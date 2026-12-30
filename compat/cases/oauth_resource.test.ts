@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as jose from "jose";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { referenceProfile } from "../harness/profile.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
@@ -1777,7 +1777,6 @@ scenario("oauth_resource", async (s) => {
 
 it(
   "oauth_resource opaque tokens introspection and remote verification",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourceDisableJwtProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1954,11 +1953,11 @@ it(
       expect(deletedHandler.status).toBe(401);
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource privileges gates",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourcePrivilegesProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2065,11 +2064,11 @@ it(
       expect(deniedUnlink).toMatchObject({ ok: false, status: 401 });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource configured seeding and registration resource linkage",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourceSeededProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2276,11 +2275,11 @@ it(
       expect(base).toBe(`${origin}/api/auth`);
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource seed merge and overwrite modes",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourceSeedMergeProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2362,11 +2361,11 @@ it(
       });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource device grant indicators and resource binding",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourceDeviceProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2478,11 +2477,11 @@ it(
       expect(allowed.status, await allowed.clone().text()).toBe(200);
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource mapped serial configured schema and CLI parity",
-  { timeout: 900_000 },
   async () => {
     const schemaTool = await ensureSchemaTool();
     for (const [label, profile, resourceTable, linkTable, resourceCols, linkCols] of [
@@ -2655,11 +2654,11 @@ it(
       });
     }
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource disabled sibling absence",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourceDisabledProfile, async (s) => {
       for (const [method, path] of [
@@ -2710,11 +2709,11 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource typed facades probes registry metadata and isolation",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourceProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2946,11 +2945,11 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource signing pins conflicts and role privileges",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourcePinsProfile, async (s) => {
       const origin = s.profile.origin;
@@ -3105,11 +3104,11 @@ it(
       );
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource root slash metadata and refresh reuse policy skip",
-  { timeout: 900_000 },
   async () => {
     await runPair(oauthResourceRootSlashProfile, async (s) => {
       const origin = s.profile.origin;
@@ -3225,11 +3224,11 @@ it(
       expect(await child.json()).toMatchObject({ error: "invalid_grant" });
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "oauth_resource config TOML profile validation and redaction",
-  { timeout: 900_000 },
   async () => {
     const baseOAuth = oauthResourceProfile.oauthProvider!;
     expect(() =>
@@ -3549,4 +3548,5 @@ it(
       expect(validSeeded).not.toContain(marker);
     });
   },
+  { timeout: 900_000 },
 );

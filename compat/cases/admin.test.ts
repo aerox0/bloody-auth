@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
 import {
@@ -1678,7 +1678,7 @@ scenario("admin", async (s) => {
   expect((await postJson(s.a, origin, "/admin.direct.listUsers", {})).status).toBe(404);
 });
 
-it("admin atomic refresh guard blocks ban race on Blood", { timeout: 600_000 }, async () => {
+it("admin atomic refresh guard blocks ban race on Blood", async () => {
   await runPair(adminProfile, async (s) => {
     if (s.pairing.a === "upstream" && s.pairing.b === "upstream") return;
     await clearTables(s);
@@ -1800,9 +1800,9 @@ it("admin atomic refresh guard blocks ban race on Blood", { timeout: 600_000 }, 
       );
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("admin disabled sibling has no routes, schema or features", { timeout: 600_000 }, async () => {
+it("admin disabled sibling has no routes, schema or features", async () => {
   await runPair(adminDisabledProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -1881,9 +1881,9 @@ it("admin disabled sibling has no routes, schema or features", { timeout: 600_00
       expect(summary.public_types).not.toContain("AdminUser");
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("admin custom roles, field permissions and adminRoles gating", { timeout: 600_000 }, async () => {
+it("admin custom roles, field permissions and adminRoles gating", async () => {
   await runPair(adminCustomProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -2051,9 +2051,9 @@ it("admin custom roles, field permissions and adminRoles gating", { timeout: 600
     );
     expect(impSuperAllowed.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
-it("admin options, adminUserIds, defaults and banned message", { timeout: 600_000 }, async () => {
+it("admin options, adminUserIds, defaults and banned message", async () => {
   await runPair(adminOptionsProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -2164,9 +2164,9 @@ it("admin options, adminUserIds, defaults and banned message", { timeout: 600_00
     );
     expect(impRoleAdmin.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
-it("admin createUser honors validateUserInfo provisioning gate", { timeout: 600_000 }, async () => {
+it("admin createUser honors validateUserInfo provisioning gate", async () => {
   await runPair(adminValidationProfile, async (s) => {
     await clearTables(s);
     const result = (await s.a.direct("admin.facade.createUser", {
@@ -2187,9 +2187,9 @@ it("admin createUser honors validateUserInfo provisioning gate", { timeout: 600_
     expect(result.message).toBe("This email domain is not allowed");
     expect(await rowsFor(s, "user")).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
-it("admin edge option values match pinned semantics", { timeout: 600_000 }, async () => {
+it("admin edge option values match pinned semantics", async () => {
   await runPair(adminEdgeProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -2253,9 +2253,9 @@ it("admin edge option values match pinned semantics", { timeout: 600_000 }, asyn
     );
     expect(impAdmin.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
-it("admin mapped schema, migrations and schema CLI parity", { timeout: 600_000 }, async () => {
+it("admin mapped schema, migrations and schema CLI parity", async () => {
   await runPair(adminMappedProfile, async (s) => {
     await clearTables(s, "auth_alt");
     const origin = s.profile.origin;
@@ -2463,9 +2463,9 @@ it("admin mapped schema, migrations and schema CLI parity", { timeout: 600_000 }
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("admin profile, TOML validation and additive migrations", { timeout: 600_000 }, async () => {
+it("admin profile, TOML validation and additive migrations", async () => {
   expect(() =>
     referenceProfile({
       ...adminProfile,
@@ -2792,9 +2792,9 @@ it("admin profile, TOML validation and additive migrations", { timeout: 600_000 
       await rm(configPath, { force: true });
     }
   });
-});
+}, { timeout: 600_000 });
 
-it("admin impersonation signed cookies respect key rotation", { timeout: 600_000 }, async () => {
+it("admin impersonation signed cookies respect key rotation", async () => {
   await runPair(adminProfile, async (s) => {
     await clearTables(s);
     const origin = s.profile.origin;
@@ -2867,7 +2867,7 @@ it("admin impersonation signed cookies respect key rotation", { timeout: 600_000
     ).toBe(admin.userId);
     expect(rotated.keys.secret).not.toBe(adminProfile.keys.secret);
   });
-});
+}, { timeout: 600_000 });
 
 // Keep unused profile type import referenced for strict typechecking.
 const _profiles: Profile[] = [

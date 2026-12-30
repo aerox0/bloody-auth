@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import {
@@ -2183,7 +2183,7 @@ scenario("user_lifecycle", async (s) => {
 });
 
 // Configured delete token expiry (120 seconds).
-it("user lifecycle configured delete token expiry", { timeout: 600_000 }, async () => {
+it("user lifecycle configured delete token expiry", async () => {
   await runPair(userLifecycleConfiguredExpiryProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("expiry");
@@ -2243,11 +2243,11 @@ it("user lifecycle configured delete token expiry", { timeout: 600_000 }, async 
     );
     expect(retry.status).toBe(404);
   });
-});
+}, { timeout: 600_000 });
 
 // Immediate deletion: freshness/password branches, hooks ordering, cascade,
 // multiple accounts/sessions, cookie expiry and DB failure rollback.
-it("user lifecycle immediate deletion, freshness, hooks and rollback", { timeout: 600_000 }, async () => {
+it("user lifecycle immediate deletion, freshness, hooks and rollback", async () => {
   await runPair(userLifecycleImmediateProfile, async (s) => {
     const profile = s.profile;
     const origin = profile.origin;
@@ -2580,10 +2580,10 @@ it("user lifecycle immediate deletion, freshness, hooks and rollback", { timeout
     }
   }
   });
-});
+}, { timeout: 600_000 });
 
 // Delete feature disabled.
-it("user lifecycle delete disabled", { timeout: 600_000 }, async () => {
+it("user lifecycle delete disabled", async () => {
   await runPair(userLifecycleDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("disabled");
@@ -2610,10 +2610,10 @@ it("user lifecycle delete disabled", { timeout: 600_000 }, async () => {
     expect(callback.body).toEqual({ message: "Not found", code: "NOT_FOUND" });
     expect(await physicalUser(s, s.profile, email)).toBeDefined();
   });
-});
+}, { timeout: 600_000 });
 
 // Mapped schema/tables/columns with public and hidden additional fields.
-it("user lifecycle mapped schema and additional fields", { timeout: 600_000 }, async () => {
+it("user lifecycle mapped schema and additional fields", async () => {
   await runPair(userLifecycleMappedProfile, async (s) => {
     const profile = s.profile;
     const origin = profile.origin;
@@ -2716,10 +2716,10 @@ it("user lifecycle mapped schema and additional fields", { timeout: 600_000 }, a
     });
     expect(await verificationRowsFor(s, profile, "delete-account-")).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
 // UUID identifier strategy.
-it("user lifecycle uuid identifiers", { timeout: 600_000 }, async () => {
+it("user lifecycle uuid identifiers", async () => {
   await runPair(userLifecycleUuidProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("uuid");
@@ -2747,10 +2747,10 @@ it("user lifecycle uuid identifiers", { timeout: 600_000 }, async () => {
     expect(deleted.status).toBe(200);
     expect(await physicalUser(s, s.profile, email)).toBeUndefined();
   });
-});
+}, { timeout: 600_000 });
 
 // beforeDelete veto aborts deletion and preserves rows.
-it("user lifecycle beforeDelete veto", { timeout: 600_000 }, async () => {
+it("user lifecycle beforeDelete veto", async () => {
   await runPair(userLifecycleVetoProfile, async (s) => {
     const email = USER_LIFECYCLE_BEFORE_VETO_EMAIL;
     const user = await signUp(s, s.a, email, "Veto-Pass-123");
@@ -2789,11 +2789,11 @@ it("user lifecycle beforeDelete veto", { timeout: 600_000 }, async () => {
     expect(session.status).toBe(200);
     expect(session.body.user.id).toBe(user.userId);
   });
-});
+}, { timeout: 600_000 });
 
 // afterDelete failure runs after commit: user is gone, error propagates and
 // expired cookies are attached.
-it("user lifecycle afterDelete failure", { timeout: 600_000 }, async () => {
+it("user lifecycle afterDelete failure", async () => {
   await runPair(userLifecycleAfterFailProfile, async (s) => {
     const email = USER_LIFECYCLE_AFTER_FAIL_EMAIL;
     const user = await signUp(s, s.a, email, "AfterFail-Pass-123");
@@ -2850,10 +2850,10 @@ it("user lifecycle afterDelete failure", { timeout: 600_000 }, async () => {
       expect(await physicalUser(s, s.profile, okEmail)).toBeUndefined();
     }
   });
-});
+}, { timeout: 600_000 });
 
 // Delivery failure is swallowed: response success, token retained, no effect.
-it("user lifecycle delete delivery failure keeps token", { timeout: 600_000 }, async () => {
+it("user lifecycle delete delivery failure keeps token", async () => {
   await runPair(userLifecycleFailureProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("failure");
@@ -2890,10 +2890,10 @@ it("user lifecycle delete delivery failure keeps token", { timeout: 600_000 }, a
     expect(deleted.status).toBe(200);
     expect(await physicalUser(s, s.profile, email)).toBeUndefined();
   });
-});
+}, { timeout: 600_000 });
 
 // Verification create.before veto on delete token returns 500 and no email.
-it("user lifecycle delete token verification veto", { timeout: 600_000 }, async () => {
+it("user lifecycle delete token verification veto", async () => {
   await runPair(userLifecycleVetoCreateProfile, async (s) => {
     const email = uniqueEmail("veto-create");
     const user = await signUp(s, s.a, email, "VetoCreate-Pass-123");
@@ -2928,10 +2928,10 @@ it("user lifecycle delete token verification veto", { timeout: 600_000 }, async 
       expect(receiptsFor(email)).toHaveLength(0);
     }
   });
-});
+}, { timeout: 600_000 });
 
 // Cookie cache disabled variant: revoked/missing sessions fail closed.
-it("user lifecycle cache disabled", { timeout: 600_000 }, async () => {
+it("user lifecycle cache disabled", async () => {
   await runPair(userLifecycleCacheOffProfile, async (s) => {
     const origin = s.profile.origin;
     const password = "CacheOff-Pass-123";
@@ -2969,10 +2969,10 @@ it("user lifecycle cache disabled", { timeout: 600_000 }, async () => {
     });
     expect(revoked.cookies.every((cookie) => /max-age=0/i.test(cookie))).toBe(true);
   });
-});
+}, { timeout: 600_000 });
 
 // Concurrent token deletion yields exactly one winner and removes all rows.
-it("user lifecycle concurrent token deletion one winner", { timeout: 600_000 }, async () => {
+it("user lifecycle concurrent token deletion one winner", async () => {
   await runPair(userLifecycleProfile, async (s) => {
     const origin = s.profile.origin;
     const email = uniqueEmail("concurrent");
@@ -3019,10 +3019,10 @@ it("user lifecycle concurrent token deletion one winner", { timeout: 600_000 }, 
     });
     expect(await verificationRowsFor(s, s.profile, "delete-account-")).toHaveLength(0);
   });
-});
+}, { timeout: 600_000 });
 
 // freshAge = 0 skips the deletion freshness check.
-it("user lifecycle freshAge zero deletes stale sessions", { timeout: 600_000 }, async () => {
+it("user lifecycle freshAge zero deletes stale sessions", async () => {
   await runPair(userLifecycleNoFreshProfile, async (s) => {
     const email = uniqueEmail("no-fresh");
     const user = await signUp(s, s.a, email, "NoFresh-Pass-123");
@@ -3048,10 +3048,10 @@ it("user lifecycle freshAge zero deletes stale sessions", { timeout: 600_000 }, 
     });
     expect(await physicalUser(s, s.profile, email)).toBeUndefined();
   });
-});
+}, { timeout: 600_000 });
 
 // Chunked session_data/account_data cookies are all expired on deletion.
-it("user lifecycle deletion expires chunked cache cookies", { timeout: 600_000 }, async () => {
+it("user lifecycle deletion expires chunked cache cookies", async () => {
   await runPair(userLifecycleChunkedProfile, async (s) => {
     // 1. Chunked session_data cookies fit within Blood's 8 KiB MAX_HEAD and are all expired on delete.
     const email = uniqueEmail("chunked-session");
@@ -3129,7 +3129,7 @@ it("user lifecycle deletion expires chunked cache cookies", { timeout: 600_000 }
     }
     expect(await physicalUser(s, s.profile, accountEmail)).toBeUndefined();
   });
-});
+}, { timeout: 600_000 });
 
 // Profile/TOML mapping validation and rejections.
 describe("user lifecycle profile validation", () => {
@@ -3228,7 +3228,6 @@ describe("user lifecycle profile validation", () => {
 
   it(
     "rejects invalid user_delete and verification_hooks TOML at startup without leaking secrets",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/user-lifecycle-startup-");
@@ -3312,5 +3311,6 @@ describe("user lifecycle profile validation", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 120_000 },
   );
 });

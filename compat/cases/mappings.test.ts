@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig, startBlood } from "../harness/blood.js";
 import {
   closeDatabaseFixture,
@@ -347,7 +347,7 @@ async function runMappingScenario(
   );
   expect(userRows.rows).toHaveLength(1);
   const userRow = userRows.rows[0]!;
-  expect(String(userRow[names.user.id])).toBe(signupUser.id);
+  expect(String(userRow[names.user.id])).toBe(String(signupUser.id));
   if (idMode === "serial") {
     expect(typeof userRow[names.user.id]).toBe("number");
   } else {
@@ -374,7 +374,7 @@ async function runMappingScenario(
   expectedIdForModel(idMode, "account", accountRow[names.account.id]);
   expect(accountRow[names.account.accountId]).toBe(signupUser.id);
   expect(accountRow[names.account.providerId]).toBe("credential");
-  expect(String(accountRow[names.account.userId])).toBe(signupUser.id);
+  expect(String(accountRow[names.account.userId])).toBe(String(signupUser.id));
   expect(typeof accountRow[names.account.password]).toBe("string");
   expect(String(accountRow[names.account.password]).length).toBeGreaterThan(0);
   expect(accountRow[names.account.meta]).toBe("cred-meta");
@@ -389,7 +389,7 @@ async function runMappingScenario(
     idMode === "serial" ? "number" : "string",
   );
   expectedIdForModel(idMode, "session", sessionRow[names.session.id]);
-  expect(String(sessionRow[names.session.userId])).toBe(signupUser.id);
+  expect(String(sessionRow[names.session.userId])).toBe(String(signupUser.id));
   expect(sessionRow[names.session.internal]).toBe("session-hidden");
   expect(sessionRow["app_session_unknown"]).toBe("keep-session");
 
@@ -474,7 +474,9 @@ async function runMappingScenario(
   );
   expect(secondSessionRows.rows).toHaveLength(1);
   const secondSessionRow = secondSessionRows.rows[0]!;
-  expect(String(secondSessionRow[names.session.userId])).toBe(signupUser.id);
+  expect(String(secondSessionRow[names.session.userId])).toBe(
+    String(signupUser.id),
+  );
   expect(secondSessionRow[names.session.internal]).toBe("session-hidden");
   if (idMode === "configured") {
     expect(String(secondSessionRow[names.session.id])).toBe("cfg_session-2");
@@ -528,7 +530,9 @@ async function runMappingScenario(
   } else {
     expectedIdForModel(idMode, "session", thirdSessionRow[names.session.id]);
   }
-  expect(String(thirdSessionRow[names.session.userId])).toBe(signupUser.id);
+  expect(String(thirdSessionRow[names.session.userId])).toBe(
+    String(signupUser.id),
+  );
   expect(thirdSessionRow[names.session.internal]).toBe("session-hidden");
 
   // Sign out under the mapped session table/token column deletes the current
@@ -570,7 +574,6 @@ async function runMappingScenario(
 
 it(
   "mappings",
-  { timeout: 1_500_000 },
   async () => {
     const idModes: MappingIdMode[] = ["text", "uuid", "serial", "configured"];
     const schemaModes: MappingSchemaMode[] = ["default", "renamed"];
@@ -587,6 +590,7 @@ it(
       }
     }
   },
+  { timeout: 1_500_000 },
 );
 
 it("rejects unsupported mapping options before spawning a Blood host", () => {
@@ -766,7 +770,6 @@ function runSchemaProbe(
 
 it(
   "mappings schema checks renamed models, hidden fields and precise drift",
-  { timeout: 300_000 },
   async () => {
     const probe = await ensureProbe("schema");
     const profile = mappingProfile("serial", "renamed");
@@ -905,11 +908,11 @@ it(
       }
     });
   },
+  { timeout: 300_000 },
 );
 
 it(
   "mappings update only supplied fields and preserve unknown columns on Blood hosts",
-  { timeout: 180_000 },
   async () => {
     for (const mode of ["embedded", "standalone"] as const) {
       const profile = mappingProfile("configured", "renamed");
@@ -975,11 +978,11 @@ it(
       });
     }
   },
+  { timeout: 180_000 },
 );
 
 it(
   "mappings synthetic duplicate user ids follow the configured strategy",
-  { timeout: 600_000 },
   async () => {
     const idModes: MappingIdMode[] = ["text", "uuid", "serial", "configured"];
     for (const idMode of idModes) {
@@ -1082,6 +1085,7 @@ it(
       });
     }
   },
+  { timeout: 600_000 },
 );
 
 it("rejects unsupported mapping profile options before spawning a Blood host", () => {
@@ -1135,7 +1139,6 @@ it("rejects unsupported mapping profile options before spawning a Blood host", (
 
 it(
   "mappings rate limit storage uses renamed tables and columns on Blood hosts",
-  { timeout: 180_000 },
   async () => {
     for (const mode of ["embedded", "standalone"] as const) {
       const base = mappingProfile("text", "renamed");
@@ -1179,11 +1182,11 @@ it(
       });
     }
   },
+  { timeout: 180_000 },
 );
 
 it(
   "mappings configured insert with empty user id generates and persists ids",
-  { timeout: 180_000 },
   async () => {
     for (const mode of ["embedded", "standalone"] as const) {
       const profile = mappingProfile("configured", "renamed");
@@ -1261,6 +1264,7 @@ it(
       });
     }
   },
+  { timeout: 180_000 },
 );
 
 it("renders mapping profile options into matched host TOML", () => {

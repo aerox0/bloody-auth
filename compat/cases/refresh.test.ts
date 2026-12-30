@@ -1,5 +1,5 @@
 import type { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
@@ -469,7 +469,6 @@ scenario("refresh without resurrection", async (s) => {
 
 it(
   "defers refresh to POST when configured",
-  { timeout: 240_000 },
   async () => {
     const deferredProfile: Profile = {
       ...refreshProfile,
@@ -622,6 +621,7 @@ it(
       expect(await sessionCount(s.db, loginToken)).toBe(0);
     });
   },
+  { timeout: 240_000 },
 );
 
 it("maps matched refresh profile options into Blood host TOML", () => {

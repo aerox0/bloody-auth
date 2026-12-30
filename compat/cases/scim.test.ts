@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { startDnsPeer } from "../harness/dns-peer.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
+import { addHostsEntries, removeHostsEntries } from "../harness/hosts-file.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { parseScimConfig, withOrigin } from "../harness/profile.js";
 import { ensureSchemaTool } from "../harness/probes.js";
@@ -45,29 +45,28 @@ const SCIM_SCOPES = [
 
 void scimProfile;
 
-const scimDnsPeer = await startDnsPeer();
-const scimIdpPeer = await startSsoIdpPeer();
-process.env[SSO_DNS_ENV] = scimDnsPeer.address;
-process.env[SSO_IDP_ORIGIN_ENV] = scimIdpPeer.origin;
-process.env[SSO_TRUST_ROOTS_ENV] = scimIdpPeer.caPath;
-const scimHostsLine = `127.0.0.1 ${scimIdpPeer.hostname}`;
-appendFileSync("/etc/hosts", `\n${scimHostsLine}\n`);
+let scimDnsPeer!: Awaited<ReturnType<typeof startDnsPeer>>;
+let scimIdpPeer!: Awaited<ReturnType<typeof startSsoIdpPeer>>;
+let scimHostsLine = "";
+
+beforeAll(async () => {
+  scimDnsPeer = await startDnsPeer();
+  scimIdpPeer = await startSsoIdpPeer();
+  process.env[SSO_DNS_ENV] = scimDnsPeer.address;
+  process.env[SSO_IDP_ORIGIN_ENV] = scimIdpPeer.origin;
+  process.env[SSO_TRUST_ROOTS_ENV] = scimIdpPeer.caPath;
+  scimHostsLine = `127.0.0.1 ${scimIdpPeer.hostname}`;
+  addHostsEntries([scimHostsLine]);
+});
+
 afterAll(async () => {
   try {
-    const contents = readFileSync("/etc/hosts", "utf8");
-    writeFileSync(
-      "/etc/hosts",
-      contents
-        .split("\n")
-        .filter((line) => line.trim() !== scimHostsLine)
-        .join("\n"),
-      "utf8",
-    );
+    if (scimHostsLine) removeHostsEntries([scimHostsLine]);
   } catch {
     // Ignore hosts cleanup failures.
   }
-  await scimDnsPeer.close();
-  await scimIdpPeer.close();
+  if (scimDnsPeer) await scimDnsPeer.close();
+  if (scimIdpPeer) await scimIdpPeer.close();
   delete process.env[SSO_DNS_ENV];
   delete process.env[SSO_IDP_ORIGIN_ENV];
   delete process.env[SSO_TRUST_ROOTS_ENV];

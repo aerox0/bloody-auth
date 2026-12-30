@@ -1,14 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { join } from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { startDnsPeer } from "../harness/dns-peer.js";
 import { startGenericOAuthPeer } from "../harness/generic-oauth-peer.js";
 import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
+import { addHostsEntries, removeHostsEntries } from "../harness/hosts-file.js";
 import { runPair, scenario, type Side } from "../harness/pair.js";
 import { parseSsoConfig, withOrigin } from "../harness/profile.js";
 import { ensureSchemaTool } from "../harness/probes.js";
@@ -39,57 +40,57 @@ import {
   ssoTrustEmailVerifiedProfile,
 } from "../profiles/sso.js";
 
-const dnsPeer = await startDnsPeer();
-const idpPeer = await startSsoIdpPeer();
-const genericPeer = await startGenericOAuthPeer({
-  clientId: "sso-social-client",
-  clientSecret: "sso-social-secret",
-  providers: { [SSO_SOCIAL_PROVIDER_ID]: {} },
-});
-const combinedCaPath = `/tmp/opencode/sso-combined-ca-${randomBytes(8).toString("hex")}.pem`;
-writeFileSync(combinedCaPath, `${idpPeer.caPem}\n${genericPeer.caPem}\n`, "utf8");
-process.env[SSO_DNS_ENV] = dnsPeer.address;
-process.env[SSO_IDP_ORIGIN_ENV] = idpPeer.origin;
-process.env[SSO_TRUST_ROOTS_ENV] = combinedCaPath;
-process.env[SSO_SOCIAL_ENV.clientId] = "sso-social-client";
-process.env[SSO_SOCIAL_ENV.clientSecret] = "sso-social-secret";
-const socialEndpoints = genericPeer.endpoints(SSO_SOCIAL_PROVIDER_ID);
-process.env[SSO_SOCIAL_ENV.authorizeUrl] = socialEndpoints.authorizeUrl;
-process.env[SSO_SOCIAL_ENV.tokenUrl] = socialEndpoints.tokenUrl;
-process.env[SSO_SOCIAL_ENV.userInfoUrl] = socialEndpoints.userInfoUrl;
-
-const hostsPath = "/etc/hosts";
-const hostsLine = `127.0.0.1 ${idpPeer.hostname}`;
 const publicLookingHost = "sso-public-looking.example.test";
 const publicLookingLine = `127.0.0.1 ${publicLookingHost}`;
-appendFileSync(hostsPath, `\n${hostsLine}\n${publicLookingLine}\n`);
+let dnsPeer!: Awaited<ReturnType<typeof startDnsPeer>>;
+let idpPeer!: Awaited<ReturnType<typeof startSsoIdpPeer>>;
+let genericPeer!: Awaited<ReturnType<typeof startGenericOAuthPeer>>;
+let combinedCaPath = "";
+let hostsLine = "";
+
+beforeAll(async () => {
+  dnsPeer = await startDnsPeer();
+  idpPeer = await startSsoIdpPeer();
+  genericPeer = await startGenericOAuthPeer({
+    clientId: "sso-social-client",
+    clientSecret: "sso-social-secret",
+    providers: { [SSO_SOCIAL_PROVIDER_ID]: {} },
+  });
+  mkdirSync("/tmp/opencode", { recursive: true });
+  combinedCaPath = `/tmp/opencode/sso-combined-ca-${randomBytes(8).toString("hex")}.pem`;
+  writeFileSync(combinedCaPath, `${idpPeer.caPem}\n${genericPeer.caPem}\n`, "utf8");
+  process.env[SSO_DNS_ENV] = dnsPeer.address;
+  process.env[SSO_IDP_ORIGIN_ENV] = idpPeer.origin;
+  process.env[SSO_TRUST_ROOTS_ENV] = combinedCaPath;
+  process.env[SSO_SOCIAL_ENV.clientId] = "sso-social-client";
+  process.env[SSO_SOCIAL_ENV.clientSecret] = "sso-social-secret";
+  const socialEndpoints = genericPeer.endpoints(SSO_SOCIAL_PROVIDER_ID);
+  process.env[SSO_SOCIAL_ENV.authorizeUrl] = socialEndpoints.authorizeUrl;
+  process.env[SSO_SOCIAL_ENV.tokenUrl] = socialEndpoints.tokenUrl;
+  process.env[SSO_SOCIAL_ENV.userInfoUrl] = socialEndpoints.userInfoUrl;
+  hostsLine = `127.0.0.1 ${idpPeer.hostname}`;
+  addHostsEntries([hostsLine, publicLookingLine]);
+});
+
 afterAll(async () => {
   try {
-    const contents = readFileSync(hostsPath, "utf8");
-    writeFileSync(
-      hostsPath,
-      contents
-        .split("\n")
-        .filter(
-          (line) => line.trim() !== hostsLine && line.trim() !== publicLookingLine,
-        )
-        .join("\n"),
-      "utf8",
-    );
+    removeHostsEntries([hostsLine, publicLookingLine]);
   } catch {
     // Ignore hosts cleanup failures.
   }
   try {
-    rmSync(combinedCaPath, { force: true });
+    if (combinedCaPath) rmSync(combinedCaPath, { force: true });
   } catch {
     // Ignore temp CA cleanup failures.
   }
-  await dnsPeer.close();
-  await idpPeer.close();
-  await genericPeer.close();
+  if (dnsPeer) await dnsPeer.close();
+  if (idpPeer) await idpPeer.close();
+  if (genericPeer) await genericPeer.close();
   delete process.env[SSO_DNS_ENV];
   delete process.env[SSO_IDP_ORIGIN_ENV];
   delete process.env[SSO_TRUST_ROOTS_ENV];
+  delete process.env[SSO_SOCIAL_ENV.clientId];
+  delete process.env[SSO_SOCIAL_ENV.clientSecret];
   delete process.env[SSO_SOCIAL_ENV.authorizeUrl];
   delete process.env[SSO_SOCIAL_ENV.tokenUrl];
   delete process.env[SSO_SOCIAL_ENV.userInfoUrl];
@@ -1321,7 +1322,7 @@ scenario("sso oidc identity linking and validation", async (s) => {
   );
 });
 
-it("sso disable implicit signup, trust verified email and shared callback", { timeout: 900_000 }, async () => {
+it("sso disable implicit signup, trust verified email and shared callback", async () => {
   await runPair(ssoDisabledSignupProfile, async (s) => {
     const origin = s.profile.origin;
     const suffix = randomBytes(4).toString("hex");
@@ -1592,9 +1593,9 @@ it("sso disable implicit signup, trust verified email and shared callback", { ti
     expect(member.rows).toHaveLength(1);
     expect(member.rows[0].role).toBe("admin");
   });
-});
+}, { timeout: 900_000 });
 
-it("sso oidc negative validation and provider lifecycle edge cases", { timeout: 900_000 }, async () => {
+it("sso oidc negative validation and provider lifecycle edge cases", async () => {
   await runPair(ssoDomainVerificationDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const suffix = randomBytes(4).toString("hex");
@@ -2104,12 +2105,11 @@ it("sso oidc negative validation and provider lifecycle edge cases", { timeout: 
       "SSO provider registration is disabled",
     );
   });
-});
+}, { timeout: 900_000 });
 
 
 it(
   "sso schema mapped serial configured disabled sibling config and facades",
-  { timeout: 900_000 },
   async () => {
     expect(() => parseSsoConfig({ unknown: true })).toThrow(TypeError);
     expect(() =>
@@ -2561,6 +2561,7 @@ it(
       expect(validResult.output).not.toContain(marker);
     });
   },
+  { timeout: 900_000 },
 );
 
 scenario("sso provider lock serializes callback and update", async (s) => {
@@ -2725,7 +2726,6 @@ scenario("sso provider lock serializes callback and update", async (s) => {
 
 it(
   "sso discovery validation skipDiscovery validation overrideUserInfo and provider limit",
-  { timeout: 900_000 },
   async () => {
     await runPair(ssoProfile, async (s) => {
       const origin = s.profile.origin;
@@ -3393,11 +3393,11 @@ it(
       );
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "sso organization membership and by-domain assignment",
-  { timeout: 900_000 },
   async () => {
     await runPair(ssoOrganizationSocialProfile, async (s) => {
       const origin = s.profile.origin;
@@ -3598,11 +3598,11 @@ it(
       expect(extraMembership.rows).toHaveLength(0);
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "sso defaultSSO providers additionalFields and mapping extraFields",
-  { timeout: 900_000 },
   async () => {
     const defaultIssuer = `${idpPeer.origin}/idp`;
     const defaultDomain = "default-sso.example.test";
@@ -3791,11 +3791,11 @@ it(
       expect(row.rows[0].department).toBe("Engineering");
     });
   },
+  { timeout: 900_000 },
 );
 
 it(
   "sso typed facades callbacks and registry metadata",
-  { timeout: 900_000 },
   async () => {
     await runPair(ssoProfile, async (s) => {
       const origin = s.profile.origin;
@@ -4171,4 +4171,5 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );

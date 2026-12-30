@@ -11,7 +11,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
 import {
   generateDeliveryCertificates,
@@ -373,7 +373,7 @@ async function listBloodSourceFiles(dir: string): Promise<string[]> {
 }
 
 describe("operational admin CLI and test-only fixture helpers", () => {
-  it("keeps setup privileged", { timeout: 180_000 }, async () => {
+  it("keeps setup privileged", async () => {
     const adminBin = await ensureAdminTool();
     const schemaBin = await ensureSchemaTool();
     const hosts = await ensureBloodHosts();
@@ -626,7 +626,7 @@ describe("operational admin CLI and test-only fixture helpers", () => {
       expect(text, file).not.toContain("helpers.blood");
       expect(text, file).not.toContain("OtpSinkFixture");
     }
-  });
+  }, { timeout: 180_000 });
 
   describe("bloody_auth_admin CLI", () => {
     const SYNTHETIC_SECRET = "synthetic-admin-cli-secret-0123456789abcdef";
@@ -749,7 +749,6 @@ describe("operational admin CLI and test-only fixture helpers", () => {
 
     it(
       "rejects duplicate email, denied/invalid roles, disabled admin, and malformed stdin without spilling secrets",
-      { timeout: 120_000 },
       async () => {
         const adminBin = await ensureAdminTool();
         const schemaBin = await ensureSchemaTool();
@@ -959,11 +958,11 @@ describe("operational admin CLI and test-only fixture helpers", () => {
           );
         });
       },
+      { timeout: 120_000 },
     );
 
     it(
       "creates working admins across mapped, UUID, and serial schemas",
-      { timeout: 180_000 },
       async () => {
         const adminBin = await ensureAdminTool();
         const schemaBin = await ensureSchemaTool();
@@ -1080,6 +1079,7 @@ describe("operational admin CLI and test-only fixture helpers", () => {
           });
         }
       },
+      { timeout: 180_000 },
     );
   });
 
@@ -1275,7 +1275,6 @@ describe("operational admin CLI and test-only fixture helpers", () => {
 
     it(
       "rejects organization helpers when organization plugin is disabled",
-      { timeout: 120_000 },
       async () => {
         await runPair(toolsNoOrgProfile, async (s) => {
           await expect(
@@ -1286,11 +1285,11 @@ describe("operational admin CLI and test-only fixture helpers", () => {
           ).rejects.toThrow();
         });
       },
+      { timeout: 120_000 },
     );
 
     it(
       "supports test helpers across mapped, UUID, and serial schemas",
-      { timeout: 240_000 },
       async () => {
         for (const profile of [
           toolsMappedProfile,
@@ -1358,11 +1357,11 @@ describe("operational admin CLI and test-only fixture helpers", () => {
           });
         }
       },
+      { timeout: 240_000 },
     );
 
     it(
       "persists required session additional fields atomically, ignores standard overrides, and projects additional user/org fields",
-      { timeout: 180_000 },
       async () => {
         await runPair(toolsRequiredSessionProfile, async (s) => {
           const email = `req-session-${randomBytes(5).toString("hex")}@example.test`;
@@ -1490,6 +1489,7 @@ describe("operational admin CLI and test-only fixture helpers", () => {
           await s.a.direct("testUtils.deleteUser", { userId: savedUser.id });
         });
       },
+      { timeout: 180_000 },
     );
   });
 });

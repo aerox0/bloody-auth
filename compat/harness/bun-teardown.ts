@@ -1,9 +1,9 @@
-import { afterAll } from "vitest";
+import { afterAll } from "bun:test";
 import { closeDatabaseFixture } from "./database.js";
 
-// Ensure every compat test file tears down its per-file reference worker pool,
-// live peers, and PostgreSQL admin pool under `bun test --parallel` (--isolate),
-// even when a test file does not register an explicit `afterAll(closeDatabaseFixture)`.
+// Ensure every Bun worker (including persistent non-isolated multi-file
+// workers) tears down its reference worker pool, live peers, shared Chromium
+// browser, and PostgreSQL admin pool once all assigned files finish.
 afterAll(async () => {
-  await closeDatabaseFixture();
+  await closeDatabaseFixture({ force: true });
 });

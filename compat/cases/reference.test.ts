@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { realpath } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import {
   pin,
   resolveCompatSdkEntry,

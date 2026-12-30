@@ -27,7 +27,7 @@ Every member of `workspace.blood` has a distinct deployment role and capability 
 ### Pure-Blood Runtime Verification
 
 - **Zero native crypto wrappers, zero FFI, zero Node.js runtime service.** All production targets compile strictly under Blood `0.0.26` with zero C/Rust/OpenSSL/Node runtime bindings.
-- All JavaScript/TypeScript packages in `compat/package.json` (`better-auth@1.7.31`, `pg`, `tough-cookie`, `vitest`, `playwright`, `typescript`, `esbuild`, framework bindings) live **exclusively** in the external compatibility test harness and are never compiled into or shipped with any Blood binary.
+- All JavaScript/TypeScript packages in `compat/package.json` (`better-auth@1.7.31`, `pg`, `tough-cookie`, `oxlint`, `oxlint-tsgolint`, `playwright`, `typescript`, `esbuild`, framework bindings) live **exclusively** in the external compatibility test harness and are never compiled into or shipped with any Blood binary.
 
 ### Locked Runtime Dependencies (`package.lock`)
 

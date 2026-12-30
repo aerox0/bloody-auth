@@ -1,4 +1,4 @@
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario } from "../harness/pair.js";
@@ -159,7 +159,6 @@ scenario("forwarded address chains", async (s) => {
 
 it(
   "ignores untrusted forwarded chains without trusted proxies",
-  { timeout: 240_000 },
   async () => {
     const profile = {
       ...policyProfile,
@@ -195,11 +194,11 @@ it(
       expect(rows.rows).toEqual([{ key: "127.0.0.1|/ok", count: 3 }]);
     });
   },
+  { timeout: 240_000 },
 );
 
 it(
   "uses the no-trusted-ip bucket without colliding with loopback clients in production",
-  { timeout: 240_000 },
   async () => {
     const profile = {
       ...policyProfile,
@@ -247,11 +246,11 @@ it(
       ]);
     });
   },
+  { timeout: 240_000 },
 );
 
 it(
   "applies static custom rate-limit rules",
-  { timeout: 240_000 },
   async () => {
     const profile = {
       ...policyProfile,
@@ -277,11 +276,11 @@ it(
       await expectRateLimitBody(limited);
     });
   },
+  { timeout: 240_000 },
 );
 
 it(
   "resets a shared database limit after the rolling window",
-  { timeout: 240_000 },
   async () => {
     const profile = {
       ...policyProfile,
@@ -308,11 +307,11 @@ it(
       expect(await afterWindow.json()).toEqual({ ok: true });
     });
   },
+  { timeout: 240_000 },
 );
 
 it(
   "keeps memory limits per process",
-  { timeout: 240_000 },
   async () => {
     const profile = {
       ...policyProfile,
@@ -341,4 +340,5 @@ it(
       expect(await other.json()).toEqual({ ok: true });
     });
   },
+  { timeout: 240_000 },
 );

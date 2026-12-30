@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { ensureBloodHosts } from "../harness/probes.js";
@@ -210,7 +210,7 @@ scenario("social", async (s) => {
     const accounts = await accountRows(s);
     expect(accounts, provider).toHaveLength(1);
     const account = accounts[0]!;
-    expect(sessionBody.user?.id, provider).toBe(account.userId);
+    expect(sessionBody.user?.id, provider).toBe(String(account.userId));
     expect(account.userId, provider).toBe(user.id);
     expect(account.providerId, provider).toBe(provider);
     expect(account.accountId, provider).toBe(fixture.subject);
@@ -457,8 +457,8 @@ scenario("social one tap accepted and subject linking", async (s) => {
   const account = accounts[0]!;
   expect(account.providerId).toBe("google");
   expect(account.accountId).toBe(fixture.subject);
-  expect(sessionBody.user?.id).toBe(account.userId);
-  expect(acceptedBody.user?.id).toBe(account.userId);
+  expect(sessionBody.user?.id).toBe(String(account.userId));
+  expect(acceptedBody.user?.id).toBe(String(account.userId));
 
   // A second credential with the same Google subject but a different email
   // must resolve through the linked Google subject, not create a new user.
@@ -473,7 +473,7 @@ scenario("social one tap accepted and subject linking", async (s) => {
   });
   expect(second.status).toBe(200);
   const secondBody = (await second.json()) as { user?: { id?: string } };
-  expect(secondBody.user?.id).toBe(account.userId);
+  expect(secondBody.user?.id).toBe(String(account.userId));
   expect(await userRows(s)).toHaveLength(1);
   expect(await accountRows(s)).toHaveLength(1);
 });
@@ -602,7 +602,6 @@ scenario("social one tap hosted domain", async (s) => {
 
 it(
   "runs secretless Cloudflare/Vercel/Cognito/Microsoft providers",
-  { timeout: 600_000 },
   async () => {
     await runPair(socialSecretlessProfile, async (s) => {
   const socialPeer = requirePeer();
@@ -677,11 +676,11 @@ it(
 
     });
   },
+  { timeout: 600_000 },
 );
 
 it(
   "runs Cloudflare client_secret_post token auth with a secret",
-  { timeout: 600_000 },
   async () => {
     await runPair(socialCloudflarePostProfile, async (s) => {
       const socialPeer = requirePeer();
@@ -740,6 +739,7 @@ it(
       expect(refreshRequest.headers.authorization).toBeUndefined();
     });
   },
+  { timeout: 600_000 },
 );
 
 scenario("social id token sign-in", async (s) => {
@@ -875,7 +875,7 @@ scenario("social id token sign-in", async (s) => {
     } else {
       expect(account.accessToken ?? null, provider).toBeNull();
     }
-    expect(acceptedBody.user?.id, provider).toBe(account.userId);
+    expect(acceptedBody.user?.id, provider).toBe(String(account.userId));
     const users = await userRows(s);
     expect(users, provider).toHaveLength(1);
     expect(users[0]!.email, provider).toBe(fixture.email);
@@ -888,7 +888,7 @@ scenario("social id token sign-in", async (s) => {
     expect(
       ((await session.json()) as { user?: { id?: string } }).user?.id,
       provider,
-    ).toBe(account.userId);
+    ).toBe(String(account.userId));
 
     if (provider === "facebook") {
       socialPeer.reset();
@@ -963,7 +963,7 @@ scenario("social apple form post", async (s) => {
 });
 
 describe("social profile variants and One Tap boundaries", () => {
-  it("accepts any Workspace hosted domain for wildcard hd", { timeout: 600_000 }, async () => {
+  it("accepts any Workspace hosted domain for wildcard hd", async () => {
     await runPair(socialWildcardHdProfile, async (s) => {
       const socialPeer = requirePeer();
       socialPeer.reset();
@@ -987,9 +987,9 @@ describe("social profile variants and One Tap boundaries", () => {
       );
       expect(missingResponse.status).toBe(400);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("uses explicit One Tap clientId as the audience", { timeout: 600_000 }, async () => {
+  it("uses explicit One Tap clientId as the audience", async () => {
     await runPair(socialOneTapClientIdProfile, async (s) => {
       const socialPeer = requirePeer();
       socialPeer.reset();
@@ -1008,9 +1008,9 @@ describe("social profile variants and One Tap boundaries", () => {
       });
       expect(accepted.status).toBe(200);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("rejects One Tap sign-up when disabled on the plugin", { timeout: 600_000 }, async () => {
+  it("rejects One Tap sign-up when disabled on the plugin", async () => {
     await runPair(socialOneTapDisableSignUpProfile, async (s) => {
       const socialPeer = requirePeer();
       socialPeer.reset();
@@ -1025,9 +1025,9 @@ describe("social profile variants and One Tap boundaries", () => {
       expect(await userRows(s)).toHaveLength(0);
       expect(await accountRows(s)).toHaveLength(0);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("ignores provider disableImplicitSignUp for One Tap", { timeout: 600_000 }, async () => {
+  it("ignores provider disableImplicitSignUp for One Tap", async () => {
     await runPair(socialOneTapDisableImplicitSignUpProfile, async (s) => {
       const socialPeer = requirePeer();
       socialPeer.reset();
@@ -1042,9 +1042,9 @@ describe("social profile variants and One Tap boundaries", () => {
       expect(await userRows(s)).toHaveLength(1);
       expect(await accountRows(s)).toHaveLength(1);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("mounts no One Tap or social provider routes when disabled", { timeout: 600_000 }, async () => {
+  it("mounts no One Tap or social provider routes when disabled", async () => {
     await runPair(socialDisabledProfile, async (s) => {
       const oneTap = await postJson(s.a, s.profile.origin, "/one-tap/callback", {
         idToken: "stub",
@@ -1081,7 +1081,7 @@ describe("social profile variants and One Tap boundaries", () => {
         ).toBe(false);
       }
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 describe("RS256 JOSE primitive compatibility", () => {
@@ -1261,7 +1261,6 @@ describe("social configuration validation", () => {
 
   it(
     "rejects invalid social provider TOML at startup without leaking secrets",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/social-startup-");
@@ -1389,6 +1388,7 @@ describe("social configuration validation", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 120_000 },
   );
 });
 

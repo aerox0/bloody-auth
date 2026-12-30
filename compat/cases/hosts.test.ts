@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { ensureBloodHosts } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
 import { migrateReference } from "../harness/peer.js";
@@ -208,7 +208,6 @@ describe("host startup validation", () => {
 
   it(
     "rejects a missing key before serving without leaking configured secrets",
-    { timeout: 120_000 },
     async () => {
       const result = await runStartup(
         startupToml({
@@ -224,11 +223,11 @@ describe("host startup validation", () => {
       expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
       expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
     },
+    { timeout: 120_000 },
   );
 
   it(
     "rejects a bad schema before serving without leaking secrets",
-    { timeout: 120_000 },
     async () => {
       const result = await runStartup(
         startupToml({ schema: "bad-schema!" }),
@@ -241,11 +240,11 @@ describe("host startup validation", () => {
       expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
       expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
     },
+    { timeout: 120_000 },
   );
 
   it(
     "rejects an unknown plugin before serving without leaking secrets",
-    { timeout: 120_000 },
     async () => {
       const result = await runStartup(
         startupToml({ plugins: ["synthetic-unknown-plugin"] }),
@@ -258,11 +257,11 @@ describe("host startup validation", () => {
       expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
       expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
     },
+    { timeout: 120_000 },
   );
 
   it(
     "rejects configured header caps other than the fixed 8192-byte host cap",
-    { timeout: 120_000 },
     async () => {
       for (const maxHeaderBytes of [4096, 8193, 16384]) {
         const result = await runStartup(
@@ -278,11 +277,11 @@ describe("host startup validation", () => {
         expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
       }
     },
+    { timeout: 120_000 },
   );
 
   it(
     "accepts the documented 8192-byte header cap past configuration validation",
-    { timeout: 120_000 },
     async () => {
       const result = await runStartup(
         startupToml({ maxHeaderBytes: 8192 }),
@@ -295,11 +294,11 @@ describe("host startup validation", () => {
       expect(result.stderr).not.toContain(SYNTHETIC_DB_URL);
       expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
     },
+    { timeout: 120_000 },
   );
 
   it(
     "accepts uuid, serial and configured id generation past configuration validation",
-    { timeout: 120_000 },
     async () => {
       const configuredExtra = [
         "",
@@ -326,11 +325,11 @@ describe("host startup validation", () => {
         expect(result.stderr.includes(SYNTHETIC_PASSWORD)).toBe(false);
       }
     },
+    { timeout: 120_000 },
   );
 
   it(
     "rejects unknown id generation and invalid mapping configuration before serving",
-    { timeout: 120_000 },
     async () => {
       const invalidConfigs: string[] = [
         startupToml({ idGeneration: "bogus" }),
@@ -472,11 +471,11 @@ describe("host startup validation", () => {
         expect(result.stderr.includes(SYNTHETIC_PASSWORD)).toBe(false);
       }
     },
+    { timeout: 120_000 },
   );
 
   it(
     "rejects delivery URLs with userinfo, fragments, bad hosts or invalid ports",
-    { timeout: 120_000 },
     async () => {
       const authExtra = [
         "",
@@ -518,11 +517,11 @@ describe("host startup validation", () => {
         expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
       }
     },
+    { timeout: 120_000 },
   );
 
   it(
     "rejects probe-only hook/effect fixtures on standalone startup",
-    { timeout: 120_000 },
     async () => {
       const deliveryExtra = [
         "",
@@ -612,6 +611,7 @@ describe("host startup validation", () => {
         expect(result.stderr).not.toContain(SYNTHETIC_PASSWORD);
       }
     },
+    { timeout: 120_000 },
   );
 });
 
@@ -760,7 +760,6 @@ async function waitForStandaloneReady(
 describe("standalone host shutdown", () => {
   it(
     "reports 503 not-ready on /ready while draining and skips IPC reload",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       await withDatabase(async (url) => {
@@ -833,13 +832,13 @@ describe("standalone host shutdown", () => {
         }
       });
     },
+    { timeout: 120_000 },
   );
 });
 
 describe("embedded host shutdown", () => {
   it(
     "exits within a bounded time on SIGTERM and SIGINT while stdin stays open",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       await withDatabase(async (url) => {
@@ -881,5 +880,6 @@ describe("embedded host shutdown", () => {
         }
       });
     },
+    { timeout: 120_000 },
   );
 });

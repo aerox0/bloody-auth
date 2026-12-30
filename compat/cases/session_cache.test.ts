@@ -3,7 +3,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
@@ -1600,7 +1600,7 @@ it("interoperates account data cookies with the pinned reference salt and chunks
   });
 });
 
-it("account_data cookie maxAge zero expires immediately with now JWT lifetime", { timeout: 240_000 }, async () => {
+it("account_data cookie maxAge zero expires immediately with now JWT lifetime", async () => {
   {
     const profile = sessionCacheAccountZeroMaxAgeProfile;
     await runPair(profile, async (s) => {
@@ -1634,7 +1634,7 @@ it("account_data cookie maxAge zero expires immediately with now JWT lifetime", 
       expect(typeof decoded!.exp).toBe("number");
       expect(decoded!.exp!).toBeGreaterThanOrEqual(now - 2);
       expect(decoded!.exp!).toBeLessThanOrEqual(now + 2);
-      expect(decoded!.exp!).toBe(decoded!.iat);
+      expect(decoded!.exp!).toBe(decoded!.iat!);
       // The reference decryptor accepts the token within its 15s clock
       // tolerance just like upstream jwtDecrypt, while the browser cookie
       // expires immediately via Max-Age=0.
@@ -1644,7 +1644,7 @@ it("account_data cookie maxAge zero expires immediately with now JWT lifetime", 
       expect((read as { userId?: string } | null)?.userId).toBe("zero-user-id");
     });
   }
-});
+}, { timeout: 240_000 });
 
 it("honors custom cookie names, prefixes, paths and cache lifetime", async () => {
   await runPair(sessionCacheCustomCookiesProfile, async (s) => {
@@ -1673,7 +1673,7 @@ it("honors custom cookie names, prefixes, paths and cache lifetime", async () =>
   });
 });
 
-it("rejects invalid session cache startup configuration without leaking secrets", { timeout: 240_000 }, async () => {
+it("rejects invalid session cache startup configuration without leaking secrets", async () => {
   const hosts = await ensureBloodHosts();
   const secret = "synthetic-session-cache-startup-secret-0123456789";
   const databaseUrl =
@@ -1812,11 +1812,10 @@ it("rejects invalid session cache startup configuration without leaking secrets"
       await rm(directory, { recursive: true, force: true });
     }
   }
-});
+}, { timeout: 240_000 });
 
 it(
   "matches upstream bodyless Content-Length: 0 and chunked empty streams",
-  { timeout: 240_000 },
   async () => {
     await runPair(sessionCacheProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1890,11 +1889,11 @@ it(
       }
     });
   },
+  { timeout: 240_000 },
 );
 
 it(
   "covers cache strategies, deferred refresh, states and issuers matrix",
-  { timeout: 600_000 },
   async () => {
     const strategies = ["off", "compact", "jwt", "jwe"] as const;
     for (const strategy of strategies) {
@@ -2318,11 +2317,11 @@ it(
       }
     }
   },
+  { timeout: 600_000 },
 );
 
 it(
   "falls back to 60/300 TTL when session_data cookie max age is zero",
-  { timeout: 240_000 },
   async () => {
     for (const strategy of ["jwt", "jwe"] as const) {
       const profile = sessionCacheProfileFor({
@@ -2392,11 +2391,11 @@ it(
       });
     }
   },
+  { timeout: 240_000 },
 );
 
 it(
   "supports typed direct session list and revocation parity",
-  { timeout: 300_000 },
   async () => {
     await runPair(sessionCacheProfile, async (s) => {
       const origin = s.profile.origin;
@@ -2499,6 +2498,7 @@ it(
       }
     });
   },
+  { timeout: 300_000 },
 );
 
 it("maps session cache options and rejects unsupported profile combinations", () => {

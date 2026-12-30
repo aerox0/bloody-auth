@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { Page } from "playwright";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { createLynxBinding } from "../browser/lynx.js";
 import { createReactBinding } from "../browser/react.js";
 import { createSolidBinding } from "../browser/solid.js";

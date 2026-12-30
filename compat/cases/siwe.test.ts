@@ -2,8 +2,9 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
+import { seedAuthenticatedUserForSide } from "../harness/fast-seed.js";
 import { runPair, scenario, type Pair, type Side } from "../harness/pair.js";
 import { ensureBloodHosts, ensureSchemaTool } from "../harness/probes.js";
 import { referenceProfile, type Profile } from "../harness/profile.js";
@@ -285,6 +286,19 @@ async function signUp(
   cookie: string;
 }> {
   const email = uniqueEmail(label);
+  const seeded = await seedAuthenticatedUserForSide(side, {
+    label,
+    name: `SIWE ${label}`,
+    email,
+  });
+  if (seeded) {
+    return {
+      email: seeded.email,
+      password: seeded.password,
+      body: { user: { id: seeded.userId, email: seeded.email } },
+      cookie: seeded.cookie,
+    };
+  }
   const password = syntheticPassword();
   const response = await postJson(side, origin, "/sign-up/email", {
     name: `SIWE ${label}`,
@@ -376,7 +390,6 @@ scenario("siwe", async (s: Pair) => {
 
 it(
   "siwe nonce paths binding replay races signatures time and wallet mapping",
-  { timeout: 600_000 },
   async () => {
     await runPair(siweProfile, async (s) => {
       const origin = s.profile.origin;
@@ -997,6 +1010,7 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1005,7 +1019,6 @@ it(
 
 it(
   "siwe email policy ens lookup and reservation failure fallback",
-  { timeout: 900_000 },
   async () => {
     await runPair(siweEmailDomainProfile, async (s) => {
       const verified = await verifyFresh(s, s.a);
@@ -1171,6 +1184,7 @@ it(
       }
     });
   },
+  { timeout: 900_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1179,7 +1193,6 @@ it(
 
 it(
   "siwe invalid nonce veto and hook effects",
-  { timeout: 600_000 },
   async () => {
     await runPair(siweInvalidNonceProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1270,6 +1283,7 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1278,7 +1292,6 @@ it(
 
 it(
   "siwe mapped UUID serial configured schema and CLI parity",
-  { timeout: 900_000 },
   async () => {
     const runSchemaTool = async (s: Pair): Promise<void> => {
       const schemaTool = await ensureSchemaTool();
@@ -1368,6 +1381,7 @@ it(
       await runSchemaTool(s);
     });
   },
+  { timeout: 900_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1376,7 +1390,6 @@ it(
 
 it(
   "siwe disabled sibling config TOML validation and startup rejection",
-  { timeout: 900_000 },
   async () => {
     await runPair(siweDisabledProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1728,6 +1741,7 @@ it(
       expect(result.stderr, testCase.label).not.toContain(startupDbPassword);
     }
   },
+  { timeout: 900_000 },
 );
 
 // ---------------------------------------------------------------------------
@@ -1736,7 +1750,6 @@ it(
 
 it(
   "siwe typed facades direct probes isolation and registry metadata",
-  { timeout: 600_000 },
   async () => {
     await runPair(siweProfile, async (s) => {
       const origin = s.profile.origin;
@@ -1870,4 +1883,5 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );

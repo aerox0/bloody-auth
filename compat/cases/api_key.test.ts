@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import {
   seedAuthenticatedUserForSide,
@@ -357,7 +357,7 @@ scenario("api_key", async (s) => {
 // CRUD, redaction, metadata/scopes, expiry cleanup, disabled keys and errors
 // ---------------------------------------------------------------------------
 
-it("api_key CRUD, redaction, expiry cleanup and error behavior", { timeout: 600_000 }, async () => {
+it("api_key CRUD, redaction, expiry cleanup and error behavior", async () => {
   await runPair(apiKeyProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "crud-owner");
@@ -984,13 +984,13 @@ it("api_key CRUD, redaction, expiry cleanup and error behavior", { timeout: 600_
     expect(sessionHeader.status).toBe(200);
     expect(await sessionHeader.json()).toBeNull();
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Options: metadata, scopes/permissions, key formats, hashing, expiry options
 // ---------------------------------------------------------------------------
 
-it("api_key options metadata permissions key formats hashing and expiry", { timeout: 600_000 }, async () => {
+it("api_key options metadata permissions key formats hashing and expiry", async () => {
   await runPair(apiKeyOptionsProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "options-owner");
@@ -1405,13 +1405,13 @@ it("api_key options metadata permissions key formats hashing and expiry", { time
       "KEY_DISABLED_EXPIRATION",
     );
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Rate limits, refill and concurrency accounting
 // ---------------------------------------------------------------------------
 
-it("api_key rate limits refill and concurrent accounting", { timeout: 600_000 }, async () => {
+it("api_key rate limits refill and concurrent accounting", async () => {
   await runPair(apiKeyRateLimitProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "rate-limit-owner");
@@ -1610,13 +1610,13 @@ it("api_key rate limits refill and concurrent accounting", { timeout: 600_000 },
     expect(verifyDefault.status).toBe(400);
     expect(verifyDefault.code).toBe("NO_DEFAULT_API_KEY_CONFIGURATION_FOUND");
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Config IDs, multiple configurations and organization permissions
 // ---------------------------------------------------------------------------
 
-it("api_key configuration IDs and organization permissions", { timeout: 600_000 }, async () => {
+it("api_key configuration IDs and organization permissions", async () => {
   await runPair(apiKeyMultiConfigProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "multi-config-owner");
@@ -2229,13 +2229,13 @@ it("api_key configuration IDs and organization permissions", { timeout: 600_000 
     );
     expect(ownerDelete.status).toBe(200);
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Session emulation
 // ---------------------------------------------------------------------------
 
-it("api_key session emulation and custom headers", { timeout: 600_000 }, async () => {
+it("api_key session emulation and custom headers", async () => {
   await runPair(apiKeySessionProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "session-owner");
@@ -2438,13 +2438,13 @@ it("api_key session emulation and custom headers", { timeout: 600_000 }, async (
       "INVALID_API_KEY",
     );
   });
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Mapped/UUID/serial/configured schema and CLI parity
 // ---------------------------------------------------------------------------
 
-it("api_key mapped UUID serial and configured schema and CLI parity", { timeout: 600_000 }, async () => {
+it("api_key mapped UUID serial and configured schema and CLI parity", async () => {
   const runSchemaTool = async (s: Pair): Promise<void> => {
     const schemaTool = await ensureSchemaTool();
     const configPath = join(
@@ -2574,13 +2574,13 @@ it("api_key mapped UUID serial and configured schema and CLI parity", { timeout:
       await runSchemaTool(s);
     });
   }
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Disabled sibling absence, config/TOML validation and startup rejection
 // ---------------------------------------------------------------------------
 
-it("api_key disabled sibling config TOML validation and startup rejection", { timeout: 600_000 }, async () => {
+it("api_key disabled sibling config TOML validation and startup rejection", async () => {
   await runPair(apiKeyDisabledProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "disabled-owner");
@@ -2971,13 +2971,13 @@ it("api_key disabled sibling config TOML validation and startup rejection", { ti
     expect(result.stderr, testCase.label).not.toContain(startupDbUrl);
     expect(result.stderr, testCase.label).not.toContain(startupDbPassword);
   }
-});
+}, { timeout: 600_000 });
 
 // ---------------------------------------------------------------------------
 // Typed facades, direct probes, probe isolation and registry metadata
 // ---------------------------------------------------------------------------
 
-it("api_key typed facades direct probes isolation and registry metadata", { timeout: 600_000 }, async () => {
+it("api_key typed facades direct probes isolation and registry metadata", async () => {
   await runPair(apiKeyProfile, async (s) => {
     const origin = s.profile.origin;
     const owner = await signUp(s.a, origin, "facade-owner");
@@ -3188,4 +3188,4 @@ it("api_key typed facades direct probes isolation and registry metadata", { time
       }
     }
   });
-});
+}, { timeout: 600_000 });

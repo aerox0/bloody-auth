@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import {
@@ -590,7 +590,6 @@ scenario("delivery", async (s) => {
 describe("delivery failures", () => {
   it(
     "redirects are refused and 503 responses are sanitized",
-    { timeout: 600_000 },
     async () => {
       const certs = await generateDeliveryCertificates();
       const emailToken = randomBytes(24).toString("hex");
@@ -669,11 +668,11 @@ describe("delivery failures", () => {
         await certs.close().catch(() => {});
       }
     },
+    { timeout: 600_000 },
   );
 
   it(
     "timeouts are bounded and invalid certificates are rejected",
-    { timeout: 600_000 },
     async () => {
       const certs = await generateDeliveryCertificates();
       const emailToken = randomBytes(24).toString("hex");
@@ -754,6 +753,7 @@ describe("delivery failures", () => {
         await certs.close().catch(() => {});
       }
     },
+    { timeout: 600_000 },
   );
 });
 
@@ -941,7 +941,6 @@ describe("delivery profile and host mapping", () => {
 
   it(
     "refuses startup when configured delivery environment references are missing",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/delivery-startup-");
@@ -971,5 +970,6 @@ describe("delivery profile and host mapping", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 120_000 },
   );
 });

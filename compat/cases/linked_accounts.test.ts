@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { renderBloodHostConfig } from "../harness/blood.js";
 import { closeDatabaseFixture } from "../harness/database.js";
 import {
@@ -912,7 +912,7 @@ scenario("linked_accounts", async (s) => {
 // Account cookie, encrypted tokens, chunking, re-login and session refresh.
 // ---------------------------------------------------------------------------
 describe("linked account cookies and token refresh", () => {
-  it("stores encrypted account cookies and refreshes rotated tokens", { timeout: 600_000 }, async () => {
+  it("stores encrypted account cookies and refreshes rotated tokens", async () => {
     await runPair(linkedAccountsEncryptedTokensProfile, async (s) => {
       const email = `enc-${randomBytes(6).toString("hex")}@example.test`;
       const signedIn = await oauthSignIn(s, email);
@@ -1056,9 +1056,9 @@ describe("linked account cookies and token refresh", () => {
         message: "Failed to get a valid access token",
       });
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("chunks large account cookies and keeps useAccountCookie working", { timeout: 600_000 }, async () => {
+  it("chunks large account cookies and keeps useAccountCookie working", async () => {
     await runPair(linkedAccountsChunkedCookieProfile, async (s) => {
       const email = `chunk-${randomBytes(6).toString("hex")}@example.test`;
       const signedIn = await oauthSignIn(s, email);
@@ -1084,9 +1084,9 @@ describe("linked account cookies and token refresh", () => {
         requirePeer().accessTokens[0],
       );
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("sets account cookies on re-login when updateAccountOnSignIn is false", { timeout: 600_000 }, async () => {
+  it("sets account cookies on re-login when updateAccountOnSignIn is false", async () => {
     await runPair(linkedAccountsUpdateFalseProfile, async (s) => {
       const email = `relogin-${randomBytes(6).toString("hex")}@example.test`;
       const first = await oauthSignIn(s, email);
@@ -1115,9 +1115,9 @@ describe("linked account cookies and token refresh", () => {
         firstAccessToken,
       );
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("refreshes account_data cookie when the session is refreshed", { timeout: 600_000 }, async () => {
+  it("refreshes account_data cookie when the session is refreshed", async () => {
     await runPair(linkedAccountsSessionRefreshProfile, async (s) => {
       const email = `refresh-cookie-${randomBytes(6).toString("hex")}@example.test`;
       const signedIn = await oauthSignIn(s, email);
@@ -1152,9 +1152,9 @@ describe("linked account cookies and token refresh", () => {
         ),
       ).toBe(true);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("rejects stale foreign account cookies and explicit accountId ignores the cookie", { timeout: 600_000 }, async () => {
+  it("rejects stale foreign account cookies and explicit accountId ignores the cookie", async () => {
     await runPair(linkedAccountsAccountCookieProfile, async (s) => {
       const emailA = `cookie-a-${randomBytes(6).toString("hex")}@example.test`;
       const emailB = `cookie-b-${randomBytes(6).toString("hex")}@example.test`;
@@ -1254,9 +1254,9 @@ describe("linked account cookies and token refresh", () => {
       expect(((await afterRefresh.json()) as Record<string, unknown>).accessToken).toBe(refreshedToken);
 
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("refreshes due sessions on list-accounts", { timeout: 600_000 }, async () => {
+  it("refreshes due sessions on list-accounts", async () => {
     await runPair(linkedAccountsProfile, async (s) => {
       const email = `list-due-${randomBytes(6).toString("hex")}@example.test`;
       const local = await createLocalUser(s, s.a, email);
@@ -1289,7 +1289,7 @@ describe("linked account cookies and token refresh", () => {
         Date.now() + 3_000_000,
       );
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 // ---------------------------------------------------------------------------
@@ -1297,7 +1297,7 @@ describe("linked account cookies and token refresh", () => {
 // validateUserInfo.
 // ---------------------------------------------------------------------------
 describe("linked account fields and validation", () => {
-  it("persists provider account fields with validators/transforms and protects reserved columns", { timeout: 600_000 }, async () => {
+  it("persists provider account fields with validators/transforms and protects reserved columns", async () => {
     await runPair(linkedAccountsFieldsProfile, async (s) => {
       const email = `fields-${randomBytes(6).toString("hex")}@example.test`;
       const signedIn = await oauthSignIn(s, email);
@@ -1404,9 +1404,9 @@ describe("linked account fields and validation", () => {
       expect(linkedRow["prefixedField"]).toBe("prefix:link_tw");
       expect(linkedRow["serverOwnedField"]).toBeNull();
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("redirects VALIDATION_ERROR when a provider account field fails validation", { timeout: 600_000 }, async () => {
+  it("redirects VALIDATION_ERROR when a provider account field fails validation", async () => {
     await runPair(linkedAccountsFieldsProfile, async (s) => {
       const email = `invalid-field-${randomBytes(6).toString("hex")}@example.test`;
       const result = await oauthSignIn(s, email, {
@@ -1429,9 +1429,9 @@ describe("linked account fields and validation", () => {
         }),
       ).toHaveLength(0);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("still validates fields on sign-in when updateAccountOnSignIn is false", { timeout: 600_000 }, async () => {
+  it("still validates fields on sign-in when updateAccountOnSignIn is false", async () => {
     const profile: Profile = {
       ...linkedAccountsFieldsProfile,
       id: "linked_accounts_fields_update_false",
@@ -1508,9 +1508,9 @@ describe("linked account fields and validation", () => {
       expect(bad.status).toBe(302);
       expect(bad.headers.get("location")).toContain("error=VALIDATION_ERROR");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("enforces validateUserInfo rejections and thrown callbacks on link", { timeout: 600_000 }, async () => {
+  it("enforces validateUserInfo rejections and thrown callbacks on link", async () => {
     await runPair(linkedAccountsValidateUserInfoProfile, async (s) => {
       const email = `validated-${randomBytes(6).toString("hex")}@example.test`;
       const local = await createLocalUser(s, s.a, email);
@@ -1535,9 +1535,9 @@ describe("linked account fields and validation", () => {
       expect(location).toContain("error=validation_failed");
       expect(location).toContain("error_description=User+validation+failed");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("returns 403 for id-token sign-in validateUserInfo rejections", { timeout: 600_000 }, async () => {
+  it("returns 403 for id-token sign-in validateUserInfo rejections", async () => {
     const profile: Profile = {
       ...linkedAccountsValidateSignInProfile,
       id: "linked_accounts_validate_sign_in_fixture",
@@ -1582,9 +1582,9 @@ describe("linked account fields and validation", () => {
       expect(second.code).toBe("signin_blocked");
       expect(second.message).toBe("Sign-in is blocked");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("validates link/unlink bodies before session and defaults link callback to origin", { timeout: 600_000 }, async () => {
+  it("validates link/unlink bodies before session and defaults link callback to origin", async () => {
     await runPair(linkedAccountsProfile, async (s) => {
       for (const side of [s.a, s.b]) {
         const invalidLink = await postJson(
@@ -1668,9 +1668,9 @@ describe("linked account fields and validation", () => {
         expect(callback.headers.get("location")).toBe(s.profile.origin);
       }
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("propagates promote and override user update failures as empty 500", { timeout: 600_000 }, async () => {
+  it("propagates promote and override user update failures as empty 500", async () => {
     const withUpdateFailure = async (
       s: Pair,
       table: string,
@@ -1752,7 +1752,7 @@ describe("linked account fields and validation", () => {
         },
       );
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 // ---------------------------------------------------------------------------
@@ -1760,7 +1760,7 @@ describe("linked account fields and validation", () => {
 // mapped/UUID storage.
 // ---------------------------------------------------------------------------
 describe("linked account policies and storage variants", () => {
-  it("enforces trusted/email-verified/disabled/different-email gates on link", { timeout: 600_000 }, async () => {
+  it("enforces trusted/email-verified/disabled/different-email gates on link", async () => {
     await runPair(linkedAccountsLinkDisabledProfile, async (s) => {
       const email = `disabled-${randomBytes(6).toString("hex")}@example.test`;
       const local = await createLocalUser(s, s.a, email);
@@ -1836,9 +1836,9 @@ describe("linked account policies and storage variants", () => {
       const remaining = await getJson(s.b, "/list-accounts", { cookie: local.cookie });
       expect(await remaining.json()).toEqual([]);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("supports legacy state, link-token key rotation and cached-session rejection", { timeout: 600_000 }, async () => {
+  it("supports legacy state, link-token key rotation and cached-session rejection", async () => {
     const rotationProfile: Profile = {
       ...linkedAccountsLinkProfile,
       id: "linked_accounts_rotation",
@@ -1900,9 +1900,9 @@ describe("linked account policies and storage variants", () => {
       expect(rotatedCallback.status).toBe(302);
       expect(rotatedCallback.headers.get("location")).toBe("/linked");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("builds link URLs with scopes, loginHint, additionalParams and nonce; rejects reserved/origin violations", { timeout: 600_000 }, async () => {
+  it("builds link URLs with scopes, loginHint, additionalParams and nonce; rejects reserved/origin violations", async () => {
     await runPair(linkedAccountsScopeProfile, async (s) => {
       const email = `scope-${randomBytes(6).toString("hex")}@example.test`;
       const local = await createLocalUser(s, s.a, email);
@@ -1959,9 +1959,9 @@ describe("linked account policies and storage variants", () => {
         expect(await bad.json()).toMatchObject({ code });
       }
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("rejects link initiation from a revoked cached session and invalid callback subjects", { timeout: 600_000 }, async () => {
+  it("rejects link initiation from a revoked cached session and invalid callback subjects", async () => {
     await runPair(linkedAccountsProfile, async (s) => {
       const email = `cached-${randomBytes(6).toString("hex")}@example.test`;
       const local = await createLocalUser(s, s.a, email);
@@ -2030,9 +2030,9 @@ describe("linked account policies and storage variants", () => {
       expect(after.some((account) => account.id === removeId)).toBe(false);
       expect(after.filter((account) => account.providerId === "github")).toHaveLength(1);
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("persists mapped schema and UUID rows and serves token routes", { timeout: 600_000 }, async () => {
+  it("persists mapped schema and UUID rows and serves token routes", async () => {
     await runPair(linkedAccountsMappedProfile, async (s) => {
       const email = `mapped-${randomBytes(6).toString("hex")}@example.test`;
       const local = await createLocalUser(s, s.a, email);
@@ -2093,7 +2093,7 @@ describe("linked account policies and storage variants", () => {
       const listed = (await list.json()) as Array<Record<string, unknown>>;
       expect(listed.some((account) => account.id === github[p.account.id])).toBe(true);
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 // ---------------------------------------------------------------------------
@@ -2101,7 +2101,7 @@ describe("linked account policies and storage variants", () => {
 // failures and provider token edge cases.
 // ---------------------------------------------------------------------------
 describe("linked account fixture provider direct paths", () => {
-  it("handles ID-token linking, gates, account fields and refresh edge cases", { timeout: 600_000 }, async () => {
+  it("handles ID-token linking, gates, account fields and refresh edge cases", async () => {
     await runPair(linkedAccountsFixtureProfile, async (s) => {
       const email = `fixture-${randomBytes(6).toString("hex")}@example.test`;
       const local = await createLocalUser(s, s.a, email);
@@ -2467,11 +2467,11 @@ describe("linked account fixture provider direct paths", () => {
       expect(hookCallback.redirect).toBe(true);
       expect(hookCallback.location).toContain("error=unable_to_get_user_info");
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 describe("linked account validateUserInfo actions and coverage gaps", () => {
-  it("enforces create-user, wildcard and sign-in validateUserInfo actions", { timeout: 600_000 }, async () => {
+  it("enforces create-user, wildcard and sign-in validateUserInfo actions", async () => {
     await runPair(linkedAccountsValidateCreateUserOAuthProfile, async (s) => {
       const email = `create-blocked-${randomBytes(6).toString("hex")}@example.test`;
       const blocked = await oauthSignIn(s, email);
@@ -2546,9 +2546,9 @@ describe("linked account validateUserInfo actions and coverage gaps", () => {
       expect(second.location).toContain("error=signin_blocked");
       expect(second.location).toContain("error_description=Sign-in+is+blocked");
     });
-  });
+  }, { timeout: 600_000 });
 
-  it("covers link provider/id-token/different-email/linking-failed paths and omitted transforms", { timeout: 600_000 }, async () => {
+  it("covers link provider/id-token/different-email/linking-failed paths and omitted transforms", async () => {
     await runPair(linkedAccountsLinkProfile, async (s) => {
       const email = `link-errors-${randomBytes(6).toString("hex")}@example.test`;
       const local = await createLocalUser(s, s.a, email);
@@ -2649,7 +2649,7 @@ describe("linked account validateUserInfo actions and coverage gaps", () => {
       expect(second.code).toBe("LINKING_FAILED");
       expect(second.message).toBe("Account not linked - unable to create account");
     });
-  });
+  }, { timeout: 600_000 });
 });
 
 // ---------------------------------------------------------------------------
@@ -2712,7 +2712,6 @@ describe("linked account profile, startup and registry inventory", () => {
 
   it(
     "rejects invalid account field/validateUserInfo TOML at startup without leaking secrets",
-    { timeout: 120_000 },
     async () => {
       const hosts = await ensureBloodHosts();
       const directory = await mkdtemp("/tmp/opencode/linked-accounts-startup-");
@@ -2785,9 +2784,10 @@ describe("linked account profile, startup and registry inventory", () => {
         await rm(directory, { recursive: true, force: true });
       }
     },
+    { timeout: 120_000 },
   );
 
-  it("matches the pinned core registry inventory and keeps setPassword library-only", { timeout: 120_000 }, async () => {
+  it("matches the pinned core registry inventory and keeps setPassword library-only", async () => {
     await runPair(linkedAccountsAccountCookieProfile, async (s) => {
       const bloodSide =
         s.pairing.a === "blood" ? s.a : s.pairing.b === "blood" ? s.b : null;
@@ -2984,7 +2984,7 @@ describe("linked account profile, startup and registry inventory", () => {
         );
       }
     });
-  });
+  }, { timeout: 120_000 });
 });
 
 function runProcess(

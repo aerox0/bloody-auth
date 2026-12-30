@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it } from "bun:test";
 import { renderBloodHostConfig, startBlood } from "../harness/blood.js";
 import { closeDatabaseFixture, withDatabase } from "../harness/database.js";
 import { migrateReference, startReference } from "../harness/peer.js";
@@ -268,7 +268,6 @@ async function signupAndSession(
 
 it(
   "migrations schema CLI check/preview/apply is idempotent on a fresh migrated database",
-  { timeout: 300_000 },
   async () => {
     await withDatabase(async (url) => {
       const profile = migrationsProfile;
@@ -317,6 +316,7 @@ it(
       }
     });
   },
+  { timeout: 300_000 },
 );
 
 scenario("migrations", async (s) => {
@@ -342,7 +342,6 @@ scenario("migrations", async (s) => {
 
 it(
   "migrations preview is read-only and Blood-applied DDL matches upstream across mapped modes",
-  { timeout: 900_000 },
   async () => {
     const tool = await ensureSchemaTool();
     const idModes: MappingIdMode[] = [
@@ -493,11 +492,11 @@ it(
       });
     }
   },
+  { timeout: 900_000 },
 );
 
 it(
   "migrations applies additive columns and indexes on populated mapped databases",
-  { timeout: 600_000 },
   async () => {
     const tool = await ensureSchemaTool();
     const profile = withUserAdditionalField(
@@ -787,11 +786,11 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );
 
 it(
   "migrations optional unique static-default field matches upstream on populated mapped tables",
-  { timeout: 300000 },
   async () => {
     const tool = await ensureSchemaTool();
     const baseProfile = mappingProfile("text", "renamed");
@@ -907,11 +906,11 @@ it(
       }
     });
   },
+  { timeout: 300000 },
 );
 
 it(
   "migrations rejects incompatible drift and rolls back injected DDL failures",
-  { timeout: 600_000 },
   async () => {
     const tool = await ensureSchemaTool();
     const profile = mappingProfile("text", "renamed");
@@ -1067,11 +1066,11 @@ it(
       }
     });
   },
+  { timeout: 600_000 },
 );
 
 it(
   "migrations Blood-created tables serve upstream and Blood traffic",
-  { timeout: 900_000 },
   async () => {
     const tool = await ensureSchemaTool();
     for (const profile of [
@@ -1125,11 +1124,11 @@ it(
       });
     }
   },
+  { timeout: 900_000 },
 );
 
 it(
   "migrations CLI reads shared settings without listener config and redacts secrets",
-  { timeout: 300_000 },
   async () => {
     const tool = await ensureSchemaTool();
     const profile = mappingProfile("text", "renamed");
@@ -1251,4 +1250,5 @@ it(
       }
     });
   },
+  { timeout: 300_000 },
 );
