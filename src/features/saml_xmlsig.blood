@@ -635,12 +635,68 @@ priv fn saml_dsig_digest_hash(digest_alg: str) -> Option<str> {
     Option.None
 }
 
+priv fn saml_verify_rsa_pkcs1(
+    hash_name: str,
+    n: [u8],
+    e: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool needs { bloody_jose.JoseCrypto } {
+    if hash_name == "sha1" || saml_rsa_bit_len(n) < bloody_jose.MIN_RSA_MODULUS_BITS {
+        return saml_legacy_rsa_verify_pkcs1(hash_name, n, e, message, signature)
+    }
+    let alg: str = if hash_name == "sha256" {
+        "RS256"
+    } else if hash_name == "sha384" {
+        "RS384"
+    } else if hash_name == "sha512" {
+        "RS512"
+    } else {
+        return false
+    }
+    let key: bloody_jose.Key = try {
+        bloody_jose.key_from_rsa_public_components(n, e)?
+    } catch {
+        _ => return false,
+    }
+    bloody_jose.raw_verify_rsa(alg, key, message, signature)
+}
+
+priv fn saml_verify_ec_sig(
+    curve: str,
+    hash_name: str,
+    x: [u8],
+    y: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool needs { bloody_jose.JoseCrypto } {
+    let alg: str = if curve == "P-256" && hash_name == "sha256" {
+        "ES256"
+    } else if curve == "P-384" && hash_name == "sha384" {
+        "ES384"
+    } else if curve == "P-521" && hash_name == "sha512" {
+        "ES512"
+    } else {
+        return false
+    }
+    let point: Vec<u8> = Vec.with_capacity<u8>(1u64 + x.len() + y.len())
+    point.push(0x04u8)
+    point.push_bytes(x)
+    point.push_bytes(y)
+    let key: bloody_jose.Key = try {
+        bloody_jose.import_raw_public(point.view_of(), alg.clone(), .Some(curve.clone()))?
+    } catch {
+        _ => return false,
+    }
+    bloody_jose.raw_verify_ec(alg, key, message, signature)
+}
+
 pub fn saml_dsig_verify_with_cert(
     sig_alg: str,
     signed_info: str,
     signature: [u8],
     cert: SamlX509Cert,
-) -> bool {
+) -> bool needs { bloody_jose.JoseCrypto } {
     let alg: (str, str) = match saml_dsig_alg_hash(sig_alg.clone()) {
         .Some(value) => value,
         .None => return false,
@@ -652,8 +708,7 @@ pub fn saml_dsig_verify_with_cert(
     }
     let message: Vec<u8> = std.bytes.of_str(signed_info)
     if key_kind == "RSA".clone() {
-        return jose_verify_rsa_raw(
-            "pkcs1".clone(),
+        return saml_verify_rsa_pkcs1(
             hash_name,
             cert.n.view_of(),
             cert.e.view_of(),
@@ -662,18 +717,8 @@ pub fn saml_dsig_verify_with_cert(
         )
     }
     if key_kind == "EC".clone() {
-        let curve: str = cert.key_curve.clone()
-        if curve == "P-256".clone() && hash_name != "sha256".clone() {
-            return false
-        }
-        if curve == "P-384".clone() && hash_name != "sha384".clone() {
-            return false
-        }
-        if curve == "P-521".clone() && hash_name != "sha512".clone() {
-            return false
-        }
-        return jose_verify_ec_raw(
-            curve,
+        return saml_verify_ec_sig(
+            cert.key_curve.clone(),
             hash_name,
             cert.x.view_of(),
             cert.y.view_of(),
@@ -691,7 +736,7 @@ pub fn saml_dsig_verify_node(
     signed_node: u64,
     trusted_certs: Vec<SamlX509Cert>,
     now_s: i64,
-) -> bool {
+) -> bool needs { bloody_jose.JoseCrypto } {
     let signed: SamlXmlNode = doc.nodes[signed_node].clone()
     if signed.kind != 1u8 {
         return false
@@ -858,7 +903,7 @@ pub fn saml_dsig_verify_node(
         sig_idx.to_i64(),
     );
     let ref_bytes: Vec<u8> = std.bytes.of_str(canonical_ref)
-    let actual_digest: Vec<u8> = match jose_hash_bytes(digest_hash, ref_bytes.view_of()) {
+    let actual_digest: Vec<u8> = match saml_hash_bytes(digest_hash, ref_bytes.view_of()) {
         .Some(value) => value,
         .None => return false,
     };
@@ -968,7 +1013,7 @@ pub fn saml_verify_redirect_signature(
     signature_b64: str,
     trusted_certs: Vec<SamlX509Cert>,
     now_s: i64,
-) -> bool {
+) -> bool needs { bloody_jose.JoseCrypto } {
     let alg: (str, str) = match saml_dsig_alg_hash(sig_alg) {
         .Some(value) => value,
         .None => return false,
@@ -986,8 +1031,7 @@ pub fn saml_verify_redirect_signature(
             continue
         }
         if alg.1 == "RSA".clone() {
-            if jose_verify_rsa_raw(
-                "pkcs1".clone(),
+            if saml_verify_rsa_pkcs1(
                 alg.0.clone(),
                 cert.n.view_of(),
                 cert.e.view_of(),
@@ -997,10 +1041,7 @@ pub fn saml_verify_redirect_signature(
                 return true
             }
         } else if alg.1 == "EC".clone() {
-            if alg.0 != "sha256".clone() && alg.0 != "sha384".clone() && alg.0 != "sha512".clone() {
-                continue
-            }
-            if jose_verify_ec_raw(
+            if saml_verify_ec_sig(
                 cert.key_curve.clone(),
                 alg.0.clone(),
                 cert.x.view_of(),

@@ -526,7 +526,7 @@ pub fn pwa_verify_key_signature(
     message: [u8],
     signature: [u8],
     hash_override_alg: Option<i64>,
-) -> SignatureCheck {
+) -> SignatureCheck needs { bloody_jose.JoseCrypto } {
     match key {
         .Ec2 { alg, crv, x, y } => {
             let component_len: u64 = match pwa_cose_curve_len(crv.clone()) {
@@ -544,18 +544,29 @@ pub fn pwa_verify_key_signature(
                 .Some(value) => value,
                 .None => return .Error,
             };
+            let jose_alg: str = if crv == "P-256" && hash_name == "sha256" {
+                "ES256"
+            } else if crv == "P-384" && hash_name == "sha384" {
+                "ES384"
+            } else if crv == "P-521" && hash_name == "sha512" {
+                "ES512"
+            } else {
+                return .Mismatch
+            }
             let raw: Vec<u8> = match pwa_unwrap_ecdsa_signature(signature, component_len) {
                 .Some(value) => value,
                 .None => return .Error,
             };
-            if jose_verify_ec_raw(
-                crv,
-                hash_name,
-                x.view_of(),
-                y.view_of(),
-                message,
-                raw.view_of(),
-            ) {
+            let point: Vec<u8> = Vec.with_capacity<u8>(1u64 + x.len() + y.len())
+            point.push(0x04u8)
+            point.push_bytes(x.view_of())
+            point.push_bytes(y.view_of())
+            let pub_key: bloody_jose.Key = try {
+                bloody_jose.import_raw_public(point.view_of(), jose_alg.clone(), .Some(crv.clone()))?
+            } catch {
+                _ => return .Mismatch,
+            }
+            if bloody_jose.raw_verify_ec(jose_alg, pub_key, message, raw.view_of()) {
                 .Valid
             } else {
                 .Mismatch
@@ -568,22 +579,24 @@ pub fn pwa_verify_key_signature(
             if x.len() != 32u64 {
                 return .Error
             }
-            if jose_verify_ed25519_raw(x.view_of(), message, signature) {
+            let pub_key: bloody_jose.Key = try {
+                bloody_jose.import_raw_public(x.view_of(), "Ed25519", .Some("Ed25519"))?
+            } catch {
+                _ => return .Mismatch,
+            }
+            if bloody_jose.raw_verify_ed25519(pub_key, message, signature) {
                 .Valid
             } else {
                 .Mismatch
             }
         },
         .Rsa { alg, n, e } => {
-            let mode: str = if alg == -37i64 || alg == -38i64 || alg == -39i64 {
-                "pss".clone()
-            } else if alg == -257i64 || alg == -258i64 || alg == -259i64
+            let is_pss: bool = alg == -37i64 || alg == -38i64 || alg == -39i64
+            let is_pkcs1: bool = alg == -257i64 || alg == -258i64 || alg == -259i64
                 || alg == -65535i64
-            {
-                "pkcs1".clone()
-            } else {
+            if !is_pss && !is_pkcs1 {
                 return .Error
-            };
+            }
             let hash_alg_code: i64 = match hash_override_alg {
                 .Some(value) => value,
                 .None => alg,
@@ -592,14 +605,30 @@ pub fn pwa_verify_key_signature(
                 .Some(value) => value,
                 .None => return .Error,
             };
-            if jose_verify_rsa_raw(
-                mode,
-                hash_name,
-                n.view_of(),
-                e.view_of(),
-                message,
-                signature,
-            ) {
+            if is_pkcs1 && (hash_name == "sha1" || saml_rsa_bit_len(n.view_of()) < bloody_jose.MIN_RSA_MODULUS_BITS) {
+                return if saml_legacy_rsa_verify_pkcs1(hash_name, n.view_of(), e.view_of(), message, signature) {
+                    .Valid
+                } else {
+                    .Mismatch
+                }
+            }
+            let jose_alg: str = if is_pss {
+                if hash_name == "sha256" { "PS256" }
+                else if hash_name == "sha384" { "PS384" }
+                else if hash_name == "sha512" { "PS512" }
+                else { return .Mismatch }
+            } else {
+                if hash_name == "sha256" { "RS256" }
+                else if hash_name == "sha384" { "RS384" }
+                else if hash_name == "sha512" { "RS512" }
+                else { return .Mismatch }
+            }
+            let pub_key: bloody_jose.Key = try {
+                bloody_jose.key_from_rsa_public_components(n.view_of(), e.view_of())?
+            } catch {
+                _ => return .Mismatch,
+            }
+            if bloody_jose.raw_verify_rsa(jose_alg, pub_key, message, signature) {
                 .Valid
             } else {
                 .Mismatch
@@ -613,7 +642,7 @@ priv fn pwa_verify_cose_signature(
     message: [u8],
     signature: [u8],
     hash_override_alg: Option<i64>,
-) -> SignatureCheck {
+) -> SignatureCheck needs { bloody_jose.JoseCrypto } {
     let key: CoseKey = match pwa_parse_cose_key(cose_bytes) {
         .Some(value) => value,
         .None => return .Error,
@@ -1605,7 +1634,7 @@ priv fn pwa_verify_packed_attestation(
     client_data_hash: [u8],
     credential_public_key: [u8],
     aaguid: [u8],
-) -> bool needs { std.sys.Clock } {
+) -> bool needs { std.sys.Clock, bloody_jose.JoseCrypto } {
     let sig: Vec<u8> = match cbor_as_bytes(
         cbor_map_get_text(att_stmt.clone(), "sig".clone()) ?? CborValue.Null,
     ) {
@@ -1692,7 +1721,7 @@ priv fn pwa_verify_fido_u2f_attestation(
     credential_id: [u8],
     credential_public_key: [u8],
     aaguid: [u8],
-) -> bool {
+) -> bool needs { bloody_jose.JoseCrypto } {
     let sig: Vec<u8> = match cbor_as_bytes(
         cbor_map_get_text(att_stmt.clone(), "sig".clone()) ?? CborValue.Null,
     ) {
@@ -1762,7 +1791,7 @@ priv fn pwa_verify_attestation(
     parsed: ParsedAuthData,
     credential_public_key: [u8],
     trust_anchors: [str],
-) -> bool needs { std.sys.Clock } {
+) -> bool needs { std.sys.Clock, bloody_jose.JoseCrypto } {
     if fmt == "none" {
         return match cbor_map_len(att_stmt) {
             .Some(0u64) => true,
@@ -1837,7 +1866,7 @@ pub fn passkey_webauthn_verify_registration(
     expected_rp_id: str,
     require_user_verification: bool,
     supported_algorithms: Vec<i64>,
-) -> Option<PasskeyRegistrationResult> needs { std.sys.Clock } {
+) -> Option<PasskeyRegistrationResult> needs { std.sys.Clock, bloody_jose.JoseCrypto } {
     passkey_webauthn_verify_registration_with_anchors(
         response,
         expected_challenge,
@@ -1857,7 +1886,7 @@ pub fn passkey_webauthn_verify_registration_with_anchors(
     require_user_verification: bool,
     supported_algorithms: Vec<i64>,
     trust_anchors: Vec<str>,
-) -> Option<PasskeyRegistrationResult> needs { std.sys.Clock } {
+) -> Option<PasskeyRegistrationResult> needs { std.sys.Clock, bloody_jose.JoseCrypto } {
     let resp: std.json.Value = match pwa_json_object(response) {
         .Some(value) => value,
         .None => return Option.None,
@@ -2036,7 +2065,7 @@ pub fn passkey_webauthn_verify_authentication(
     credential_id: str,
     credential_public_key: Vec<u8>,
     credential_counter: i64,
-) -> PasskeyAuthVerification {
+) -> PasskeyAuthVerification needs { bloody_jose.JoseCrypto } {
     let resp: std.json.Value = match pwa_json_object(response) {
         .Some(value) => value,
         .None => return .Invalid,

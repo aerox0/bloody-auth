@@ -399,17 +399,43 @@ priv fn jwt_create_key(
     config: Config,
     options: JwtSettings,
     key_pair_config: JwtKeyPairConfig,
-) -> JwkRow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> JwkRow needs { sql.Db, std.sys.Clock, std.sys.Random, bloody_jose.JoseCrypto } fails { AuthError } {
     let alg: str = jwt_algorithm_name(key_pair_config.alg)
-    let pair: JoseKeyPair = jose_generate_key_pair(
-        alg.clone(),
-        key_pair_config.crv.clone(),
-        key_pair_config.modulus_length,
-    )?
-    let stored_private: str = if options.disable_private_key_encryption {
-        pair.private_key.clone()
+    let mod_len: u64 = key_pair_config.modulus_length ?? 2048u64
+    let kp_opts: bloody_jose.GenerateKeyPairOptions = bloody_jose.GenerateKeyPairOptions {
+        modulus_length: mod_len,
+        crv: key_pair_config.crv.clone(),
+    }
+    let pair: bloody_jose.KeyPair = try {
+        bloody_jose.generate_key_pair(alg.clone(), kp_opts)?
+    } catch {
+        err => fail jose_error_to_auth_error(err),
+    }
+    let public_jwk: str = try {
+        bloody_jose.export_jwk(pair.public_key)?
+    } catch {
+        err => fail jose_error_to_auth_error(err),
+    }
+    let private_jwk: str = try {
+        bloody_jose.export_jwk(pair.private_key)?
+    } catch {
+        err => fail jose_error_to_auth_error(err),
+    }
+    let out_crv: Option<str> = if alg == JOSE_EDDSA {
+        Option.Some("Ed25519".clone())
+    } else if alg == JOSE_ES256 {
+        Option.Some("P-256".clone())
+    } else if alg == JOSE_ES384 {
+        Option.Some("P-384".clone())
+    } else if alg == JOSE_ES512 {
+        Option.Some("P-521".clone())
     } else {
-        let sealed: str = seal(pair.private_key.clone(), config.keys.clone())?
+        Option.None
+    }
+    let stored_private: str = if options.disable_private_key_encryption {
+        private_jwk.clone()
+    } else {
+        let sealed: str = seal(private_jwk.clone(), config.keys.clone())?
         json_quote(sealed)
     }
     let created_at: str = jwt_created_at_text()
@@ -419,12 +445,12 @@ priv fn jwt_create_key(
     };
     jwt_insert_row(
         config,
-        pair.public_key,
+        public_jwk,
         stored_private,
         created_at,
         expires_at,
         alg,
-        pair.crv,
+        out_crv,
     )?
 }
 
@@ -488,7 +514,7 @@ priv fn jwt_resolve_signing_key(
     options: JwtSettings,
     signing_key_id: Option<str>,
     signing_algorithm: Option<str>,
-) -> ResolvedJwtKey needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> ResolvedJwtKey needs { sql.Db, std.sys.Clock, std.sys.Random, bloody_jose.JoseCrypto } fails { AuthError } {
     let mut_key: Option<JwkRow> = Option.None
     match signing_key_id.clone() {
         .Some(wanted_id) => {
@@ -714,6 +740,149 @@ priv fn jwt_build_header_json(
     out
 }
 
+priv fn jwt_protected_header_field(token: str, key: str) -> Option<str> {
+    if token.split(".").len() != 3u64 {
+        return Option.None
+    }
+    let hdr: bloody_jose.JwsHeader = try {
+        bloody_jose.decode_protected_header(token)?
+    } catch {
+        _ => return Option.None,
+    }
+    if key == "kid" {
+        hdr.kid
+    } else if key == "typ" {
+        hdr.typ
+    } else if key == "alg" {
+        hdr.alg
+    } else {
+        Option.None
+    }
+}
+
+priv fn jwt_sign_with_jose(
+    alg: str,
+    header_json: str,
+    payload_json: str,
+    private_jwk: str,
+) -> str needs { bloody_jose.JoseCrypto } fails { AuthError } {
+    let key: bloody_jose.Key = try {
+        bloody_jose.import_jwk(private_jwk, .Some(alg.clone()))?
+    } catch {
+        err => fail jose_error_to_auth_error(err),
+    }
+    let hdr: bloody_jose.JwsHeader = try {
+        bloody_jose.jws_header_from_json(header_json)?
+    } catch {
+        err => fail jose_error_to_auth_error(err),
+    }
+    let payload_bytes: Vec<u8> = std.bytes.of_str(payload_json)
+    try {
+        bloody_jose.compact_sign(
+            payload_bytes.view_of(),
+            hdr,
+            key,
+            bloody_jose.SignOptions.default(),
+        )?
+    } catch {
+        err => fail jose_error_to_auth_error(err),
+    }
+}
+
+priv fn jwt_verify_compact_with_jwk(
+    token: str,
+    alg: str,
+    jwk_json: str,
+    issuer: str,
+    audiences: Vec<str>,
+    tolerance_seconds: i64,
+) -> Option<str> needs { bloody_jose.JoseCrypto, std.sys.Clock } {
+    let claims_text: str = match jose_verify_with_public_jwk(token, alg, jwk_json) {
+        .Ok(value) => value,
+        .Err(_) => return Option.None,
+    }
+    let payload: std.json.Value = match jwt_parse_json(claims_text.clone()) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => return Option.None,
+    }
+    if !issuer.is_empty() {
+        match jwt_json_str(payload.clone(), "iss".clone()) {
+            .Some(value) => if value != issuer { return Option.None },
+            .None => return Option.None,
+        }
+    }
+    match jwt_json_str(payload.clone(), "sub".clone()) {
+        .Some(value) => if value.is_empty() { return Option.None },
+        .None => return Option.None,
+    }
+    let aud_ok: bool = if audiences.len() == 0u64 {
+        match payload.get_view("aud") {
+            .Some(view) => match view.to_owned() {
+                .Str { value } => !value.is_empty(),
+                .List { .. } => true,
+                _ => false,
+            },
+            .None => false,
+        }
+    } else {
+        match payload.get_view("aud") {
+            .Some(view) => match view.to_owned() {
+                .Str { value } => audiences.contains(value),
+                .List { items } => {
+                    let matched: bool = false
+                    let idx: u64 = 0u64
+                    while idx < items.len() {
+                        match items[idx] {
+                            .Str { value } => if audiences.contains(value) { matched = true; break },
+                            _ => (),
+                        }
+                        idx += 1u64
+                    }
+                    matched
+                },
+                _ => false,
+            },
+            .None => false,
+        }
+    }
+    if !aud_ok {
+        return Option.None
+    }
+    let now: f64 = jwt_now_seconds().to_f64()
+    let tol: f64 = tolerance_seconds.to_f64()
+    match payload.get_view("exp") {
+        .Some(view) => {
+            let owned: std.json.Value = view.to_owned()
+            if !(owned is .Number { .. }) { return Option.None }
+            match owned.as_f64() {
+                .Some(exp) => if exp <= now - tol { return Option.None },
+                .None => return Option.None,
+            }
+        },
+        .None => (),
+    }
+    match payload.get_view("nbf") {
+        .Some(view) => {
+            let owned: std.json.Value = view.to_owned()
+            if !(owned is .Number { .. }) { return Option.None }
+            match owned.as_f64() {
+                .Some(nbf) => if nbf > now + tol { return Option.None },
+                .None => return Option.None,
+            }
+        },
+        .None => (),
+    }
+    match payload.get_view("iat") {
+        .Some(view) => {
+            let owned: std.json.Value = view.to_owned()
+            if !(owned is .Number { .. }) { return Option.None }
+            if owned.as_f64() is Option.None { return Option.None }
+        },
+        .None => (),
+    }
+    Option.Some(claims_text)
+}
+
 pub fn jwt_sign_payload(
     config: Config,
     options: JwtSettings,
@@ -722,7 +891,7 @@ pub fn jwt_sign_payload(
     header_cty: Option<str>,
     signing_key_id: Option<str>,
     signing_algorithm: Option<str>,
-) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AuthError } {
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, bloody_jose.JoseCrypto } fails { AuthError } {
     if payload_json.len() > MAX_JWT_CLAIMS_BYTES {
         fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT payload".clone())
     }
@@ -823,7 +992,7 @@ pub fn jwt_sign_payload(
         header_typ,
         header_cty,
     )
-    jose_sign_compact(
+    jwt_sign_with_jose(
         resolved.alg,
         header_json,
         payload_text,
@@ -836,8 +1005,8 @@ pub fn jwt_verify_token(
     options: JwtSettings,
     token: str,
     issuer_override: Option<str>,
-) -> Option<str> needs { sql.Db, std.sys.Clock } {
-    let kid: str = match jose_protected_header_str(token.clone(), "kid".clone()) {
+) -> Option<str> needs { sql.Db, std.sys.Clock, bloody_jose.JoseCrypto } {
+    let kid: str = match jwt_protected_header_field(token.clone(), "kid".clone()) {
         .Some(value) => value,
         .None => return Option.None,
     };
@@ -870,7 +1039,7 @@ pub fn jwt_verify_token(
             single
         },
     };
-    jose_verify_compact_claims(
+    jwt_verify_compact_with_jwk(
         token,
         alg,
         row.public_key,
@@ -1220,6 +1389,7 @@ pub fn jwt_get_jwt_token(
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    bloody_jose.JoseCrypto,
 } {
     let options: JwtSettings = config.jwt.clone()
     let payload_json: str = match jwt_session_payload_json(
@@ -1320,6 +1490,7 @@ pub fn jwt_get_jwks(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    bloody_jose.JoseCrypto,
 } {
     let config: Config = call.config.clone()
     let options: JwtSettings = config.jwt.clone()
@@ -1461,6 +1632,7 @@ pub fn jwt_sign_direct(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    bloody_jose.JoseCrypto,
 } {
     let parsed: (str, Option<std.json.Value>) = match jwt_parse_sign_body(call.clone()) {
         .Ok(value) => value,
@@ -1531,6 +1703,7 @@ priv fn jwt_parse_verify_body(call: Call) -> Result<(str, Option<str>), Reply> {
 pub fn jwt_verify_direct(call: Call) -> Reply needs {
     sql.Db,
     std.sys.Clock,
+    bloody_jose.JoseCrypto,
 } {
     let parsed: (str, Option<str>) = match jwt_parse_verify_body(call.clone()) {
         .Ok(value) => value,
@@ -1559,6 +1732,7 @@ pub fn jwt_after_reply(call: Call, move reply: Reply) -> Reply needs {
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    bloody_jose.JoseCrypto,
 } {
     let config: Config = call.config.clone()
     if !config.features.jwt || !config.jwt.enabled || config.jwt.disable_setting_jwt_header {
@@ -1614,6 +1788,7 @@ pub fn jwt_cookie_cache_sign(
     sql.Db,
     std.sys.Clock,
     std.sys.Random,
+    bloody_jose.JoseCrypto,
 } fails { AuthError } {
     if ttl_seconds <= 0i64 {
         fail jwt_error(400u16, "invalid_session_cache".clone(), "invalid session cache payload".clone())
@@ -1711,7 +1886,7 @@ pub fn jwt_cookie_cache_sign(
         Option.None,
     )?
     let header_json: str = "{\"alg\":${json_quote(resolved.alg.clone())},\"kid\":${json_quote(resolved.kid.clone())},\"typ\":${json_quote(SESSION_COOKIE_JWT_TYPE.clone())}}"
-    jose_sign_compact(
+    jwt_sign_with_jose(
         resolved.alg,
         header_json,
         claims_json,
@@ -1725,18 +1900,19 @@ pub fn jwt_cookie_cache_verify(
 ) -> Option<VerifiedCache> needs {
     sql.Db,
     std.sys.Clock,
+    bloody_jose.JoseCrypto,
 } {
     if config.features.jwt != true || config.jwt.enabled != true || !config.jwt.session_cookie_cache {
         return Option.None
     }
-    let typ: Option<str> = jose_protected_header_str(token.clone(), "typ".clone())
+    let typ: Option<str> = jwt_protected_header_field(token.clone(), "typ".clone())
     match typ {
         .Some(value) => if value != SESSION_COOKIE_JWT_TYPE {
             return Option.None
         },
         .None => return Option.None,
     }
-    let kid: str = match jose_protected_header_str(token.clone(), "kid".clone()) {
+    let kid: str = match jwt_protected_header_field(token.clone(), "kid".clone()) {
         .Some(value) => value,
         .None => return Option.None,
     };
@@ -1761,7 +1937,7 @@ pub fn jwt_cookie_cache_verify(
     };
     let audiences: Vec<str> = Vec.new<str>()
     audiences.push(SESSION_COOKIE_JWT_AUDIENCE.clone())
-    let claims_text: str = match jose_verify_compact_claims(
+    let claims_text: str = match jwt_verify_compact_with_jwk(
         token,
         alg,
         row.public_key,

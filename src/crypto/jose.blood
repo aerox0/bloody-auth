@@ -16,6 +16,19 @@ pub const MAX_JWT_TOKEN_BYTES: u64 = 2_097_152u64
 pub const MAX_JWT_CLAIMS_BYTES: u64 = 1_048_576u64
 pub const MAX_JWE_TOKEN_BYTES: u64 = 2_097_152u64
 pub const MAX_JWE_CLAIMS_BYTES: u64 = 1_048_576u64
+pub const MAX_JWE_PLAINTEXT_BYTES: u64 = 1_048_576u64
+
+pub const JOSE_RS256: str = "RS256"
+pub const JOSE_PS256: str = "PS256"
+pub const JOSE_ES256: str = "ES256"
+pub const JOSE_ES384: str = "ES384"
+pub const JOSE_ES512: str = "ES512"
+pub const JOSE_EDDSA: str = "EdDSA"
+pub const JOSE_MAX_TOKEN_BYTES: u64 = 2_097_152u64
+pub const JOSE_MAX_JWKS_BYTES: u64 = 1_048_576u64
+pub const JOSE_MAX_PRIVATE_JWK_BYTES: u64 = 16_384u64
+pub const JOSE_ID_TOKEN_CLOCK_TOLERANCE_SECONDS: i64 = 30i64
+pub const JOSE_GOOGLE_MAX_TOKEN_AGE_SECONDS: i64 = 3600i64
 
 priv fn jose_invalid_key_ring() -> AuthError {
     AuthError.new(.InvalidInput, 400u16, "invalid_key_ring", "invalid key ring")
@@ -672,4 +685,416 @@ pub fn jwe_decode(
         }
     }
     fail jose_jwe_authentication_failed()
+}
+
+// ---------------------------------------------------------------------------
+// Asymmetric JWS/JWT/JWKS Better Auth adapters over `bloody_jose@v0.1.0`
+// ---------------------------------------------------------------------------
+
+priv fn jose_asym_invalid_token() -> AuthError {
+    AuthError.new(.InvalidInput, 401u16, "invalid_jwt", "Invalid token")
+}
+
+priv fn jose_asym_unsupported_alg() -> AuthError {
+    AuthError.new(.Unsupported, 401u16, "unsupported_jose_algorithm", "Unsupported JOSE algorithm")
+}
+
+priv fn jose_asym_invalid_keys() -> AuthError {
+    AuthError.new(.InvalidInput, 401u16, "invalid_jwks", "Invalid JWKS")
+}
+
+priv fn jose_asym_signature_failed() -> AuthError {
+    AuthError.new(.InvalidInput, 401u16, "invalid_signature", "Invalid signature")
+}
+
+priv fn jose_has_control(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jose_b64url_text_valid(text: str) -> bool {
+    if text.is_empty() || text.len > 2048u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len {
+        let b: u8 = text.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 45u8 && b != 95u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn jose_parse_rs256_private_jwk(jwk_json: str) -> Option<std.json.Value> {
+    if jwk_json.is_empty() || jwk_json.len > JOSE_MAX_PRIVATE_JWK_BYTES {
+        return Option.None
+    }
+    let root: std.json.Value = try {
+        bloody_jose.json_parse_object_strict(jwk_json, JOSE_MAX_PRIVATE_JWK_BYTES)?
+    } catch {
+        _ => return Option.None,
+    }
+    match jose_object_str(root.clone(), "kty") {
+        .Some("RSA") => (),
+        _ => return Option.None,
+    }
+    if root.get_view("alg").is_some() {
+        match jose_object_str(root.clone(), "alg") {
+            .Some(alg) => if alg != JOSE_RS256 { return Option.None },
+            .None => return Option.None,
+        }
+    }
+    if root.get_view("use").is_some() {
+        match jose_object_str(root.clone(), "use") {
+            .Some("sig") => (),
+            _ => return Option.None,
+        }
+    }
+    if root.get_view("kid").is_some() {
+        match jose_object_str(root.clone(), "kid") {
+            .Some(kid) => if kid.len > 128u64 || jose_has_control(kid) {
+                return Option.None
+            },
+            .None => return Option.None,
+        }
+    }
+    let n_b64: str = match jose_object_str(root.clone(), "n") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let e_b64: str = match jose_object_str(root.clone(), "e") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let d_b64: str = match jose_object_str(root.clone(), "d") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if !jose_b64url_text_valid(n_b64.clone())
+        || !jose_b64url_text_valid(e_b64.clone())
+        || !jose_b64url_text_valid(d_b64.clone())
+    {
+        return Option.None
+    }
+    let n_bytes: Vec<u8> = try {
+        bloody_jose.b64url_decode(n_b64)?
+    } catch {
+        _ => return Option.None,
+    }
+    let e_bytes: Vec<u8> = try {
+        bloody_jose.b64url_decode(e_b64)?
+    } catch {
+        _ => return Option.None,
+    }
+    let d_bytes: Vec<u8> = try {
+        bloody_jose.b64url_decode(d_b64)?
+    } catch {
+        _ => return Option.None,
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut d_bytes)
+    if n_bytes.len() < 256u64 || n_bytes.len() > 1024u64
+        || d_bytes.len() == 0u64 || d_bytes.len() > 1024u64
+    {
+        return Option.None
+    }
+    let _pub_key: bloody_jose.Key = try {
+        bloody_jose.key_from_rsa_public_components(n_bytes.view_of(), e_bytes.view_of())?
+    } catch {
+        _ => return Option.None,
+    }
+    let d_nonzero: bool = false
+    let i: u64 = 0u64
+    while i < d_bytes.len() {
+        if d_bytes[i] != 0u8 {
+            d_nonzero = true
+            break
+        }
+        i += 1u64
+    }
+    if !d_nonzero {
+        return Option.None
+    }
+    Option.Some(root)
+}
+
+/// Validate a private RSA JWK for RS256 client-assertion signing (pure).
+/// Delegates RSA public parameter validation (>= 2048 bits) to `bloody_jose`.
+pub fn jose_rs256_jwk_valid(jwk_json: str) -> bool {
+    jose_parse_rs256_private_jwk(jwk_json).is_some()
+}
+
+/// Return the JWK-embedded `kid` when present and valid (RFC 7517 fallback).
+pub fn jose_rs256_jwk_kid(jwk_json: str) -> Option<str> {
+    match jose_parse_rs256_private_jwk(jwk_json) {
+        .Some(root) => match jose_object_str(root, "kid") {
+            .Some(kid) => if kid.is_empty() { Option.None } else { Option.Some(kid) },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn jose_jwks_has_eligible_key(jwks_json: str, alg: str) -> bool {
+    let root: std.json.Value = match jose_parse_json(jwks_json) {
+        .Some(v) if v is .Object { .. } => v,
+        _ => return false,
+    }
+    let items: buf<std.json.Value> = match root.get_view("keys") {
+        .Some(view) => match view.to_owned() {
+            .List { items } => items,
+            _ => return false,
+        },
+        .None => return false,
+    }
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item: std.json.Value = items[i].clone()
+        i += 1u64
+        if !(item is .Object { .. }) {
+            continue
+        }
+        let kty: Option<str> = jose_object_str(item.clone(), "kty")
+        let crv: Option<str> = jose_object_str(item.clone(), "crv")
+        let kty_ok: bool = if alg == JOSE_EDDSA {
+            kty == Option.Some("OKP") && crv == Option.Some("Ed25519")
+        } else if alg == JOSE_ES256 {
+            kty == Option.Some("EC") && crv == Option.Some("P-256")
+        } else if alg == JOSE_ES512 {
+            kty == Option.Some("EC") && crv == Option.Some("P-521")
+        } else if alg == JOSE_RS256 || alg == JOSE_PS256 {
+            kty == Option.Some("RSA")
+        } else {
+            false
+        }
+        if !kty_ok {
+            continue
+        }
+        match jose_object_str(item.clone(), "alg") {
+            .Some(found) => if found != alg { continue },
+            .None => (),
+        }
+        match jose_object_str(item, "use") {
+            .Some(found) => if found != "sig" { continue },
+            .None => (),
+        }
+        return true
+    }
+    false
+}
+
+priv fn jose_asym_error_to_auth_error(err: bloody_jose.JoseError, jwks_json: str, alg: str) -> AuthError {
+    match err.code {
+        .AlgNotAllowed | .NotSupported => jose_asym_unsupported_alg(),
+        .JwksInvalid => jose_asym_invalid_keys(),
+        .JwsSignatureVerificationFailed => jose_asym_signature_failed(),
+        .JwksNoMatchingKey => if jose_jwks_has_eligible_key(jwks_json, alg) {
+            jose_asym_signature_failed()
+        } else {
+            jose_asym_invalid_keys()
+        },
+        _ => jose_asym_invalid_token(),
+    }
+}
+
+/// Verify a compact JWS RS256 signature via `bloody_jose` and return the decoded payload JSON object string.
+pub fn rs256_verify_signature(
+    token: str,
+    keys: str,
+) -> str needs { bloody_jose.JoseCrypto } fails { AuthError } {
+    if token.is_empty() || token.len > JOSE_MAX_TOKEN_BYTES {
+        fail jose_asym_invalid_token()
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64
+        || parts[0u64].is_empty()
+        || parts[1u64].is_empty()
+        || parts[2u64].is_empty()
+    {
+        fail jose_asym_invalid_token()
+    }
+    let hdr: bloody_jose.JwsHeader = try {
+        bloody_jose.decode_protected_header(token.clone())?
+    } catch {
+        _ => fail jose_asym_invalid_token(),
+    }
+    match hdr.alg {
+        .Some(alg) => if alg != JOSE_RS256 { fail jose_asym_unsupported_alg() },
+        .None => fail jose_asym_invalid_token(),
+    }
+    if hdr.crit.is_some() || hdr.b64.is_some() {
+        fail jose_asym_unsupported_alg()
+    }
+    if keys.is_empty() || keys.len > JOSE_MAX_JWKS_BYTES {
+        fail jose_asym_invalid_keys()
+    }
+    let jwks: bloody_jose.LocalJwkSet = try {
+        bloody_jose.create_local_jwk_set(keys.clone())?
+    } catch {
+        _ => fail jose_asym_invalid_keys(),
+    }
+    if jwks.len() == 0u64 {
+        fail jose_asym_invalid_keys()
+    }
+    if !jose_jwks_has_eligible_key(keys.clone(), JOSE_RS256) {
+        fail jose_asym_invalid_keys()
+    }
+    let opts: bloody_jose.VerifyOptions = bloody_jose.VerifyOptions {
+        algorithms: .Some([JOSE_RS256.clone()]),
+        crit: Vec.new<str>(),
+        allow_b64_false: false,
+    }
+    let verified: bloody_jose.VerifyResult = try {
+        bloody_jose.compact_verify_jwks(token, jwks, opts)?
+    } catch {
+        err => fail jose_asym_error_to_auth_error(err, keys, JOSE_RS256),
+    }
+    let payload_text: str = try {
+        std.bytes.to_str(verified.payload.view_of())?
+    } catch {
+        _ => fail jose_asym_invalid_token(),
+    }
+    if payload_text.len > MAX_JWT_CLAIMS_BYTES {
+        fail jose_asym_invalid_token()
+    }
+    match jose_parse_json(payload_text.clone()) {
+        .Some(value) if value is .Object { .. } => payload_text,
+        _ => fail jose_asym_invalid_token(),
+    }
+}
+
+/// Verify a compact asymmetric JWS and its ID-token claims via `bloody_jose`.
+/// Enforces required `iss`, non-empty `sub`, `aud`, `exp`, `iat`, clock tolerance,
+/// and optional maximum token age.
+pub fn jose_verify_full(
+    token: str,
+    keys: str,
+    issuer: str,
+    audience: str,
+    alg: str,
+    max_age_seconds: i64,
+    tolerance_seconds: i64,
+) -> str needs { bloody_jose.JoseCrypto, std.sys.Clock } fails { AuthError } {
+    if alg != JOSE_RS256 && alg != JOSE_EDDSA && alg != JOSE_ES256
+        && alg != JOSE_ES512 && alg != JOSE_PS256
+    {
+        fail jose_asym_unsupported_alg()
+    }
+    if issuer.is_empty() || audience.is_empty() || token.is_empty() || token.len > JOSE_MAX_TOKEN_BYTES {
+        fail jose_asym_invalid_token()
+    }
+    if keys.is_empty() || keys.len > JOSE_MAX_JWKS_BYTES {
+        fail jose_asym_invalid_keys()
+    }
+    let jwks: bloody_jose.LocalJwkSet = try {
+        bloody_jose.create_local_jwk_set(keys.clone())?
+    } catch {
+        _ => fail jose_asym_invalid_keys(),
+    }
+    if jwks.len() == 0u64 || !jose_jwks_has_eligible_key(keys.clone(), alg.clone()) {
+        fail jose_asym_invalid_keys()
+    }
+    let tol: u64 = if tolerance_seconds > 0i64 { tolerance_seconds.to_u64() } else { 0u64 }
+    let opts: bloody_jose.JwtVerifyOptions = bloody_jose.JwtVerifyOptions {
+        verify: bloody_jose.VerifyOptions {
+            algorithms: .Some([alg.clone()]),
+            crit: Vec.new<str>(),
+            allow_b64_false: false,
+        },
+        claims: bloody_jose.JwtClaimOptions {
+            issuer: .Some([issuer.clone()]),
+            audience: .Some([audience.clone()]),
+            subject: .None,
+            typ: .None,
+            clock_tolerance: tol,
+            current_date: .None,
+            max_token_age: if max_age_seconds > 0i64 { .Some(max_age_seconds) } else { .None },
+            required_claims: ["sub".clone(), "exp".clone(), "iat".clone()],
+        },
+    }
+    let verified: bloody_jose.JwtVerifyResult = try {
+        bloody_jose.jwt_verify_jwks(token, jwks, opts)?
+    } catch {
+        err => fail jose_asym_error_to_auth_error(err, keys, alg),
+    }
+    match jose_object_str(verified.payload.clone(), "sub") {
+        .Some(sub) => if sub.is_empty() { fail jose_asym_invalid_token() },
+        .None => fail jose_asym_invalid_token(),
+    }
+    if max_age_seconds <= 0i64 {
+        let now_f: f64 = jose_now_seconds().to_f64()
+        let tol_f: f64 = tol.to_f64()
+        match jose_claim_number(verified.payload.clone(), "iat") {
+            .Some(.Some(iat)) => if iat > now_f + tol_f { fail jose_asym_invalid_token() },
+            _ => fail jose_asym_invalid_token(),
+        }
+    }
+    std.json.Value.encode(verified.payload)
+}
+
+/// Verify a compact asymmetric JWS against a single public JWK via `bloody_jose`.
+pub fn jose_verify_with_public_jwk(
+    token: str,
+    alg: str,
+    jwk_json: str,
+) -> Result<str, AuthError> needs { bloody_jose.JoseCrypto } {
+    if token.is_empty() || token.len > JOSE_MAX_TOKEN_BYTES {
+        return Result.Err(jose_asym_invalid_token())
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64
+        || parts[0u64].is_empty()
+        || parts[1u64].is_empty()
+        || parts[2u64].is_empty()
+    {
+        return Result.Err(jose_asym_invalid_token())
+    }
+    let key: bloody_jose.Key = try {
+        bloody_jose.import_jwk(jwk_json, .Some(alg.clone()))?
+    } catch {
+        _ => return Result.Err(jose_asym_invalid_keys()),
+    }
+    let is_public: bool = match key.material {
+        .RsaPublic { .. } | .EcPublic { .. } | .OkpPublic { .. } => true,
+        _ => false,
+    }
+    if !is_public {
+        return Result.Err(jose_asym_invalid_keys())
+    }
+    let opts: bloody_jose.VerifyOptions = bloody_jose.VerifyOptions {
+        algorithms: .Some([alg.clone()]),
+        crit: Vec.new<str>(),
+        allow_b64_false: false,
+    }
+    let verified: bloody_jose.VerifyResult = try {
+        bloody_jose.compact_verify(token, key, opts)?
+    } catch {
+        err => return Result.Err(match err.code {
+            .AlgNotAllowed | .NotSupported => jose_asym_unsupported_alg(),
+            .JwsSignatureVerificationFailed => jose_asym_signature_failed(),
+            _ => jose_asym_invalid_token(),
+        }),
+    }
+    let payload_text: str = try {
+        std.bytes.to_str(verified.payload.view_of())?
+    } catch {
+        _ => return Result.Err(jose_asym_invalid_token()),
+    }
+    if payload_text.len > MAX_JWT_CLAIMS_BYTES {
+        return Result.Err(jose_asym_invalid_token())
+    }
+    match jose_parse_json(payload_text.clone()) {
+        .Some(value) if value is .Object { .. } => Result.Ok(payload_text),
+        _ => Result.Err(jose_asym_invalid_token()),
+    }
 }
