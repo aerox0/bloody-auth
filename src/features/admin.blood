@@ -922,25 +922,27 @@ priv fn admin_optional_string_field(
     }
 }
 
+// PostgreSQL `timestamptz` and RFC 3339 4-digit year range (`0001-01-01T00:00:00.000Z`
+// through `9999-12-31T23:59:59.999Z`): avoids PostgreSQL rejecting expanded `±YYYYYY`
+// strings with HTTP 500 while supporting >7,900 years of finite ban durations without
+// `i64` nanosecond overflow (year 2262).
+const ADMIN_MIN_PG_ISO_MS: i64 = -62_135_596_800_000i64
+const ADMIN_MAX_PG_ISO_MS: i64 = 253_402_300_799_999i64
+
 priv fn admin_iso_after_seconds(seconds: f64) -> Option<str> needs { std.sys.Clock } {
     let delta_ms_f: f64 = seconds * 1000.0
-    if !delta_ms_f.is_finite()
-        || delta_ms_f > 9_000_000_000_000.0
-        || delta_ms_f < -9_000_000_000_000.0
+    if !delta_ms_f.is_finite() {
+        return Option.None
+    }
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let target_ms_f: f64 = now_ms.to_f64() + delta_ms_f
+    if !target_ms_f.is_finite()
+        || target_ms_f > ADMIN_MAX_PG_ISO_MS.to_f64()
+        || target_ms_f < ADMIN_MIN_PG_ISO_MS.to_f64()
     {
         return Option.None
     }
-    let delta_ms: i64 = delta_ms_f.to_i64()
-    let now: std.time.Timestamp = std.sys.Clock.wall()
-    let target: Option<std.time.Timestamp> = try {
-        Option.Some(std.time.add(now, std.time.millis(delta_ms))?)
-    } catch {
-        _ => Option.None,
-    };
-    match target {
-        .Some(ts) => Option.Some(format_iso_millis(ts)),
-        .None => Option.None,
-    }
+    Option.Some(format_epoch_ms_iso(target_ms_f.to_i64()))
 }
 
 priv fn admin_parse_i64_value(value: std.json.Value) -> Option<i64> {
@@ -2367,14 +2369,28 @@ priv fn admin_ban_user_inner(
     match mut_ban_expires_in {
         .Some(seconds) => if seconds != 0.0 {
             mut_ban_expiry_choice = true
-            mut_ban_expires = admin_iso_after_seconds(seconds)
+            match admin_iso_after_seconds(seconds) {
+                .Some(iso) => mut_ban_expires = Option.Some(iso),
+                .None => return credential_error(
+                    400u16,
+                    "BAD_REQUEST",
+                    "Invalid banExpiresIn value",
+                ),
+            }
         },
         .None => (),
     }
     if !mut_ban_expiry_choice {
         match config.admin.default_ban_expires_in {
             .Some(seconds) => if seconds != 0.0 {
-                mut_ban_expires = admin_iso_after_seconds(seconds)
+                match admin_iso_after_seconds(seconds) {
+                    .Some(iso) => mut_ban_expires = Option.Some(iso),
+                    .None => return credential_error(
+                        400u16,
+                        "BAD_REQUEST",
+                        "Invalid defaultBanExpiresIn value",
+                    ),
+                }
             },
             .None => (),
         }

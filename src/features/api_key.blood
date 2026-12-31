@@ -86,7 +86,7 @@ pub fn api_key_code_message(code: str) -> str {
         "The name length is either too large or too small.".clone()
     } else if code == "METADATA_DISABLED" {
         "Metadata is disabled.".clone()
-    } else if code == "RATE_LIMIT_EXCEEDED" {
+    } else if code == "RATE_LIMIT_EXCEEDED" || code == "RATE_LIMITED" {
         "Rate limit exceeded.".clone()
     } else if code == "NO_VALUES_TO_UPDATE" {
         "No values to update.".clone()
@@ -880,6 +880,18 @@ priv fn api_key_raw_query_one(
     }
 }
 
+priv fn api_key_find_by_id_db(
+    config: Config,
+    id: str,
+) -> Option<ApiKeyRow> needs { sql.Db } fails { AuthError } {
+    let table: str = api_key_table(config.clone())
+    let id_col: str = api_key_col(config.clone(), "id".clone())
+    let bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), id.clone())?
+    let statement: str =
+        "SELECT ${api_key_select_list(config.clone())} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
+    api_key_raw_query_one(statement, [bind])?
+}
+
 pub fn api_key_find_by_id(
     config: Config,
     id: str,
@@ -894,12 +906,7 @@ pub fn api_key_find_by_id(
             return Option.None
         }
     }
-    let table: str = api_key_table(config.clone())
-    let id_col: str = api_key_col(config.clone(), "id".clone())
-    let bind: sql.Val = bind_field_text(config.clone(), "apikey".clone(), "id".clone(), id.clone())?
-    let statement: str =
-        "SELECT ${api_key_select_list(config.clone())} FROM ${table} WHERE ${quote_ident(id_col)} = ? LIMIT 1"
-    let found: Option<ApiKeyRow> = api_key_raw_query_one(statement, [bind])?
+    let found: Option<ApiKeyRow> = api_key_find_by_id_db(config.clone(), id)?
     match found.clone() {
         .Some(row) => if sec_enabled {
             let row_cfg: ApiKeyConfiguration = api_key_row_config(config, row.config_id.clone())
@@ -950,7 +957,8 @@ pub fn api_key_list_by_reference(
     sort_direction: str,
 ) -> Vec<ApiKeyRow> needs { sql.Db, std.sys.Clock, SecondaryStorage } fails { AuthError } {
     let sec_enabled: bool = api_key_any_secondary(config.clone())
-    if sec_enabled {
+    let all_secondary: bool = api_key_all_secondary(config.clone())
+    if all_secondary {
         match api_key_secondary_list_by_ref(reference_id.clone())? {
             .Some(cached) => return api_key_sort_rows(cached, sort_by, sort_direction),
             .None => (),
@@ -990,14 +998,52 @@ pub fn api_key_list_by_reference(
         .Ok(r) => r,
         .Err(_) => fail api_key_storage_error(),
     }
-    if sec_enabled && rows.len() > 0u64 {
+    if all_secondary && rows.len() > 0u64 {
+        let cached_rows: Vec<ApiKeyRow> = Vec.new<ApiKeyRow>()
         for r in rows.clone() {
             let r_cfg: ApiKeyConfiguration = api_key_row_config(config.clone(), r.config_id.clone())
             if (r_cfg.storage is ApiKeyStorageMode.SecondaryStorage) && r_cfg.fallback_to_database {
-                api_key_secondary_put(r, false, false)?
+                api_key_secondary_put(r.clone(), false, false)?
+                cached_rows.push(r.clone())
             }
         }
-        api_key_secondary_cache_ref_list(reference_id, rows.view_of())?
+        if cached_rows.len() > 0u64 {
+            api_key_secondary_cache_ref_list(reference_id, cached_rows.view_of())?
+        }
+        return rows
+    }
+    if sec_enabled && !all_secondary {
+        // Mixed storage (some configs Database, some SecondaryStorage): merge
+        // secondary-only keys with DB rows so neither storage backend drops keys.
+        let mut_merged: Vec<ApiKeyRow> = rows.clone()
+        let sec_rows: Vec<ApiKeyRow> =
+            api_key_secondary_list_by_ref(reference_id.clone())? ?? Vec.new<ApiKeyRow>()
+        for sr in sec_rows {
+            let mut_present: bool = false
+            for existing in mut_merged.clone() {
+                if existing.id == sr.id {
+                    mut_present = true
+                    break
+                }
+            }
+            if !mut_present {
+                mut_merged.push(sr.clone())
+            }
+        }
+        let sec_cached: Vec<ApiKeyRow> = Vec.new<ApiKeyRow>()
+        for r in mut_merged.clone() {
+            let r_cfg: ApiKeyConfiguration = api_key_row_config(config.clone(), r.config_id.clone())
+            if r_cfg.storage is ApiKeyStorageMode.SecondaryStorage {
+                if r_cfg.fallback_to_database {
+                    api_key_secondary_put(r.clone(), false, false)?
+                }
+                sec_cached.push(r.clone())
+            }
+        }
+        if sec_cached.len() > 0u64 {
+            api_key_secondary_cache_ref_list(reference_id, sec_cached.view_of())?
+        }
+        return api_key_sort_rows(mut_merged, sort_by, sort_direction)
     }
     rows
 }
@@ -1659,7 +1705,7 @@ pub fn api_key_evaluate_rate_limit(
     };
     if count >= max {
         let diff: i64 = time_window - since;
-        let try_again: i64 = if diff < 1i64 { 1i64 } else { diff };
+        let try_again: i64 = if diff < 0i64 { 0i64 } else { diff };
         return .Deny {
             message: api_key_code_message("RATE_LIMIT_EXCEEDED".clone()),
             try_again_in: try_again,
@@ -1826,7 +1872,7 @@ priv fn api_key_claim_usage(
                             },
                             .None => {
                                 let fresh_opt: Option<ApiKeyRow> =
-                                    api_key_find_by_id(config.clone(), row.id.clone())?
+                                    api_key_find_by_id_db(config.clone(), row.id.clone())?
                                 match fresh_opt {
                                     .Some(fresh) => mut_working = fresh,
                                     .None => return .Err {
@@ -1853,7 +1899,7 @@ priv fn api_key_claim_usage(
                             },
                             .None => {
                                 let fresh_opt: Option<ApiKeyRow> =
-                                    api_key_find_by_id(config.clone(), row.id.clone())?
+                                    api_key_find_by_id_db(config.clone(), row.id.clone())?
                                 match fresh_opt {
                                     .Some(fresh) => mut_working = fresh,
                                     .None => return .Err {
@@ -1884,7 +1930,7 @@ priv fn api_key_claim_usage(
                             },
                             .None => {
                                 let fresh_opt: Option<ApiKeyRow> =
-                                    api_key_find_by_id(config.clone(), row.id.clone())?
+                                    api_key_find_by_id_db(config.clone(), row.id.clone())?
                                 match fresh_opt {
                                     .Some(fresh) => mut_working = fresh,
                                     .None => return .Err {

@@ -4,7 +4,7 @@ namespace bloody_auth
 // v1.7.31 `packages/api-key/src/adapter.ts`:
 //   - `api-key:<hashedKey>`
 //   - `api-key:by-id:<id>`
-//   - `api-key:by-ref:<referenceId>` (JSON array of ApiKey records)
+//   - `api-key:by-ref:<referenceId>` (JSON array of ApiKey IDs; legacy record arrays still decoded)
 // Supports pure secondary-storage mode (`storage: "secondary-storage"`),
 // dual write-through + read-through cache (`fallbackToDatabase: true`), and
 // deferred usage writes (`deferUpdates: true`).
@@ -34,6 +34,21 @@ pub fn api_key_any_secondary(config: Config) -> bool needs { SecondaryStorage } 
         }
     }
     false
+}
+
+pub fn api_key_all_secondary(config: Config) -> bool needs { SecondaryStorage } {
+    if !config.features.api_key || !secondary_storage_active(config.clone()) {
+        return false
+    }
+    if config.api_key.configurations.is_empty() {
+        return false
+    }
+    for cfg in config.api_key.configurations.clone() {
+        if !(cfg.storage is ApiKeyStorageMode.SecondaryStorage) {
+            return false
+        }
+    }
+    true
 }
 
 pub fn api_key_row_config(config: Config, config_id: str) -> ApiKeyConfiguration {
@@ -307,13 +322,103 @@ pub fn api_key_secondary_find_by_id(
     }
 }
 
+priv fn api_key_secondary_serialize_id_list(ids: [str]) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(json_quote(ids[i].clone()))
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn api_key_secondary_get_ref_ids(
+    reference_id: str,
+) -> Option<Vec<str>> needs { SecondaryStorage } fails { AuthError } {
+    let raw: Option<str> = api_key_sec_get(api_key_sec_key_by_ref(reference_id))?
+    let text: str = match raw {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let parsed: std.json.Value = match api_key_parse_json(text) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match parsed {
+        .List { items } => {
+            let ids: Vec<str> = Vec.with_capacity<str>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value: key_id } => {
+                        if !key_id.is_empty() {
+                            ids.push(key_id)
+                        }
+                    },
+                    other => match api_key_secondary_from_json_value(other) {
+                        .Some(row) => if !row.id.is_empty() {
+                            ids.push(row.id)
+                        },
+                        .None => (),
+                    },
+                }
+                i += 1u64
+            }
+            Option.Some(ids)
+        },
+        _ => Option.None,
+    }
+}
+
 pub fn api_key_secondary_list_by_ref(
     reference_id: str,
 ) -> Option<Vec<ApiKeyRow>> needs { SecondaryStorage } fails { AuthError } {
     let raw: Option<str> = api_key_sec_get(api_key_sec_key_by_ref(reference_id))?
-    match raw {
-        .Some(text) => api_key_secondary_deserialize_list(text),
-        .None => Option.None,
+    let text: str = match raw {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let parsed: std.json.Value = match api_key_parse_json(text) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match parsed {
+        .List { items } => {
+            // Upstream adapter.ts:749 only serves from cache when `keyIds.length > 0`
+            // so empty/evicted ref-lists still fall back to DB when `fallbackToDatabase` is on.
+            if items.len() == 0u64 {
+                return Option.None
+            }
+            let out: Vec<ApiKeyRow> = Vec.with_capacity<ApiKeyRow>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .Str { value: key_id } => {
+                        // Upstream wire format: array of key IDs; dereference via
+                        // `api-key:by-id:<id>` so TTL-evicted keys drop out automatically.
+                        match api_key_secondary_find_by_id(key_id)? {
+                            .Some(row) => out.push(row),
+                            .None => (),
+                        }
+                    },
+                    other => match api_key_secondary_from_json_value(other) {
+                        .Some(row) => out.push(row),
+                        .None => (),
+                    },
+                }
+                i += 1u64
+            }
+            if out.is_empty() {
+                Option.None
+            } else {
+                Option.Some(out)
+            }
+        },
+        _ => Option.None,
     }
 }
 
@@ -321,9 +426,15 @@ pub fn api_key_secondary_cache_ref_list(
     reference_id: str,
     rows: [ApiKeyRow],
 ) -> () needs { SecondaryStorage } fails { AuthError } {
+    let ids: Vec<str> = Vec.with_capacity<str>(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        ids.push(rows[i].id.clone())
+        i += 1u64
+    }
     api_key_sec_set(
         api_key_sec_key_by_ref(reference_id),
-        api_key_secondary_serialize_list(rows),
+        api_key_secondary_serialize_id_list(ids.view_of()),
         Option.None,
     )?
 }
@@ -340,26 +451,34 @@ pub fn api_key_secondary_put(
     if invalidate_ref_list {
         api_key_sec_delete(api_key_sec_key_by_ref(row.reference_id.clone()))?
     } else if update_ref_list {
-        let existing: Vec<ApiKeyRow> =
-            api_key_secondary_list_by_ref(row.reference_id.clone())? ?? Vec.new<ApiKeyRow>()
-        let updated: Vec<ApiKeyRow> = Vec.with_capacity<ApiKeyRow>(existing.len() + 1u64)
-        let mut_replaced: bool = false
-        for item in existing {
-            if item.id == row.id {
-                updated.push(row.clone())
-                mut_replaced = true
+        // O(1) single GET on `by-ref`: never fan out N+1 `by-id` reads on updates/claims.
+        let existing_ids: Vec<str> =
+            api_key_secondary_get_ref_ids(row.reference_id.clone())? ?? Vec.new<str>()
+        let ids: Vec<str> = Vec.with_capacity<str>(existing_ids.len() + 1u64)
+        let mut_seen: bool = false
+        let mut_had_dups: bool = false
+        for existing_id in existing_ids {
+            if existing_id == row.id {
+                if !mut_seen {
+                    ids.push(row.id.clone())
+                    mut_seen = true
+                } else {
+                    mut_had_dups = true
+                }
             } else {
-                updated.push(item.clone())
+                ids.push(existing_id.clone())
             }
         }
-        if !mut_replaced {
-            updated.push(row.clone())
+        if !mut_seen {
+            ids.push(row.id.clone())
         }
-        api_key_sec_set(
-            api_key_sec_key_by_ref(row.reference_id.clone()),
-            api_key_secondary_serialize_list(updated.view_of()),
-            Option.None,
-        )?
+        if !mut_seen || mut_had_dups {
+            api_key_sec_set(
+                api_key_sec_key_by_ref(row.reference_id.clone()),
+                api_key_secondary_serialize_id_list(ids.view_of()),
+                Option.None,
+            )?
+        }
     }
 }
 
@@ -373,20 +492,20 @@ pub fn api_key_secondary_delete(
     if invalidate_ref_list {
         api_key_sec_delete(api_key_sec_key_by_ref(row.reference_id.clone()))?
     } else if update_ref_list {
-        match api_key_secondary_list_by_ref(row.reference_id.clone())? {
-            .Some(existing) => {
-                let remaining: Vec<ApiKeyRow> = Vec.new<ApiKeyRow>()
-                for item in existing {
-                    if item.id != row.id {
-                        remaining.push(item.clone())
+        match api_key_secondary_get_ref_ids(row.reference_id.clone())? {
+            .Some(existing_ids) => {
+                let remaining_ids: Vec<str> = Vec.new<str>()
+                for item_id in existing_ids {
+                    if item_id != row.id {
+                        remaining_ids.push(item_id.clone())
                     }
                 }
-                if remaining.is_empty() {
+                if remaining_ids.is_empty() {
                     api_key_sec_delete(api_key_sec_key_by_ref(row.reference_id.clone()))?
                 } else {
                     api_key_sec_set(
                         api_key_sec_key_by_ref(row.reference_id.clone()),
-                        api_key_secondary_serialize_list(remaining.view_of()),
+                        api_key_secondary_serialize_id_list(remaining_ids.view_of()),
                         Option.None,
                     )?
                 }
@@ -543,50 +662,61 @@ pub fn api_key_secondary_claim_usage(
         .None => (),
     }
 
-    // 2. Rate-limit check + increment.
-    let rl_enabled: bool = mut_working.rate_limit_enabled ?? configuration.rate_limit_enabled
-    if rl_enabled {
-        let window_ms: i64 = mut_working.rate_limit_time_window ?? configuration.rate_limit_time_window.to_i64()
-        let max_reqs: i64 = mut_working.rate_limit_max ?? configuration.rate_limit_max_requests.to_i64()
-        let current_count: i64 = mut_working.request_count ?? 0i64
-        match mut_working.last_request.clone() {
-            .None => {
-                mut_working = ApiKeyRow {
-                    request_count: Option.Some(1i64),
-                    last_request: Option.Some(now_iso.clone()),
-                    ..mut_working
-                }
-            },
-            .Some(last_text) => {
-                let last_ms: i64 = api_key_timestamp_ms(last_text) ?? 0i64
-                if now_ms - last_ms >= window_ms {
-                    mut_working = ApiKeyRow {
-                        request_count: Option.Some(1i64),
-                        last_request: Option.Some(now_iso.clone()),
-                        ..mut_working
-                    }
-                } else if current_count >= max_reqs {
-                    let retry_ms: i64 = window_ms - (now_ms - last_ms)
-                    let retry_val: i64 = if retry_ms > 0i64 { retry_ms } else { 1i64 }
-                    return .Err {
-                        status: 429u16,
-                        code: "RATE_LIMITED".clone(),
-                        message: api_key_code_message("RATE_LIMITED".clone()),
-                        try_again_in: Option.Some(retry_val),
-                    }
-                } else {
-                    mut_working = ApiKeyRow {
-                        request_count: Option.Some(current_count + 1i64),
-                        last_request: Option.Some(now_iso.clone()),
-                        ..mut_working
-                    }
-                }
-            },
-        }
-    } else {
+    // 2. Rate-limit check + increment (exact parity with DB & upstream rate-limit.ts):
+    //    - global `rate_limit_enabled == false` always disables rate limiting
+    //    - per-key `rate_limit_enabled == Some(false)` disables rate limiting
+    //    - null per-key `rate_limit_time_window` or `rate_limit_max` skips without updating lastRequest
+    //    - reset uses strict `elapsed > window_ms`
+    let key_disabled: bool = match mut_working.rate_limit_enabled {
+        .Some(false) => true,
+        _ => false,
+    }
+    if !configuration.rate_limit_enabled || key_disabled {
         mut_working = ApiKeyRow {
             last_request: Option.Some(now_iso.clone()),
             ..mut_working
+        }
+    } else {
+        match (mut_working.rate_limit_time_window, mut_working.rate_limit_max) {
+            (.Some(window_ms), .Some(max_reqs)) => {
+                let current_count: i64 = mut_working.request_count ?? 0i64
+                match mut_working.last_request.clone() {
+                    .None => {
+                        mut_working = ApiKeyRow {
+                            request_count: Option.Some(1i64),
+                            last_request: Option.Some(now_iso.clone()),
+                            ..mut_working
+                        }
+                    },
+                    .Some(last_text) => {
+                        let last_ms: i64 = api_key_timestamp_ms(last_text) ?? 0i64
+                        let elapsed: i64 = now_ms - last_ms
+                        if elapsed > window_ms {
+                            mut_working = ApiKeyRow {
+                                request_count: Option.Some(1i64),
+                                last_request: Option.Some(now_iso.clone()),
+                                ..mut_working
+                            }
+                        } else if current_count >= max_reqs {
+                            let retry_ms: i64 = window_ms - elapsed
+                            let retry_val: i64 = if retry_ms > 0i64 { retry_ms } else { 0i64 }
+                            return .Err {
+                                status: 429u16,
+                                code: "RATE_LIMITED".clone(),
+                                message: api_key_code_message("RATE_LIMITED".clone()),
+                                try_again_in: Option.Some(retry_val),
+                            }
+                        } else {
+                            mut_working = ApiKeyRow {
+                                request_count: Option.Some(current_count + 1i64),
+                                last_request: Option.Some(now_iso.clone()),
+                                ..mut_working
+                            }
+                        }
+                    },
+                }
+            },
+            _ => (),
         }
     }
 

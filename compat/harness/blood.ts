@@ -172,6 +172,7 @@ type HostPolicyOptions = {
   disableIpTracking: boolean;
   disableOriginCheck: boolean;
   disableCsrfCheck: boolean;
+  disableCsrfCheckExplicit: boolean;
   trustedProxyHeaders: boolean;
   appName: string;
   disabledPaths: string[];
@@ -224,6 +225,7 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
     disableIpTracking: false,
     disableOriginCheck: false,
     disableCsrfCheck: false,
+    disableCsrfCheckExplicit: false,
     trustedProxyHeaders: false,
     appName: "Better Auth",
     disabledPaths: [],
@@ -503,6 +505,7 @@ function hostPolicyOptions(profile: Profile): HostPolicyOptions {
         throw new Error("options.advanced.disableCSRFCheck must be a boolean");
       }
       result.disableCsrfCheck = advanced.disableCSRFCheck;
+      result.disableCsrfCheckExplicit = true;
     }
     if (advanced.trustedProxyHeaders !== undefined) {
       if (typeof advanced.trustedProxyHeaders !== "boolean") {
@@ -3862,7 +3865,9 @@ function hostConfigToml(
     `ipv6_subnet = ${policy.ipv6Subnet}`,
     `disable_ip_tracking = ${policy.disableIpTracking ? "true" : "false"}`,
     `disable_origin_check = ${policy.disableOriginCheck ? "true" : "false"}`,
-    `disable_csrf_check = ${policy.disableCsrfCheck ? "true" : "false"}`,
+    ...(policy.disableCsrfCheckExplicit
+      ? [`disable_csrf_check = ${policy.disableCsrfCheck ? "true" : "false"}`]
+      : []),
     `app_name = ${tomlString(policy.appName)}`,
     `disabled_paths = ${JSON.stringify(policy.disabledPaths)}`,
     `skip_trailing_slashes = ${policy.skipTrailingSlashes ? "true" : "false"}`,

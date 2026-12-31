@@ -3,6 +3,18 @@ namespace bloody_auth
 const NO_TRUSTED_IP_KEY: str = "no-trusted-ip"
 const MEMORY_STORE_MAX_ENTRIES: u64 = 100_000u64
 const MAX_DATABASE_LIMIT_ATTEMPTS: u64 = 128u64
+// 100 years in seconds: bounds window_ms <= 3.1536e12 so signed i64 window
+// arithmetic (now_ms + window_ms, now_ms - window_ms) can NEVER overflow.
+const MAX_RATE_LIMIT_WINDOW_SECONDS: u64 = 3_153_600_000u64
+
+priv fn rate_limit_window_ms(window_seconds: u64) -> i64 {
+    let clamped: u64 = if window_seconds > MAX_RATE_LIMIT_WINDOW_SECONDS {
+        MAX_RATE_LIMIT_WINDOW_SECONDS
+    } else {
+        window_seconds
+    }
+    (clamped * 1000u64).to_i64()
+}
 
 /// One in-process rolling-window counter. The layer holds a mutex-protected
 /// vector so read-decide-write is atomic for concurrent requests in one host.
@@ -66,9 +78,7 @@ priv fn rate_limit_memory_consume(
                 i += 1u64
             }
 
-            let window_ms: i64 = std.u64
-                .saturating_mul(window_seconds, 1000u64)
-                .to_i64()
+            let window_ms: i64 = rate_limit_window_ms(window_seconds)
             let next_count: u64 = 1u64
             let next_last: i64 = now_ms
             let allowed: bool = true
@@ -457,6 +467,15 @@ priv fn parse_cidr(value: str) -> Option<IpNetwork> {
         .Some(at) => value[0u64..at].clone(),
         .None => value.clone(),
     }
+    let mut_mapped_v4: bool = false
+    match ipv6_bytes(address_text.clone()) {
+        .Some(v6) => {
+            if is_mapped_v4(v6) {
+                mut_mapped_v4 = true
+            }
+        },
+        .None => (),
+    }
     let bytes: Option<Vec<u8>> = ip_to_bytes(address_text)
     let actual: Vec<u8> = match bytes {
         .Some(v) => v,
@@ -485,7 +504,13 @@ priv fn parse_cidr(value: str) -> Option<IpNetwork> {
             }
             match prefix {
                 .Some(value_bits) => {
-                    if value_bits <= max_bits {
+                    if mut_mapped_v4 {
+                        if value_bits >= 96u64 && value_bits <= 128u64 {
+                            .Some(IpNetwork { bytes: actual, prefix: value_bits - 96u64 })
+                        } else {
+                            .None
+                        }
+                    } else if value_bits <= max_bits {
                         .Some(IpNetwork { bytes: actual, prefix: value_bits })
                     } else {
                         .None
@@ -639,7 +664,7 @@ pub fn resolve_ip(call: Call) -> Option<str> {
         return .None
     }
     if !call.remote_addr.is_empty() {
-        return .Some(call.remote_addr.clone())
+        return .Some(normalize_ip(call.remote_addr.clone(), policy.ipv6_subnet))
     }
     let i: u64 = 0u64
     while i < policy.ip_address_headers.len() && i < call.ip_header_values.len() {
@@ -674,7 +699,14 @@ pub fn resolve_ip(call: Call) -> Option<str> {
             .None => {},
         }
     }
-    policy.ip_fallback.clone()
+    match policy.ip_fallback.clone() {
+        .Some(fb) => if ip_to_bytes(fb.clone()) is .Some(_) {
+            .Some(normalize_ip(fb, policy.ipv6_subnet))
+        } else {
+            .Some(fb)
+        },
+        .None => .None,
+    }
 }
 
 /// Better Auth's rate-limit key encoding: normalized IP, `|`, normalized path.
@@ -687,72 +719,11 @@ pub fn create_rate_limit_key(ip: Option<str>, path: str) -> str {
 }
 
 /// Wildcard match used by trusted-origin patterns and rate-limit custom
-/// rules. `*` and `?` stay within a path segment; `**` crosses `/`.
+/// rules. Delegates to the ReDoS-safe Thompson NFA implementing upstream
+/// Better Auth `wildcard.ts` semantics (`*`/`?` within segment, `\` escape &
+/// separator, standalone `**` multi-segment).
 pub fn wildcard_match(pattern: str, sample: str) -> bool {
-    let tokens: Vec<str> = Vec.new<str>()
-    let i: u64 = 0u64
-    while i < pattern.len {
-        let b: u8 = pattern.byte(i)
-        if b == 42u8 && i + 1u64 < pattern.len && pattern.byte(i + 1u64) == 42u8 {
-            tokens.push("**".clone())
-            i += 2u64
-        } else if b == 42u8 {
-            tokens.push("*".clone())
-            i += 1u64
-        } else if b == 63u8 {
-            tokens.push("?".clone())
-            i += 1u64
-        } else {
-            tokens.push(pattern[i..i + 1u64].clone())
-            i += 1u64
-        }
-    }
-    let cols: u64 = sample.len + 1u64
-    let rows: u64 = tokens.len() + 1u64
-    let table: Vec<Vec<bool>> = Vec.with_capacity<Vec<bool>>(rows)
-    let r: u64 = 0u64
-    while r < rows {
-        let row: Vec<bool> = Vec.with_capacity<bool>(cols)
-        let c: u64 = 0u64
-        while c < cols {
-            row.push(false)
-            c += 1u64
-        }
-        table.push(row)
-        r += 1u64
-    }
-    table[0u64][0u64] = true
-    let ti: u64 = 0u64
-    while ti < tokens.len() {
-        let token: str = tokens[ti].clone()
-        let si: u64 = 0u64
-        while si <= sample.len {
-            if table[ti][si] {
-                if token == "**" {
-                    table[ti + 1u64][si] = true
-                    if si < sample.len {
-                        table[ti][si + 1u64] = true
-                    }
-                } else if token == "*" {
-                    table[ti + 1u64][si] = true
-                    if si < sample.len && sample.byte(si) != 47u8 {
-                        table[ti][si + 1u64] = true
-                    }
-                } else if token == "?" {
-                    if si < sample.len && sample.byte(si) != 47u8 {
-                        table[ti + 1u64][si + 1u64] = true
-                    }
-                } else if si < sample.len
-                    && sample.byte(si) == token.byte(0u64)
-                {
-                    table[ti + 1u64][si + 1u64] = true
-                }
-            }
-            si += 1u64
-        }
-        ti += 1u64
-    }
-    table[tokens.len()][sample.len]
+    captcha_wildcard_match(pattern, sample)
 }
 
 priv fn special_rule(path: str) -> Option<(u64, u64)> {
@@ -774,8 +745,40 @@ priv fn special_rule(path: str) -> Option<(u64, u64)> {
     .None
 }
 
+priv fn plugin_path_rate_limit_rule(config: Config, path: str) -> Option<(u64, u64)> {
+    if config.features.two_factor && config.two_factor.enabled && path.starts_with("/two-factor/") {
+        return .Some((10u64, 3u64))
+    }
+    if config.features.phone_number && config.phone_number.enabled && path.starts_with("/phone-number") {
+        return .Some((60u64, 10u64))
+    }
+    if config.features.device_authorization && config.device_authorization.enabled && path == "/device" {
+        let win: u64 = if config.device_authorization.expires_in_ms >= 1000i64 {
+            (config.device_authorization.expires_in_ms / 1000i64).to_u64()
+        } else {
+            1800u64
+        }
+        return .Some((win, 5u64))
+    }
+    if config.features.magic_link && config.magic_link.enabled
+        && (path.starts_with("/sign-in/magic-link") || path.starts_with("/magic-link/verify"))
+    {
+        return .Some((60u64, 5u64))
+    }
+    if config.features.email_otp && config.email_otp.enabled
+        && (path == "/email-otp/send-verification-otp"
+            || path == "/email-otp/request-password-reset"
+            || path == "/email-otp/verify-email"
+            || path == "/sign-in/email-otp"
+            || path == "/email-otp/reset-password")
+    {
+        return .Some((60u64, 3u64))
+    }
+    .None
+}
+
 priv fn pattern_matches(pattern: str, path: str) -> bool {
-    if pattern.contains("*") || pattern.contains("?") {
+    if pattern.contains("*") {
         wildcard_match(pattern, path)
     } else {
         pattern == path
@@ -790,6 +793,13 @@ pub fn resolve_rate_limit_rule(call: Call) -> Option<(u64, u64)> {
     let window_seconds: u64 = policy.rate_limit_window_seconds
     let max_requests: u64 = policy.rate_limit_max_requests
     match special_rule(path.clone()) {
+        .Some(rule) => {
+            window_seconds = rule.0
+            max_requests = rule.1
+        },
+        .None => {},
+    }
+    match plugin_path_rate_limit_rule(call.config.clone(), path.clone()) {
         .Some(rule) => {
             window_seconds = rule.0
             max_requests = rule.1
@@ -822,12 +832,23 @@ pub fn resolve_rate_limit_rule(call: Call) -> Option<(u64, u64)> {
 
 priv fn longest_window_seconds(call: Call) -> u64 {
     let policy: RequestPolicy = call.request_policy
+    let config: Config = call.config.clone()
     let longest: u64 = policy.rate_limit_window_seconds
     if longest < 10u64 {
         longest = 10u64
     }
     if longest < 60u64 {
         longest = 60u64
+    }
+    if config.features.device_authorization && config.device_authorization.enabled {
+        let dev_win: u64 = if config.device_authorization.expires_in_ms >= 1000i64 {
+            (config.device_authorization.expires_in_ms / 1000i64).to_u64()
+        } else {
+            1800u64
+        }
+        if dev_win > longest {
+            longest = dev_win
+        }
     }
     for rule in policy.rate_limit_rules {
         if rule.enabled && rule.window_seconds > longest {
@@ -921,8 +942,7 @@ priv fn prune_rate_limit_rows(
 ) needs { sql.Db } {
     let table: str = qualified_table(config.clone(), "rateLimit".clone())
     let last_col: str = rate_limit_column(config.clone(), "lastRequest".clone())
-    let cutoff: i64 = now_ms
-        - std.u64.saturating_mul(longest_window, 1000u64).to_i64()
+    let cutoff: i64 = now_ms - rate_limit_window_ms(longest_window)
     let _ = try {
         sql.exec(
             "DELETE FROM ${table} WHERE ${quote_ident(last_col)} < ?",
@@ -945,9 +965,7 @@ priv fn consume_database_limit(
     let key_col: str = rate_limit_column(config.clone(), "key".clone())
     let count_col: str = rate_limit_column(config.clone(), "count".clone())
     let last_col: str = rate_limit_column(config.clone(), "lastRequest".clone())
-    let window_ms: i64 = std.u64
-        .saturating_mul(window_seconds, 1000u64)
-        .to_i64()
+    let window_ms: i64 = rate_limit_window_ms(window_seconds)
     let longest: u64 = longest_window_seconds(call)
     let attempts: u64 = 0u64
     loop {

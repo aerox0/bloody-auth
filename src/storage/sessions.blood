@@ -811,7 +811,7 @@ pub fn refresh_session_by_token_with_config(
         .None => "token".clone(),
     }
     let ts_param: str = sql_ts_param()
-    let mut_statement: str = "UPDATE ${table} SET ${quote_ident(expires_col)} = ?, ${quote_ident(updated_col)} = ? WHERE ${quote_ident(token_col)} = ? AND ${quote_ident(expires_col)} > ${ts_param}"
+    let mut_statement: str = "UPDATE ${table} SET ${quote_ident(expires_col)} = ?, ${quote_ident(updated_col)} = ? WHERE ${quote_ident(token_col)} = ? AND ${quote_ident(expires_col)} >= ${ts_param}"
     let mut_params: Vec<sql.Val> = Vec.new<sql.Val>()
     mut_params.push(sql.text(new_expires_at.clone()))
     mut_params.push(sql.text(updated_at.clone()))
@@ -844,7 +844,7 @@ pub fn refresh_session_by_token_with_config(
                     "id".clone(),
                     current.user_id.clone(),
                 )?
-                mut_statement = "${mut_statement} AND NOT EXISTS (SELECT 1 FROM ${user_table} AS admin_ban_user WHERE admin_ban_user.${quote_ident(user_id_col.clone())} = ? AND admin_ban_user.${quote_ident(banned_col.clone())} = ? AND (admin_ban_user.${quote_ident(ban_expires_col.clone())} IS NULL OR admin_ban_user.${quote_ident(ban_expires_col.clone())} > ${ts_param}))"
+                mut_statement = "${mut_statement} AND NOT EXISTS (SELECT 1 FROM ${user_table} AS admin_ban_user WHERE admin_ban_user.${quote_ident(user_id_col.clone())} = ? AND admin_ban_user.${quote_ident(banned_col.clone())} = ? AND (admin_ban_user.${quote_ident(ban_expires_col.clone())} IS NULL OR admin_ban_user.${quote_ident(ban_expires_col.clone())} >= ${ts_param}))"
                 mut_params.push(user_id_bind)
                 mut_params.push(sql.bool(true))
                 mut_params.push(sql.text(now.clone()))
@@ -1124,7 +1124,9 @@ pub fn list_sessions_by_user_with_config(
     only_active: bool,
     now_text: str,
 ) -> Vec<Session> needs { sql.Db, SecondaryStorage } fails { AuthError } {
-    if secondary_storage_active(config.clone()) {
+    let db_fallback_enabled: bool = config.secondary_storage.store_session_in_database
+        && !config.secondary_storage.preserve_session_in_database
+    if secondary_storage_active(config.clone()) && !db_fallback_enabled {
         let now_ms: i64 = match session_timestamp_ms(now_text.clone()) {
             .Some(v) => v,
             .None => 0i64,
@@ -1153,13 +1155,17 @@ pub fn list_sessions_by_user_with_config(
         config.default_find_many_limit
     }
     let ts_param: str = sql_ts_param()
-    let statement: str = if only_active {
+    // Upstream internal-adapter.ts:452 always filters `expiresAt > now` in
+    // DB-fallback mode (`storeSessionInDatabase && !preserveSessionInDatabase`).
+    let filter_active: bool = only_active
+        || (secondary_storage_active(config.clone()) && db_fallback_enabled && !now_text.is_empty())
+    let statement: str = if filter_active {
         "SELECT ${columns} FROM ${table} WHERE ${quote_ident(user_col)} = ? AND ${quote_ident(expires_col)} > ${ts_param} LIMIT ${effective_limit}"
     } else {
         "SELECT ${columns} FROM ${table} WHERE ${quote_ident(user_col)} = ? LIMIT ${effective_limit}"
     }
     let result: Result<Vec<Session>, sql.Error> = try {
-        if only_active {
+        if filter_active {
             Result.Ok(sql.query_as<Session>(
                 statement,
                 [user_bind, sql.text(now_text.clone())],

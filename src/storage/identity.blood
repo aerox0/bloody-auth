@@ -579,6 +579,7 @@ pub fn insert_user_record_with_config(
     }
     let user_for_insert: User = User {
         id: insert_user_id,
+        email: credential_unicode_lower(user.email.clone()),
         ..user.clone()
     }
     let user_core: str = user_core_json(user_for_insert.clone())
@@ -805,7 +806,7 @@ pub fn create_anonymous_user_with_config(
                         .None => "".clone(),
                     },
                     name: user.name.clone(),
-                    email: credential_ascii_lower(user.email.clone()),
+                    email: credential_unicode_lower(user.email.clone()),
                     email_verified: false,
                     image: user.image.clone(),
                     created_at: created_at.clone(),
@@ -1319,14 +1320,24 @@ pub fn find_user_by_email_with_config(
         .Some(value) => value,
         .None => "email".clone(),
     }
+    let lookup_email: str = credential_unicode_lower(email.clone())
     let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(email_col)} = ? LIMIT 1"
     let user_result: Result<Option<User>, sql.Error> = try {
-        Result.Ok(sql_cached_query_opt<User>(statement, [sql.text(email.clone())])?)
+        Result.Ok(sql_cached_query_opt<User>(statement, [sql.text(lookup_email.clone())])?)
     } catch {
         err => Result.Err(err),
     }
     match user_result {
-        .Ok(.Some(value)) => Option.Some(value),
+        .Ok(.Some(value)) => {
+            // Post-query Unicode + Latin NFC equality guard against accent-insensitive
+            // DB collations (mirrors upstream internal-adapter.ts findUserByEmail).
+            let got_lower: str = credential_unicode_lower(value.email.clone())
+            if got_lower == lookup_email {
+                Option.Some(value)
+            } else {
+                Option.None
+            }
+        },
         .Ok(.None) => Option.None,
         .Err(err) => fail storage_error_for(err, .Identity),
     }
@@ -1456,7 +1467,7 @@ priv fn prepared_user_update_json(update_json: str, now_text: str) -> Result<str
                     if key == "email" {
                         match values[i].clone() {
                             .Str { value: text } => if !text.is_empty() {
-                                rendered = json_quote(credential_ascii_lower(text))
+                                rendered = json_quote(credential_unicode_lower(text))
                             },
                             _ => (),
                         }
@@ -1575,7 +1586,7 @@ pub fn update_user_by_email_with_config(
         fail invalid_identity()
     }
     let mut_prepared_update: str = if config.features.username && config.username.enabled {
-        match find_user_by_email_with_config(config.clone(), credential_ascii_lower(email.clone()))? {
+        match find_user_by_email_with_config(config.clone(), credential_unicode_lower(email.clone()))? {
             .Some(existing) => username_update_fields(
                 config.clone(),
                 existing.id.clone(),
@@ -1597,7 +1608,7 @@ pub fn update_user_by_email_with_config(
         config.clone(),
         "user".clone(),
         "email".clone(),
-        credential_ascii_lower(email),
+        credential_unicode_lower(email),
     )?
     update_user_matching(config, "email".clone(), email_bind, prepared_update)?
 }
@@ -1837,9 +1848,9 @@ pub fn find_account_by_key_with_config(
         .Some(value) => value,
         .None => "id".clone(),
     }
-    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(provider_col)} = ? AND ${quote_ident(account_id_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC LIMIT 1"
-    let result: Result<Option<Account>, sql.Error> = try {
-        Result.Ok(sql.query_opt<Account>(
+    let statement: str = "SELECT ${columns} FROM ${table} WHERE ${quote_ident(provider_col)} = ? AND ${quote_ident(account_id_col)} = ? ORDER BY ${quote_ident(created_col)} ASC, ${quote_ident(id_col)} ASC LIMIT 2"
+    let result: Result<Vec<Account>, sql.Error> = try {
+        Result.Ok(sql.query_as<Account>(
             statement,
             [sql.text(provider_id.clone()), sql.text(account_id.clone())],
         )?)
@@ -1847,7 +1858,16 @@ pub fn find_account_by_key_with_config(
         err => Result.Err(err),
     }
     match result {
-        .Ok(value) => value,
+        .Ok(rows) => {
+            if rows.len() == 0u64 {
+                Option.None
+            } else if rows.len() == 1u64 {
+                Option.Some(rows[0u64].clone())
+            } else {
+                // Fail closed on duplicate (providerId, accountId) rows (matches upstream limit:2 throw).
+                fail storage_error()
+            }
+        },
         .Err(err) => fail storage_error_for(err, .Identity),
     }
 }
@@ -2195,7 +2215,7 @@ pub fn create_oauth_identity_with_config(
                         .None => "".clone(),
                     },
                     name: user.name.clone(),
-                    email: credential_ascii_lower(user.email.clone()),
+                    email: credential_unicode_lower(user.email.clone()),
                     email_verified: user.email_verified,
                     image: user.image.clone(),
                     created_at: created_at.clone(),
@@ -2362,6 +2382,12 @@ pub fn delete_user_with_config(
                     match find_user_by_id_with_config(config.clone(), user_id.clone())? {
                         .Some(_) => fail delete_user_failed(),
                         .None => (),
+                    }
+                    // Revoke secondary-storage sessions INSIDE the transaction so a
+                    // transient cache failure rolls back the SQL delete (atomic fail-closed,
+                    // matching upstream internal-adapter.ts:593).
+                    if secondary_storage_active(config.clone()) {
+                        secondary_delete_user_sessions(config.clone(), user_id.clone())?
                     }
                     captured
                 }
