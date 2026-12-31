@@ -959,11 +959,16 @@ pub fn device_authorization_consume_approved(
 /// mismatch, polling interval throttling, expiry deletion, pending/denied
 /// handling, user lookup before the destructive claim and atomic approved-row
 /// consumption.
-pub fn device_authorization_redeem_poll(
+/// Validates device-code ownership, polling throttle, expiry, approval status,
+/// and user existence WITHOUT atomically consuming the row yet. Used by OAuth
+/// device-code grant so `slow_down` / `authorization_pending` / `expired_token`
+/// / `access_denied` run BEFORE resource & DPoP checks, while invalid DPoP
+/// never burns an approved code.
+pub fn device_authorization_check_poll(
     config: Config,
     device_code: str,
     client_id: str,
-) -> Result<(DeviceCodeRow, User), AuthError> needs {
+) -> Result<(DeviceCodeRow, str), AuthError> needs {
     sql.Db,
     std.sys.Clock,
 } {
@@ -1098,6 +1103,15 @@ pub fn device_authorization_redeem_poll(
             ))
         },
     };
+    Result.Ok((record, user_id))
+}
+
+pub fn device_authorization_claim_checked(
+    config: Config,
+    record: DeviceCodeRow,
+    user_id: str,
+    client_id: str,
+) -> Result<(DeviceCodeRow, User), AuthError> needs { sql.Db } {
     let user_result: Result<Option<User>, AuthError> = try {
         Result.Ok(find_user_by_id_with_config(
             config.clone(),
@@ -1132,7 +1146,7 @@ pub fn device_authorization_redeem_poll(
     };
     match claimed {
         .Some(code) => match code.user_id.clone() {
-            .Some(_) => Result.Ok((code, user)),
+            .Some(_) => Result.Ok((code, user.clone())),
             .None => Result.Err(device_error(
                 400u16,
                 "invalid_grant".clone(),
@@ -1145,6 +1159,19 @@ pub fn device_authorization_redeem_poll(
             DEVICE_ERR_INVALID_DEVICE_CODE.clone(),
         )),
     }
+}
+
+pub fn device_authorization_redeem_poll(
+    config: Config,
+    device_code: str,
+    client_id: str,
+) -> Result<(DeviceCodeRow, User), AuthError> needs {
+    sql.Db,
+    std.sys.Clock,
+} {
+    let (record, user_id): (DeviceCodeRow, str) =
+        device_authorization_check_poll(config.clone(), device_code, client_id.clone())?
+    device_authorization_claim_checked(config, record, user_id, client_id)
 }
 
 priv fn device_opt_json(value: Option<str>) -> str {
@@ -1510,12 +1537,6 @@ pub fn device_authorization_code(call: Call) -> Reply needs {
             mut_client_id = Option.Some(client.client_id.clone())
             mut_oauth_client = Option.Some(client.client_id.clone())
             mut_oauth_resources = resources
-        } else {
-            return device_oauth_error_reply(
-                400u16,
-                "invalid_client".clone(),
-                "Invalid client ID".clone(),
-            )
         }
     }
     let client_id: str = match mut_client_id.clone() {
@@ -1528,12 +1549,22 @@ pub fn device_authorization_code(call: Call) -> Reply needs {
             )
         },
     };
-    if !device_client_allowed(config.clone(), client_id.clone()) {
-        return device_oauth_error_reply(
-            400u16,
-            "invalid_client".clone(),
-            "Invalid client ID".clone(),
-        )
+    // Match upstream routes.ts:335-350:
+    // - Authenticated OAuth clients bypass standalone `clients` validation.
+    // - Non-OAuth clients require `clients.contains(client_id)` when `clients` is
+    //   configured, or fail with `400 invalid_client` when OAuth device grant is active.
+    if mut_oauth_client is Option.None {
+        let allowed: bool = match config.device_authorization.clients.clone() {
+            .Some(clients) => clients.contains(client_id.clone()),
+            .None => !oauth_enabled,
+        }
+        if !allowed {
+            return device_oauth_error_reply(
+                400u16,
+                "invalid_client".clone(),
+                "Invalid client ID".clone(),
+            )
+        }
     }
     let effects: Vec<str> = config.device_authorization.on_request_effects.clone()
     if effects.len() > 0u64 {
@@ -1686,15 +1717,30 @@ pub fn device_authorization_token(call: Call) -> Reply needs {
             err => Result.Err(err),
         };
         match found_oauth {
-            .Ok(.Some(row)) => match row.oauth_client_id.clone() {
-                .Some(value) => if !value.is_empty() {
+            .Ok(.Some(row)) => {
+                // Validate client_id ownership BEFORE disclosing that this code belongs
+                // to an OAuth flow (matches upstream routes.ts:711-720).
+                let owner_matches: bool = match row.client_id.clone() {
+                    .Some(owner_client) => owner_client == request.client_id,
+                    .None => true,
+                }
+                if !owner_matches {
                     return device_oauth_error_reply(
                         400u16,
                         "invalid_grant".clone(),
-                        "This device code must be exchanged at the OAuth token endpoint (/oauth2/token).".clone(),
+                        "Client ID mismatch".clone(),
                     )
-                },
-                .None => (),
+                }
+                match row.oauth_client_id.clone() {
+                    .Some(value) => if !value.is_empty() {
+                        return device_oauth_error_reply(
+                            400u16,
+                            "invalid_grant".clone(),
+                            "This device code must be exchanged at the OAuth token endpoint (/oauth2/token).".clone(),
+                        )
+                    },
+                    .None => (),
+                }
             },
             .Ok(.None) => (),
             .Err(_) => return device_oauth_error_reply(

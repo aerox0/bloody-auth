@@ -1,0 +1,1643 @@
+namespace bloody_auth
+
+// ============================================================================
+// Native Blood `pkg/verify` Formal Verification Suite (`bloody-auth`)
+//
+// 1. Exhaustive BFS model checking (`Spec.explore`) + temporal liveness
+//    (`Spec.liveness`) + concrete real-SUT conformance (`Spec.conform`) +
+//    fail-first mutation gate (`verify.breaks`) for:
+//      a) Rolling-window Rate Limiter & BV64 overflow defense (`RateLimitMemory`)
+//      b) Session Lifecycle, Secondary Storage DB-Fallback & `delete_user`
+//         revocation sync (replayed edge-by-edge on real SQLite + SecondaryStorage)
+// 2. ShortLex-shrinking property proofs (`verify.property`) directly over real
+//    `matches_origin_pattern`, `wildcard_match`, `dynamic_is_loopback_host`,
+//    `sign_cookie`/`read_signed`, `normalize_ip`/`parse_cidr`, and
+//    `access_authorize_role`.
+// 3. Antithesis-style `verify.ReachTracker` proof actively exercising every
+//    confirmed Z3 SMT counterexample end-to-end against real `bloody_auth`
+//    functions with zero vacuous passes.
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// Model 1: Rolling-Window Rate Limiter & BV64 Overflow Safety
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct FvRateState {
+    count: u8,         // 0 = absent, 1..=3 = active count (max = 3)
+    half_elapsed: u8,  // 0 = 0ms elapsed, 1 = 5_000ms elapsed (< 10_000ms window)
+    in_window: bool,   // true while elapsed < window
+    last_allowed: bool,
+    last_huge_allowed: bool,
+}
+
+/// Exact 64-bit modular multiplication reinterpreted as signed `i64` without
+/// triggering Blood `--guard` overflow traps (models the un-clamped BV64 bug).
+priv fn fv_bv64_mul_i64(a: u64, b: u64) -> i64 {
+    let lo_mask: u64 = 0xFFFF_FFFFu64
+    let a_lo: u64 = a & lo_mask
+    let a_hi: u64 = a >> 32u64
+    let b_lo: u64 = b & lo_mask
+    let b_hi: u64 = b >> 32u64
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = ((a_hi * b_lo + (p0 >> 32u64)) & lo_mask) + ((a_lo * b_hi) & lo_mask)
+    let prod: u64 = (p0 & lo_mask) | ((p1 & lo_mask) << 32u64)
+    let sign_bit: u64 = 1u64 << 63u64
+    if (prod & sign_bit) != 0u64 {
+        let mag: u64 = (prod ^ 0xFFFF_FFFF_FFFF_FFFFu64) + 1u64
+        -(mag.to_i64())
+    } else {
+        prod.to_i64()
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FvRateAct {
+    HitNormal,         // request inside window (max=3, window=10s)
+    HitHugeWindow,     // request with huge u64 window (BV64 overflow probe, max=1)
+    TickHalfWindow,    // +5s (still inside 10s window)
+    TickExactWindow,   // +10s (exact boundary elapsed == window => resets!)
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FvRatePred {
+    CanBeAllowed,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FvRateLaw {
+    TickExactWindow,
+    HitNormal,
+}
+
+@derive(Copy)
+priv struct FvRateModel {
+    mutant_drop_bv64_clamp: bool,
+}
+
+impl verify.Named<FvRateAct> for FvRateModel {
+    fn action_name(_m: Self, a: FvRateAct) -> str {
+        match a {
+            .HitNormal => "hit_normal",
+            .HitHugeWindow => "hit_huge_window",
+            .TickHalfWindow => "tick_half_window",
+            .TickExactWindow => "tick_exact_window",
+        }
+    }
+}
+
+impl verify.Model<FvRateState, FvRateAct> for FvRateModel {
+    fn init(_m: Self, mut out: Vec<FvRateState>) {
+        out.push(FvRateState {
+            count: 0u8,
+            half_elapsed: 0u8,
+            in_window: false,
+            last_allowed: true,
+            last_huge_allowed: false,
+        })
+    }
+
+    fn actions(_m: Self, s: FvRateState, mut out: Vec<FvRateAct>) {
+        out.push(.HitNormal)
+        out.push(.HitHugeWindow)
+        if s.in_window {
+            out.push(.TickHalfWindow)
+            out.push(.TickExactWindow)
+        }
+    }
+
+    fn step(m: Self, s: FvRateState, a: FvRateAct) -> Option<FvRateState> {
+        match a {
+            .HitNormal => {
+                if s.count == 0u8 || !s.in_window {
+                    .Some(FvRateState {
+                        count: 1u8,
+                        half_elapsed: 0u8,
+                        in_window: true,
+                        last_allowed: true,
+                        last_huge_allowed: false,
+                    })
+                } else if s.count >= 3u8 {
+                    .Some(FvRateState {
+                        count: s.count,
+                        half_elapsed: s.half_elapsed,
+                        in_window: true,
+                        last_allowed: false,
+                        last_huge_allowed: false,
+                    })
+                } else {
+                    .Some(FvRateState {
+                        count: s.count + 1u8,
+                        half_elapsed: 0u8,
+                        in_window: true,
+                        last_allowed: true,
+                        last_huge_allowed: false,
+                    })
+                }
+            },
+            .HitHugeWindow => {
+                // Probe: 2 consecutive hits 1s apart with window_seconds = 17_658_058_625_124_348, max=1.
+                // Both spec and mutant evaluate the exact same elapsed >= win_ms predicate!
+                let huge_win: u64 = 17_658_058_625_124_348u64
+                let win_ms: i64 = if m.mutant_drop_bv64_clamp {
+                    fv_bv64_mul_i64(huge_win, 1000u64)
+                } else {
+                    rate_limit_window_ms(huge_win)
+                }
+                let second_allowed: bool = 1_000i64 >= win_ms
+                .Some(FvRateState {
+                    count: s.count,
+                    half_elapsed: s.half_elapsed,
+                    in_window: s.in_window,
+                    last_allowed: s.last_allowed,
+                    last_huge_allowed: second_allowed,
+                })
+            },
+            .TickHalfWindow => {
+                if !s.in_window {
+                    return .None
+                }
+                if s.half_elapsed >= 1u8 {
+                    // Two consecutive +5s ticks reach elapsed == 10s == window => expires!
+                    .Some(FvRateState {
+                        count: 0u8,
+                        half_elapsed: 0u8,
+                        in_window: false,
+                        last_allowed: s.last_allowed,
+                        last_huge_allowed: false,
+                    })
+                } else {
+                    .Some(FvRateState {
+                        count: s.count,
+                        half_elapsed: 1u8,
+                        in_window: true,
+                        last_allowed: s.last_allowed,
+                        last_huge_allowed: false,
+                    })
+                }
+            },
+            .TickExactWindow => {
+                if !s.in_window {
+                    return .None
+                }
+                .Some(FvRateState {
+                    count: 0u8,
+                    half_elapsed: 0u8,
+                    in_window: false,
+                    last_allowed: s.last_allowed,
+                    last_huge_allowed: false,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: FvRateState, mut broken: Vec<verify.FailureId>) {
+        if s.count > 3u8 {
+            broken.push(verify.FailureId.invariant("rate_limit", .Custom("budget-exceeded")))
+        }
+        if s.last_huge_allowed {
+            broken.push(verify.FailureId.invariant("rate_limit", .Custom("bv64-overflow-bypass")))
+        }
+    }
+}
+
+impl verify.Temporal<FvRateState, FvRateAct, FvRatePred, FvRateLaw> for FvRateModel {
+    fn law(_m: Self, a: FvRateAct) -> Option<FvRateLaw> {
+        match a {
+            .TickExactWindow => .Some(.TickExactWindow),
+            .HitNormal => .Some(.HitNormal),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: FvRateLaw) -> u8 {
+        match law {
+            .TickExactWindow => 0u8,
+            .HitNormal => 1u8,
+        }
+    }
+
+    fn holds(_m: Self, p: FvRatePred, s: FvRateState) -> bool {
+        match p {
+            .CanBeAllowed => s.last_allowed,
+        }
+    }
+
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<FvRatePred>>,
+        mut fair: Vec<verify.Fairness<FvRateLaw>>,
+    ) {
+        // Under weak fairness of window expiration and requests, a rate-limited
+        // client ALWAYS recovers (never permanently locked out).
+        props.push(verify.Property.AlwaysEventually { pred: .CanBeAllowed })
+        fair.push(verify.Fairness.Weak { law: .TickExactWindow })
+        fair.push(verify.Fairness.Weak { law: .HitNormal })
+    }
+}
+
+priv struct FvPureRateSut {
+    count: u8,
+    now_ms: i64,
+    last_req_ms: i64,
+    last_allowed: bool,
+    last_huge_allowed: bool,
+}
+
+priv fn fv_pure_rate_sut_new() -> FvPureRateSut {
+    FvPureRateSut {
+        count: 0u8,
+        now_ms: 1_786_706_388_988i64,
+        last_req_ms: 0i64,
+        last_allowed: true,
+        last_huge_allowed: false,
+    }
+}
+
+impl verify.Sut<FvRateState, FvRateAct> for FvPureRateSut {
+    fn reset(mut sut: Self) {
+        sut.count = 0u8
+        sut.now_ms = 1_786_706_388_988i64
+        sut.last_req_ms = 0i64
+        sut.last_allowed = true
+        sut.last_huge_allowed = false
+    }
+
+    fn apply(mut sut: Self, a: FvRateAct) fails { verify.Refused } {
+        let before: FvRateState = verify.Sut.observe(sut)
+        match a {
+            .HitNormal => {
+                let win_ms: i64 = rate_limit_window_ms(10u64)
+                if sut.count == 0u8 || (sut.now_ms - sut.last_req_ms) >= win_ms {
+                    sut.count = 1u8
+                    sut.last_req_ms = sut.now_ms
+                    sut.last_allowed = true
+                } else if sut.count >= 3u8 {
+                    sut.last_allowed = false
+                } else {
+                    sut.count += 1u8
+                    sut.last_req_ms = sut.now_ms
+                    sut.last_allowed = true
+                }
+                sut.last_huge_allowed = false
+            },
+            .HitHugeWindow => {
+                let huge_ms: i64 = rate_limit_window_ms(17_658_058_625_124_348u64)
+                // With clamp, 1_000ms < huge_ms and now_ms + huge_ms > now_ms -> second hit MUST be blocked!
+                let resets: bool = 1_000i64 >= huge_ms
+                let expires_now: bool = (sut.now_ms + huge_ms) <= sut.now_ms
+                sut.last_huge_allowed = resets || expires_now
+            },
+            .TickHalfWindow => {
+                if !before.in_window { fail verify.Refused {} }
+                sut.now_ms += 5_000i64
+                sut.last_huge_allowed = false
+            },
+            .TickExactWindow => {
+                if !before.in_window { fail verify.Refused {} }
+                sut.now_ms = sut.last_req_ms + 10_000i64
+                sut.last_huge_allowed = false
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> FvRateState {
+        let win_ms: i64 = rate_limit_window_ms(10u64)
+        let elapsed: i64 = sut.now_ms - sut.last_req_ms
+        let in_win: bool = sut.count > 0u8 && elapsed < win_ms
+        let half_el: u8 = if in_win && elapsed >= 5_000i64 { 1u8 } else { 0u8 }
+        FvRateState {
+            count: if in_win { sut.count } else { 0u8 },
+            half_elapsed: half_el,
+            in_window: in_win,
+            last_allowed: sut.last_allowed,
+            last_huge_allowed: sut.last_huge_allowed,
+        }
+    }
+}
+
+priv fn fv_real_rate_step(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>>,
+    mut now_ms: i64,
+    mut last_req_ms: i64,
+    mut last_allowed: bool,
+    mut last_huge_allowed: bool,
+    mut huge_seq: u64,
+    a: FvRateAct,
+) {
+    match a {
+        .HitNormal => {
+            let res: Option<u64> = rate_limit_memory_consume(
+                entries,
+                "127.0.0.1|/fv".clone(),
+                10u64,
+                3u64,
+                now_ms,
+            )
+            last_allowed = res.is_none()
+            if last_allowed {
+                last_req_ms = now_ms
+            }
+            last_huge_allowed = false
+        },
+        .HitHugeWindow => {
+            huge_seq += 1u64
+            let key: str = "127.0.0.1|/fv-huge-${huge_seq}"
+            let huge_win: u64 = 17_658_058_625_124_348u64
+            let first: Option<u64> = rate_limit_memory_consume(
+                entries,
+                key.clone(),
+                huge_win,
+                1u64,
+                now_ms,
+            )
+            assert first.is_none()
+            let second: Option<u64> = rate_limit_memory_consume(
+                entries,
+                key,
+                huge_win,
+                1u64,
+                now_ms + 1_000i64,
+            )
+            last_huge_allowed = second.is_none()
+        },
+        .TickHalfWindow => {
+            now_ms += 5_000i64
+            last_huge_allowed = false
+        },
+        .TickExactWindow => {
+            now_ms = last_req_ms + 10_000i64
+            last_huge_allowed = false
+        },
+    }
+}
+
+priv fn fv_real_rate_observe(
+    entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>>,
+    now_ms: i64,
+    last_req_ms: i64,
+    last_allowed: bool,
+    last_huge_allowed: bool,
+) -> FvRateState {
+    let obs_count: u8 = std.sync.Shared.with_mutex<Vec<MemoryLimitEntry>, u8>(
+        entries,
+        |mut xs: Vec<MemoryLimitEntry>| -> u8 {
+            let mut_c: u8 = 0u8
+            for e in xs.clone() {
+                if e.key == "127.0.0.1|/fv" {
+                    mut_c = e.count.to_u8()
+                    break
+                }
+            }
+            mut_c
+        },
+    )
+    let elapsed: i64 = now_ms - last_req_ms
+    let in_win: bool = obs_count > 0u8 && elapsed < 10_000i64
+    let half_el: u8 = if in_win && elapsed >= 5_000i64 { 1u8 } else { 0u8 }
+    FvRateState {
+        count: if in_win { obs_count } else { 0u8 },
+        half_elapsed: half_el,
+        in_window: in_win,
+        last_allowed: last_allowed,
+        last_huge_allowed: last_huge_allowed,
+    }
+}
+
+test "fv_model_rate_limit_rolling_window_and_bv64_overflow" {
+    let model: FvRateModel = FvRateModel { mutant_drop_bv64_clamp: false }
+    let sp = verify.spec<FvRateModel, FvRateState, FvRateAct>(model)
+
+    // 1. Exhaustive BFS exploration
+    let space = sp.explore(.{ name: "rate_limit_explore", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() >= 9u64
+
+    // 2. Temporal liveness proof: rate-limited client always recovers under weak fairness
+    sp.liveness(space.clone(), .{ name: "rate_limit_liveness" })
+
+    // 3. Exact `Spec.conform` against pure `rate_limit_window_ms` SUT
+    let pure_sut: FvPureRateSut = fv_pure_rate_sut_new()
+    sp.conform(space.clone(), mut pure_sut, .{ name: "rate_limit_pure_sut" })
+
+    // 4. Exhaustive edge-by-edge conformance replay on REAL `rate_limit_memory_consume`
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
+        std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
+    defer std.sync.Shared.release_mutex<Vec<MemoryLimitEntry>>(move entries)
+    let edges_verified: u64 = 0u64
+    let n_states: u64 = space.states_len()
+    let idx: u64 = 0u64
+    while idx < n_states {
+        let s: FvRateState = space.get_cloned(idx).get()?
+        let sid: verify.StateId = std.arena.Ordinal.of(idx)
+        let prefix: Vec<FvRateAct> = space.trace(sid)
+        let acts: Vec<FvRateAct> = Vec.new<FvRateAct>()
+        verify.Model.actions(model, s, mut acts)
+
+        let ai: u64 = 0u64
+        while ai < acts.len() {
+            let act: FvRateAct = acts[ai]
+            let expected_next: FvRateState = verify.Model.step(model, s, act).get()?
+            std.sync.Shared.with_mutex<Vec<MemoryLimitEntry>, ()>(
+                entries,
+                |mut xs: Vec<MemoryLimitEntry>| { xs.clear() },
+            )
+            let now_ms: i64 = 1_786_706_388_988i64
+            let last_req_ms: i64 = 0i64
+            let last_allowed: bool = true
+            let last_huge_allowed: bool = false
+            let huge_seq: u64 = 0u64
+            let pi: u64 = 0u64
+            while pi < prefix.len() {
+                fv_real_rate_step(
+                    entries,
+                    mut now_ms,
+                    mut last_req_ms,
+                    mut last_allowed,
+                    mut last_huge_allowed,
+                    mut huge_seq,
+                    prefix[pi],
+                )
+                pi += 1u64
+            }
+            assert fv_real_rate_observe(entries, now_ms, last_req_ms, last_allowed, last_huge_allowed) == s
+            fv_real_rate_step(
+                entries,
+                mut now_ms,
+                mut last_req_ms,
+                mut last_allowed,
+                mut last_huge_allowed,
+                mut huge_seq,
+                act,
+            )
+            assert fv_real_rate_observe(entries, now_ms, last_req_ms, last_allowed, last_huge_allowed) == expected_next
+            edges_verified += 1u64
+            ai += 1u64
+        }
+        idx += 1u64
+    }
+    assert edges_verified == space.generated_edges()
+
+    // 5. Fail-first mutation gate: dropping BV64 clamp MUST violate safety!
+    let mutant_verdict = verify.spec<FvRateModel, FvRateState, FvRateAct>(FvRateModel {
+        mutant_drop_bv64_clamp: true,
+    })
+        .try_explore(.{ name: "rate_limit_bv64_mutant", deadlock: true })
+        .verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "drop_bv64_clamp",
+            mutant_verdict,
+            op: .Some("rate_limit"),
+            kind: .Some(.Custom("bv64-overflow-bypass")),
+        ),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Model 2: Session + Secondary Storage DB-Fallback + DeleteUser Revocation FSM
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct FvSessionState {
+    user_exists: bool,
+    sess_in_db: bool,
+    sess_in_sec: bool,
+    find_accepts: bool,
+    list_includes: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FvSessionAct {
+    CreateSession,
+    EvictSecondary,
+    CheckReadAndList,
+    DeleteUser,
+}
+
+@derive(Copy)
+priv struct FvSessionModel {
+    mutant_skip_sec_on_delete: bool,
+    mutant_skip_db_fallback_list: bool,
+}
+
+impl verify.Named<FvSessionAct> for FvSessionModel {
+    fn action_name(_m: Self, a: FvSessionAct) -> str {
+        match a {
+            .CreateSession => "create_session",
+            .EvictSecondary => "evict_secondary",
+            .CheckReadAndList => "check_read_and_list",
+            .DeleteUser => "delete_user",
+        }
+    }
+}
+
+impl verify.Model<FvSessionState, FvSessionAct> for FvSessionModel {
+    fn init(_m: Self, mut out: Vec<FvSessionState>) {
+        out.push(FvSessionState {
+            user_exists: true,
+            sess_in_db: false,
+            sess_in_sec: false,
+            find_accepts: false,
+            list_includes: false,
+        })
+    }
+
+    fn actions(_m: Self, s: FvSessionState, mut out: Vec<FvSessionAct>) {
+        if s.user_exists && !s.sess_in_db && !s.sess_in_sec {
+            out.push(.CreateSession)
+        }
+        if s.sess_in_sec {
+            out.push(.EvictSecondary)
+        }
+        out.push(.CheckReadAndList)
+        if s.user_exists {
+            out.push(.DeleteUser)
+        }
+    }
+
+    fn step(m: Self, s: FvSessionState, a: FvSessionAct) -> Option<FvSessionState> {
+        match a {
+            .CreateSession => {
+                if !s.user_exists || s.sess_in_db || s.sess_in_sec {
+                    return .None
+                }
+                .Some(FvSessionState {
+                    user_exists: true,
+                    sess_in_db: true,
+                    sess_in_sec: true,
+                    find_accepts: true,
+                    list_includes: true,
+                })
+            },
+            .EvictSecondary => {
+                if !s.sess_in_sec {
+                    return .None
+                }
+                // DB fallback (storeSessionInDatabase=true, preserveSessionInDatabase=false)
+                let accepts: bool = s.sess_in_db
+                let listed: bool = if m.mutant_skip_db_fallback_list { false } else { s.sess_in_db }
+                .Some(FvSessionState {
+                    user_exists: s.user_exists,
+                    sess_in_db: s.sess_in_db,
+                    sess_in_sec: false,
+                    find_accepts: accepts,
+                    list_includes: listed,
+                })
+            },
+            .CheckReadAndList => {
+                let accepts: bool = s.sess_in_sec || s.sess_in_db
+                let listed: bool = if m.mutant_skip_db_fallback_list {
+                    s.sess_in_sec
+                } else {
+                    s.sess_in_db
+                }
+                .Some(FvSessionState {
+                    user_exists: s.user_exists,
+                    sess_in_db: s.sess_in_db,
+                    sess_in_sec: s.sess_in_sec,
+                    find_accepts: accepts,
+                    list_includes: listed,
+                })
+            },
+            .DeleteUser => {
+                if !s.user_exists {
+                    return .None
+                }
+                let next_sec: bool = if m.mutant_skip_sec_on_delete { s.sess_in_sec } else { false }
+                let accepts: bool = next_sec
+                let listed: bool = if m.mutant_skip_db_fallback_list { next_sec } else { false }
+                .Some(FvSessionState {
+                    user_exists: false,
+                    sess_in_db: false,
+                    sess_in_sec: next_sec,
+                    find_accepts: accepts,
+                    list_includes: listed,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: FvSessionState, mut broken: Vec<verify.FailureId>) {
+        // Security Invariant 1: deleted user MUST NEVER have an accepted session!
+        if !s.user_exists && s.find_accepts {
+            broken.push(verify.FailureId.invariant("session_sec", .Custom("deleted-user-session-live")))
+        }
+        // Security Invariant 2: no hidden unrevocable zombie sessions!
+        if s.find_accepts && !s.list_includes {
+            broken.push(verify.FailureId.invariant("session_sec", .Custom("hidden-unrevocable-session")))
+        }
+    }
+}
+
+priv fn fv_session_test_config() -> Config {
+    let secret: str = "fv-session-secret-0123456789abcdef0123456789"
+    Config {
+        authority: Authority.sqlite(),
+        origin: "https://fv.example.test".clone(),
+        keys: KeyRing.single(secret.clone()),
+        cookies: CookieSettings {
+            secret: secret,
+            ..CookieSettings.default()
+        },
+        secondary_storage: SecondaryStorageSettings {
+            enabled: true,
+            store_session_in_database: true,
+            preserve_session_in_database: false,
+            ..SecondaryStorageSettings.default()
+        },
+        ..Config.default()
+    }
+}
+
+test "fv_model_session_secondary_storage_and_delete_user_fsm" {
+    let model: FvSessionModel = FvSessionModel {
+        mutant_skip_sec_on_delete: false,
+        mutant_skip_db_fallback_list: false,
+    }
+    let sp = verify.spec<FvSessionModel, FvSessionState, FvSessionAct>(model)
+
+    // 1. Exhaustive BFS exploration
+    let space = sp.explore(.{ name: "session_sec_explore", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 4u64
+
+    // 2. Real SQLite + SecondaryStorage.Memory edge-by-edge conformance replay
+    //    over EVERY reachable (s, a, s') transition of the explored state space!
+    let cfg: Config = fv_session_test_config()
+    let now_ns: i64 = 1_786_706_388_000_000_000i64
+    let edges_verified: u64 = 0u64
+    let n_states: u64 = space.states_len()
+    let idx: u64 = 0u64
+    while idx < n_states {
+        let s: FvSessionState = space.get_cloned(idx).get()?
+        let sid: verify.StateId = std.arena.Ordinal.of(idx)
+        let prefix: Vec<FvSessionAct> = space.trace(sid)
+        let acts: Vec<FvSessionAct> = Vec.new<FvSessionAct>()
+        verify.Model.actions(model, s, mut acts)
+
+        let ai: u64 = 0u64
+        while ai < acts.len() {
+            let act: FvSessionAct = acts[ai]
+            let expected_next: FvSessionState = verify.Model.step(model, s, act).get()?
+
+            provide {
+                CacheTestClock(now_ns),
+                std.sys.Random.Live,
+                crypto.Unaudited,
+                sql.sqlite.Memory,
+                SecondaryStorage.Memory,
+                IdentityHooks.None,
+                VerificationHooks.None,
+                VerificationCleanup.Default,
+                EmailServices.None,
+                OAuthProviderService.None,
+                SsoDnsService.Empty,
+                OAuthContext.None,
+                OrganizationServices.None,
+                CacheSigner.Default,
+                bloody_jose.PureCrypto,
+            } {
+                let expected_schema: Schema = schema(cfg.clone())?
+                apply(expected_schema)?
+                let now_iso: str = format_iso_millis(std.sys.Clock.wall())
+                let created_user: User = insert_user_record_with_config(
+                    cfg.clone(),
+                    User {
+                        id: "fv-u1".clone(),
+                        name: "FV User".clone(),
+                        email: "fv-user@example.test".clone(),
+                        email_verified: false,
+                        image: .None,
+                        created_at: now_iso.clone(),
+                        updated_at: now_iso,
+                    },
+                    "{}".clone(),
+                    true,
+                    false,
+                )?
+                let sess_call: Call = Call {
+                    config: cfg.clone(),
+                    ..origin_test_call(
+                        cfg.clone(),
+                        http.Method.Post,
+                        "/api/auth/sign-in/email".clone(),
+                        .Some("https://fv.example.test".clone()),
+                        .None,
+                        .None,
+                        .Some("application/json".clone()),
+                        "{}".clone(),
+                        "".clone(),
+                        "fv.example.test".clone(),
+                        .None,
+                        .None,
+                    )
+                }
+                let mut_tok: str = "".clone()
+                let mut_steps: Vec<FvSessionAct> = prefix.clone()
+                mut_steps.push(act)
+
+                let mut_si: u64 = 0u64
+                while mut_si < mut_steps.len() {
+                    let step_act: FvSessionAct = mut_steps[mut_si]
+                    match step_act {
+                        .CreateSession => {
+                            let sess: Session = insert_session_in_tx(
+                                created_user.id.clone(),
+                                sess_call.clone(),
+                                true,
+                            )?
+                            mut_tok = sess.token.clone()
+                        },
+                        .EvictSecondary => {
+                            if !mut_tok.is_empty() {
+                                let _ = SecondaryStorage.delete(mut_tok.clone())?
+                                let _ = SecondaryStorage.delete(
+                                    secondary_active_sessions_key(created_user.id.clone()),
+                                )?
+                            }
+                        },
+                        .CheckReadAndList => (),
+                        .DeleteUser => {
+                            let _ = delete_user_with_config(cfg.clone(), created_user.id.clone())?
+                        },
+                    }
+                    mut_si += 1u64
+                }
+
+                // Observe REAL database + SecondaryStorage state
+                let user_exists: bool =
+                    find_user_by_id_with_config(cfg.clone(), created_user.id.clone())?.is_some()
+                let now_text: str = format_iso_millis(std.sys.Clock.wall())
+                let listed_rows: Vec<Session> = list_sessions_by_user_with_config(
+                    cfg.clone(),
+                    created_user.id.clone(),
+                    true,
+                    now_text,
+                )?
+                let mut_list_includes: bool = false
+                if !mut_tok.is_empty() {
+                    for r in listed_rows {
+                        if r.token == mut_tok {
+                            mut_list_includes = true
+                        }
+                    }
+                }
+                let find_accepts: bool = if mut_tok.is_empty() {
+                    false
+                } else {
+                    find_session_by_token_with_config(cfg.clone(), mut_tok.clone())?.is_some()
+                }
+                let in_sec: bool = if mut_tok.is_empty() {
+                    false
+                } else {
+                    secondary_find_session(mut_tok.clone())?.is_some()
+                }
+                let in_db: bool = if mut_tok.is_empty() {
+                    false
+                } else {
+                    let row_opt: Option<Session> = sql.query_opt<Session>(
+                        "SELECT ${canonical_select_list(cfg.clone(), "session".clone())} FROM ${qualified_table(cfg.clone(), "session".clone())} WHERE \"token\" = ? LIMIT 1",
+                        [sql.text(mut_tok.clone())],
+                    )?
+                    row_opt.is_some()
+                }
+                let obs: FvSessionState = FvSessionState {
+                    user_exists: user_exists,
+                    sess_in_db: in_db,
+                    sess_in_sec: in_sec,
+                    find_accepts: find_accepts,
+                    list_includes: mut_list_includes,
+                }
+                assert obs == expected_next
+                edges_verified += 1u64
+            }
+            ai += 1u64
+        }
+        idx += 1u64
+    }
+    assert edges_verified == space.generated_edges()
+
+    // 3. Fail-first mutation gates for BOTH security bugs (D1.2 and D1.3)!
+    let mutant_del = verify.spec<FvSessionModel, FvSessionState, FvSessionAct>(FvSessionModel {
+        mutant_skip_sec_on_delete: true,
+        mutant_skip_db_fallback_list: false,
+    })
+        .try_explore(.{ name: "session_delete_mutant", deadlock: true })
+        .verdict
+    let mutant_list = verify.spec<FvSessionModel, FvSessionState, FvSessionAct>(FvSessionModel {
+        mutant_skip_sec_on_delete: false,
+        mutant_skip_db_fallback_list: true,
+    })
+        .try_explore(.{ name: "session_list_mutant", deadlock: true })
+        .verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "skip_secondary_delete_on_delete_user",
+            mutant_del,
+            op: .Some("session_sec"),
+            kind: .Some(.Custom("deleted-user-session-live")),
+        ),
+        verify.breaks(
+            "skip_db_fallback_on_list_sessions",
+            mutant_list,
+            op: .Some("session_sec"),
+            kind: .Some(.Custom("hidden-unrevocable-session")),
+        ),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Property Proofs (ShortLex-Shrinking `verify.property`)
+// ---------------------------------------------------------------------------
+
+priv fn fv_ascii_label(raw: Vec<u8>) -> str {
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let mut_out: str = ""
+    let mut_i: u64 = 0u64
+    while mut_i < raw.len() && mut_i < 12u64 {
+        let idx: u64 = (raw[mut_i].to_u64()) % alphabet.len
+        std.text.push_byte(mut mut_out, alphabet.byte(idx))
+        mut_i += 1u64
+    }
+    if mut_out.is_empty() {
+        "a".clone()
+    } else {
+        mut_out
+    }
+}
+
+test "fv_property_origin_wildcard_cookies_ip_and_access" {
+    // Property 1: Host-only wildcard NEVER bypassed by custom-scheme `userinfo@evil_host`
+    verify.property(name: "origin_userinfo_bypass_impossible", seed: 0xA071_0001u64, trials: 256u64) { mut t =>
+        let evil_lbl: str = fv_ascii_label(t.bytes(8u64))
+        let evil_host: str = "${evil_lbl}.evil.test"
+        let url: str = "myapp://trusted.com@${evil_host}/cb"
+        !matches_origin_pattern(url, "trusted.com*".clone(), false)
+    }
+
+    // Property 2: Wildcard '*' never matches '/' or '\', and inline 'a**b' never crosses '/'
+    verify.property(name: "wildcard_separator_safety", seed: 0xA071_0002u64, trials: 256u64) { mut t =>
+        let left: str = fv_ascii_label(t.bytes(6u64))
+        let right: str = fv_ascii_label(t.bytes(6u64))
+        let slash_sample: str = "a${left}/${right}b"
+        let backslash_sample: str = "a${left}\\${right}b"
+        !wildcard_match("a*b".clone(), slash_sample.clone())
+            && !wildcard_match("a*b".clone(), backslash_sample.clone())
+            && !wildcard_match("a**b".clone(), slash_sample)
+            && !wildcard_match("a**b".clone(), backslash_sample)
+    }
+
+    // Property 3: Loopback detection rejects arbitrary '127.<label>.com' domains and accepts '<label>.localhost'
+    verify.property(name: "loopback_host_precision", seed: 0xA071_0003u64, trials: 256u64) { mut t =>
+        let lbl: str = fv_ascii_label(t.bytes(8u64))
+        !dynamic_is_loopback_host("127.${lbl}.com".clone())
+            && dynamic_is_loopback_host("${lbl}.localhost".clone())
+            && dynamic_is_loopback_host("127.0.0.1".clone())
+            && dynamic_is_loopback_host("[::1]".clone())
+    }
+
+    // Property 4: Signed cookie round-trip, tamper rejection & RFC 6265bis __Host- / SameSite=None invariants
+    verify.property(name: "cookie_sign_verify_and_prefixes", seed: 0xA071_0004u64, trials: 256u64) { mut t =>
+        let val: str = fv_ascii_label(t.bytes(16u64))
+        let secret: str = "fv-cookie-secret-0123456789abcdef"
+        let wire: str = sign_cookie(val.clone(), secret.clone())
+        let roundtrip_ok: bool = read_signed(wire.clone(), secret.clone()) == .Some(val.clone())
+        let tampered: str = "X${wire}"
+        let tamper_rejected: bool = read_signed(tampered, secret.clone()).is_none()
+        let host_hdr: str = try {
+            let h: Header = serialize_cookie_header(
+                CookieSettings {
+                    secret: secret.clone(),
+                    secure_prefix: "__Host-".clone(),
+                    ..CookieSettings.default()
+                },
+                "session_token".clone(),
+                wire.clone(),
+                CookieAttributes {
+                    http_only: true,
+                    secure: false,
+                    same_site: .None,
+                    path: .Some("/custom".clone()),
+                    domain: .Some("evil.example".clone()),
+                    max_age: .Some(60u64),
+                    partitioned: false,
+                },
+            )?
+            h.value
+        } catch {
+            _ => "".clone(),
+        }
+        let host_ok: bool = host_hdr.contains("; Secure")
+            && host_hdr.contains("; Path=/")
+            && !host_hdr.contains("Domain=")
+            && host_hdr.contains("SameSite=None")
+        roundtrip_ok && tamper_rejected && host_ok
+    }
+
+    // Property 5: IPv6 /prefix idempotence & ::ffff: mapped IPv4 CIDR startup == runtime consistency
+    verify.property(name: "ipv6_norm_and_mapped_cidr", seed: 0xA071_0005u64, trials: 256u64) { mut t =>
+        let p_bytes: Vec<u8> = t.bytes(1u64)
+        let prefix: u64 = if p_bytes.len() > 0u64 { (p_bytes[0u64].to_u64()) % 129u64 } else { 64u64 }
+        let bytes: Vec<u8> = t.bytes(16u64)
+        let mut_b: [u8; 16] = [0u8; 16]
+        let mut_i: u64 = 0u64
+        while mut_i < 16u64 && mut_i < bytes.len() {
+            mut_b[mut_i] = bytes[mut_i]
+            mut_i += 1u64
+        }
+        // Build valid IPv6 address text
+        let raw_ip: str = std.sys.Ipv6Addr.from_octets(mut_b).text()
+        let norm1: str = normalize_ip(raw_ip, prefix)
+        let norm2: str = normalize_ip(norm1.clone(), prefix)
+        let mapped_entry: str = "::ffff:10.0.0.0/${prefix}"
+        let startup_ok: bool = valid_trusted_proxy_entry(mapped_entry.clone())
+        let runtime_ok: bool = parse_cidr(mapped_entry).is_some()
+        norm1 == norm2 && startup_ok == runtime_ok
+    }
+
+    // Property 6: RBAC access_authorize_role omitted per-resource connector MUST equal explicit AND under top-level OR
+    verify.property(name: "access_omitted_connector_always_and", seed: 0xA071_0006u64, trials: 128u64) { mut t =>
+        let flags: Vec<u8> = t.bytes(2u64)
+        let has_read: bool = flags.len() > 0u64 && (flags[0u64] & 1u8) == 1u8
+        let has_write: bool = flags.len() > 1u64 && (flags[1u64] & 1u8) == 1u8
+        let acts: Vec<str> = Vec.new<str>()
+        if has_read { acts.push("read".clone()) }
+        if has_write { acts.push("write".clone()) }
+        let role: AccessRole = AccessRole {
+            statements: [AccessStatement { resource: "post".clone(), actions: acts }],
+        }
+        let omitted_req: str = "{\"post\":{\"actions\":[\"read\",\"write\"]}}"
+        let explicit_and_req: str = "{\"post\":{\"actions\":[\"read\",\"write\"],\"connector\":\"AND\"}}"
+        let r1: AccessAuthorizeResult = access_authorize_role(role.clone(), omitted_req, .Some("OR".clone()))
+        let r2: AccessAuthorizeResult = access_authorize_role(role, explicit_and_req, .Some("OR".clone()))
+        r1.success == r2.success && r1.success == (has_read && has_write)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Antithesis-style `verify.ReachTracker`: Every Z3 Counterexample Verified Live
+// ---------------------------------------------------------------------------
+
+test "fv_reach_tracker_all_z3_counterexamples_verified" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+
+    // Z3-1A: disableOriginCheck=true + explicit disableCSRFCheck=false blocks cross-site navigate!
+    let cfg_1a: Config = Config {
+        origin: "https://app.example.com".clone(),
+        disable_origin_check: true,
+        disable_csrf_check: false,
+        disable_csrf_check_explicit: true,
+        ..origin_test_config()
+    }
+    let call_1a: Call = origin_test_call(
+        cfg_1a,
+        http.Method.Post,
+        "/api/auth/sign-in/email".clone(),
+        .None,
+        .None,
+        .None,
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "app.example.com".clone(),
+        .Some("cross-site".clone()),
+        .Some("navigate".clone()),
+    )
+    rt.always("z3_1a_csrf_explicit", origin_error_code(call_1a) == "CROSS_SITE_NAVIGATION_LOGIN_BLOCKED")
+    rt.reachable("z3_1a_form_csrf_explicit")
+
+    // Z3-1C: HTTPS Origin: null + Sec-Fetch-Site: same-origin scheme inference:
+    //  - plaintext HTTP request (request_scheme="") against https:// origin MUST reject (no downgrade spoof)
+    //  - direct HTTPS request (request_scheme="https") infers https://app.example.com -> allowed
+    //  - trustedProxyHeaders requires BOTH x-forwarded-proto AND x-forwarded-host
+    let cfg_1c: Config = Config {
+        origin: "https://app.example.com".clone(),
+        trusted_origins: Vec.new<str>(),
+        ..origin_test_config()
+    }
+    let call_1c_http: Call = origin_test_call(
+        cfg_1c.clone(),
+        http.Method.Post,
+        "/api/auth/sign-in/email".clone(),
+        .Some("null".clone()),
+        .None,
+        .Some("better-auth.session_token=dummy".clone()),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "app.example.com".clone(),
+        .Some("same-origin".clone()),
+        .None,
+    )
+    rt.always("z3_1c_http_downgrade_rejected", origin_error_code(call_1c_http.clone()) == "INVALID_ORIGIN")
+    let call_1c_https: Call = Call {
+        request_scheme: "https".clone(),
+        ..call_1c_http
+    }
+    rt.always("z3_1c_https_null_origin", origin_error_code(call_1c_https) == "")
+    let cfg_1c_proxy: Config = Config {
+        trusted_proxy_headers: true,
+        ..cfg_1c
+    }
+    let mut_call_1c_proxy: Call = origin_test_call(
+        cfg_1c_proxy,
+        http.Method.Post,
+        "/api/auth/sign-in/email".clone(),
+        .Some("null".clone()),
+        .None,
+        .Some("better-auth.session_token=dummy".clone()),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "app.example.com".clone(),
+        .Some("same-origin".clone()),
+        .None,
+    )
+    mut_call_1c_proxy.forwarded_proto = .Some("https".clone())
+    // Lone x-forwarded-proto without x-forwarded-host MUST NOT elevate http to https
+    rt.always("z3_1c_lone_xfwd_proto_ignored", origin_error_code(mut_call_1c_proxy.clone()) == "INVALID_ORIGIN")
+    mut_call_1c_proxy.headers = [Header { name: "x-forwarded-host".clone(), value: "app.example.com".clone() }]
+    rt.always("z3_1c_both_xfwd_headers_ok", origin_error_code(mut_call_1c_proxy) == "")
+    rt.reachable("z3_1c_https_origin_null")
+
+    // Z3-1D: /stripe/webhook & /sso/saml2/sp/acs/ NOT exempted when plugins disabled
+    let call_1d_disabled: Call = origin_test_call(
+        origin_test_config(),
+        http.Method.Post,
+        "/api/auth/stripe/webhook".clone(),
+        .Some("https://evil.example.test".clone()),
+        .None,
+        .Some("synthetic=1".clone()),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    rt.always("z3_1d_stripe_disabled_not_exempt", origin_error_code(call_1d_disabled) == "INVALID_ORIGIN")
+    rt.reachable("z3_1d_path_exempt_gated")
+
+    // Z3-2A/2B/2C/2D: blob:, malformed scheme/port, userinfo @, IPv6/FQDN loopback, inline **, backslash \
+    rt.always("z3_2a_blob", !matches_origin_pattern("blob:https://a.example.com/uuid".clone(), "*.example.com".clone(), false))
+    rt.always("z3_2a_bad_scheme", !matches_origin_pattern("123://a.example.com".clone(), "*.example.com".clone(), false))
+    rt.always("z3_2a_userinfo", !matches_origin_pattern("myapp://trusted.com@evil.com/cb".clone(), "trusted.com*".clone(), false))
+    rt.always("z3_2a_bad_port", !matches_origin_pattern("https://trusted.com:notaport/evil".clone(), "trusted.com*".clone(), false)
+        && !matches_origin_pattern("http://trusted.com:99999/evil".clone(), "trusted.com*".clone(), false))
+    rt.always("z3_2b_127_evil", !dynamic_is_loopback_host("127.evil.com".clone()))
+    rt.always(
+        "z3_2b_ipv6_and_fqdn_loopback",
+        dynamic_is_loopback_host("::1".clone())
+            && dynamic_is_loopback_host("[::ffff:127.0.0.1]:3000".clone())
+            && dynamic_is_loopback_host("[0:0:0:0:0:0:0:1]".clone())
+            && dynamic_is_loopback_host("localhost.".clone()),
+    )
+    rt.always(
+        "z3_2b_host_valid",
+        !dynamic_valid_host_header("trusted.com/evil".clone())
+            && !dynamic_valid_host_header("..".clone())
+            && !dynamic_valid_host_header(" app.example.com ".clone()),
+    )
+    rt.always("z3_2c_inline_ds", !wildcard_match("a**b".clone(), "a/evil/b".clone()))
+    rt.always("z3_2d_backslash", !wildcard_match("a*b".clone(), "a\\b".clone()))
+    rt.reachable("z3_2_origin_and_wildcard")
+
+    // Z3-3A: Access control per-resource omitted connector defaults to AND even under top-level OR
+    let reader_role: AccessRole = AccessRole {
+        statements: [AccessStatement { resource: "post".clone(), actions: ["read".clone()] }],
+    }
+    let ac_res: AccessAuthorizeResult = access_authorize_role(
+        reader_role,
+        "{\"post\":{\"actions\":[\"read\",\"write\"]}}".clone(),
+        .Some("OR".clone()),
+    )
+    rt.always("z3_3a_rbac_no_escalation", !ac_res.success)
+    rt.reachable("z3_3a_rbac_connector")
+
+    // Z3-4B: longest_window_seconds includes enabled device_authorization 1800s window
+    let base_rl: Config = limits_test_config()
+    let dev_rl_cfg: Config = Config {
+        features: Features {
+            device_authorization: true,
+            ..base_rl.features
+        },
+        device_authorization: DeviceAuthorizationSettings {
+            enabled: true,
+            expires_in_ms: 1_800_000i64,
+            ..base_rl.device_authorization
+        },
+        ..base_rl
+    }
+    let signin_call_for_prune: Call = limits_test_call(
+        dev_rl_cfg.clone(),
+        http.Method.Post,
+        "/api/auth/sign-in/email".clone(),
+        .Some("application/json".clone()),
+        "{}".clone(),
+        "".clone(),
+        "203.0.113.10".clone(),
+    )
+    let signin_call_with_cfg: Call = Call {
+        config: dev_rl_cfg,
+        ..signin_call_for_prune
+    }
+    rt.always("z3_4b_longest_includes_device", longest_window_seconds(signin_call_with_cfg) >= 1800u64)
+    rt.reachable("z3_4b_db_pruner_window")
+
+    // Z3-5C: secondary_ttl_seconds uses floor (never outlives expiresAt)
+    rt.always("z3_5c_ttl_floor", secondary_ttl_seconds(999i64, 0i64) == 0u64 && secondary_ttl_seconds(1_999i64, 0i64) == 1u64)
+    rt.reachable("z3_5c_secondary_ttl")
+
+    // Z3-6B: multi-session duplicate cookie first-wins & invalid RFC6265 cookie dropped
+    let ms_call: Call = Call {
+        cookie: .Some("better-auth.session_token_multi-a=first; better-auth.session_token_multi-a=second; bad_multi-x=a\"b".clone()),
+        ..origin_test_call(
+            origin_test_config(),
+            http.Method.Get,
+            "/api/auth/multi-session/list-device-sessions".clone(),
+            .None,
+            .None,
+            .None,
+            .None,
+            "".clone(),
+            "".clone(),
+            "127.0.0.1:4317".clone(),
+            .None,
+            .None,
+        )
+    }
+    let ms_cookies: Vec<MultiCookie> = multi_session_request_cookies(ms_call)
+    rt.always("z3_6b_ms_first_wins", ms_cookies.len() == 1u64 && ms_cookies[0u64].value == "first")
+    rt.reachable("z3_6b_multisession_cookies")
+
+    // Z3-7A: API key RATE_LIMITED message + secondary-storage strict > boundary + global disable
+    rt.always("z3_7a_rl_msg", api_key_code_message("RATE_LIMITED".clone()) == "Rate limit exceeded.")
+    provide {
+        CacheTestClock(1_786_706_389_000_000_000i64),
+        SecondaryStorage.Memory,
+    } {
+        let base_ak_cfg: ApiKeyConfiguration = ApiKeyConfiguration.default()
+        let disabled_rl_cfg: ApiKeyConfiguration = ApiKeyConfiguration {
+            rate_limit_enabled: false,
+            ..base_ak_cfg.clone()
+        }
+        let sample_row: ApiKeyRow = ApiKeyRow {
+            id: "ak_1".clone(),
+            config_id: "default".clone(),
+            name: .Some("k".clone()),
+            start: .Some("prefix".clone()),
+            reference_id: "u1".clone(),
+            prefix: .None,
+            key: "hash_1".clone(),
+            refill_interval: .None,
+            refill_amount: .None,
+            last_refill_at: .None,
+            enabled: .Some(true),
+            rate_limit_enabled: .Some(true),
+            rate_limit_time_window: .Some(1000i64),
+            rate_limit_max: .Some(1i64),
+            request_count: .Some(1i64),
+            remaining: .None,
+            last_request: .Some(format_iso_millis(std.time.Timestamp { ns: 1_786_706_388_000_000_000i64 })),
+            expires_at: .None,
+            created_at: format_iso_millis(std.time.Timestamp { ns: 1_786_706_300_000_000_000i64 }),
+            updated_at: format_iso_millis(std.time.Timestamp { ns: 1_786_706_300_000_000_000i64 }),
+            permissions: .None,
+            metadata: .None,
+        }
+        // Global disable MUST override per-key rate_limit_enabled=Some(true)
+        let res_disabled: ApiKeyClaimOutcome =
+            api_key_secondary_claim_usage(sample_row.clone(), disabled_rl_cfg)?
+        rt.always("z3_7a_global_disable", res_disabled is .Ok { .. })
+
+        // At exact boundary elapsed == 1000ms (== window_ms), MUST DENY (strict > required to reset!)
+        let enabled_rl_cfg: ApiKeyConfiguration = ApiKeyConfiguration {
+            rate_limit_enabled: true,
+            ..base_ak_cfg
+        }
+        let res_boundary: ApiKeyClaimOutcome =
+            api_key_secondary_claim_usage(sample_row, enabled_rl_cfg)?
+        rt.always(
+            "z3_7a_exact_boundary_deny",
+            match res_boundary {
+                .Err { status, code, message, .. } => status == 429u16 && code == "RATE_LIMITED" && message == "Rate limit exceeded.",
+                .Ok { .. } => false,
+            },
+        )
+    }
+    rt.reachable("z3_7a_api_key_secondary_rl")
+
+    // Z3-8C: oauth_token_rotation_replay_expired requires rotated_at != None
+    let unrotated_refresh: OAuthRefreshTokenRow = OAuthRefreshTokenRow {
+        id: "rt_1".clone(),
+        token: "tok".clone(),
+        client_id: "c1".clone(),
+        session_id: .None,
+        user_id: "u1".clone(),
+        reference_id: .None,
+        expires_at: "2030-01-01T00:00:00.000Z".clone(),
+        created_at: "2026-01-01T00:00:00.000Z".clone(),
+        revoked: .Some("2026-01-01T00:01:00.000Z".clone()),
+        auth_time: .None,
+        scopes: .Some("[\"openid\"]".clone()),
+        resources: .None,
+        requested_user_info_claims: .None,
+        confirmation: .None,
+        authorization_code_id: .None,
+        rotated_at: .None,
+        rotation_replay_expires_at: .Some("2030-01-01T00:00:00.000Z".clone()),
+        rotation_replay_response: .None,
+    }
+    rt.always("z3_8c_rotated_at_required", !oauth_token_rotation_replay_expired(unrotated_refresh, 1_786_706_388_000i64))
+    rt.reachable("z3_8c_oauth_rotated_at")
+
+    // Z3-9A: SAML XML pre-root comment accepted, DTD rejected, nested Assertion &
+    // SHA-1 inner signature algorithm rejected by real SAML validators.
+    let pre_comment_ok: bool = saml_xml_parse("<!-- lead --><Root/>".clone(), 4096u64, 16u64) is .Ok(_)
+    let dtd_rejected: bool = saml_xml_parse("<!DOCTYPE x><Root/>".clone(), 4096u64, 16u64) is .Err(_)
+    let nested_assertion_detected: bool = match saml_xml_parse(
+        "<Assertion xmlns=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"a1\"><Assertion ID=\"a2\"/></Assertion>".clone(),
+        4096u64,
+        16u64,
+    ) {
+        .Ok(doc) => saml_xml_count_local(doc, "Assertion".clone()) != 1u64,
+        .Err(_) => true,
+    }
+    let reject_sha1_settings: SsoSettings = SsoSettings {
+        saml_algorithms_on_deprecated: "reject".clone(),
+        ..SsoSettings.default()
+    }
+    let sha1_inner_rejected: bool = saml_validate_response_algorithms(
+        reject_sha1_settings,
+        ["http://www.w3.org/2000/09/xmldsig#rsa-sha1".clone()],
+        Option.None,
+        Option.None,
+    ) is .Err(_)
+    rt.always(
+        "z3_9a_xml_pre_comment",
+        pre_comment_ok && dtd_rejected && nested_assertion_detected && sha1_inner_rejected,
+    )
+    rt.reachable("z3_9a_saml_xml")
+
+    // Z3-10A: Large finite banExpiresIn (> year 2262) round-trips through
+    // session_timestamp_ms & admin_ban_is_expired; negative year 1551 expires
+    // (NOT permanent!); year > 9999 returns None (400, never PG 500 `+YYYYYY`).
+    provide { CacheTestClock(1_786_706_388_000_000_000i64) } {
+        let now_ms_10a: i64 = 1_786_706_388_000i64
+        let large_ban: Option<str> = admin_iso_after_seconds(9_009_062_401.0)
+        let large_ban_ok: bool = match large_ban {
+            .Some(iso) => match session_timestamp_ms(iso.clone()) {
+                .Some(ms) => ms > now_ms_10a && !admin_ban_is_expired(
+                    AdminUserState {
+                        role: .None,
+                        banned: true,
+                        ban_reason: .None,
+                        ban_expires: .Some(iso),
+                    },
+                    now_ms_10a,
+                ),
+                .None => false,
+            },
+            .None => false,
+        }
+        let past_ban: Option<str> = admin_iso_after_seconds(-15_000_000_000.0)
+        let past_ban_expires: bool = match past_ban {
+            .Some(iso) => match session_timestamp_ms(iso.clone()) {
+                .Some(ms) => ms < now_ms_10a && admin_ban_is_expired(
+                    AdminUserState {
+                        role: .None,
+                        banned: true,
+                        ban_reason: .None,
+                        ban_expires: .Some(iso),
+                    },
+                    now_ms_10a,
+                ),
+                .None => false,
+            },
+            .None => false,
+        }
+        let over_9999_rejected: bool = admin_iso_after_seconds(300_000_000_000.0).is_none()
+        rt.always("z3_10a_large_ban_finite", large_ban_ok && past_ban_expires && over_9999_rejected)
+    }
+    rt.reachable("z3_10a_admin_ban_range")
+
+    // Z3-10C: org_has_permission with "{}" & allow_creator_all_permissions == true returns true for owner
+    let org_call: Call = origin_test_call(
+        origin_test_config(),
+        http.Method.Post,
+        "/api/auth/organization/has-permission".clone(),
+        .None,
+        .None,
+        .None,
+        .None,
+        "".clone(),
+        "".clone(),
+        "127.0.0.1:4317".clone(),
+        .None,
+        .None,
+    )
+    rt.always("z3_10c_creator_empty_perms", org_has_permission(org_call, "owner".clone(), "{}".clone(), true))
+    rt.reachable("z3_10c_org_creator_empty")
+
+    // Z3-12B & 12D: Duplicate (providerId, accountId) fails closed & sign_in_email returns 401 on malformed hash
+    provide {
+        CacheTestClock(1_786_706_388_000_000_000i64),
+        std.sys.Random.Live,
+        crypto.Unaudited,
+        sql.sqlite.Memory,
+        SecondaryStorage.None,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Empty,
+        OAuthContext.None,
+        OrganizationServices.None,
+        CacheSigner.Default,
+        bloody_jose.PureCrypto,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let cfg12: Config = Config {
+            authority: Authority.sqlite(),
+            ..origin_test_config()
+        }
+        let expected_schema12: Schema = schema(cfg12.clone())?
+        apply(expected_schema12)?
+        let now_iso12: str = format_iso_millis(std.sys.Clock.wall())
+        let u12: User = insert_user_record_with_config(
+            cfg12.clone(),
+            User {
+                id: "fv-u12".clone(),
+                name: "Dup Test".clone(),
+                email: "Ü@example.test".clone(),
+                email_verified: true,
+                image: .None,
+                created_at: now_iso12.clone(),
+                updated_at: now_iso12.clone(),
+            },
+            "{}".clone(),
+            true,
+            false,
+        )?
+        // Z3-12A: Unicode + Latin NFC email stored normalized ("ü@example.test")
+        // matches UPPERCASE ("Ü@example.test") AND NFD ("U\u{0308}@example.test")
+        // lookups while rejecting look-alike ("u@example.test").
+        let nfd_upper: str = ""
+        std.text.push_char(mut nfd_upper, std.text.Char(0x0055u32)) // 'U'
+        std.text.push_char(mut nfd_upper, std.text.Char(0x0308u32)) // COMBINING DIAERESIS
+        nfd_upper.push("@example.test")
+        rt.always("z3_12a_unicode_email", u12.email == "ü@example.test")
+        rt.always(
+            "z3_12a_unicode_lookup",
+            find_user_by_email_with_config(cfg12.clone(), "Ü@example.test".clone())?.is_some()
+                && find_user_by_email_with_config(cfg12.clone(), nfd_upper)?.is_some()
+                && find_user_by_email_with_config(cfg12.clone(), "u@example.test".clone())?.is_none(),
+        )
+        // Z3-12B: Duplicate (providerId, accountId) rows fail closed!
+        let _ = insert_account_with_config(
+            cfg12.clone(),
+            "{\"accountId\":\"ext-dup-1\",\"providerId\":\"github\",\"userId\":${json_quote(u12.id.clone())}}".clone(),
+        )?
+        let _ = insert_account_with_config(
+            cfg12.clone(),
+            "{\"accountId\":\"ext-dup-1\",\"providerId\":\"github\",\"userId\":${json_quote(u12.id.clone())}}".clone(),
+        )?
+        let dup_res: Result<Option<Account>, AuthError> = try {
+            Result.Ok(find_account_by_key_with_config(cfg12.clone(), "github".clone(), "ext-dup-1".clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        rt.always("z3_12b_dup_account_fail_closed", dup_res is .Err(_))
+
+        // Z3-12D: Malformed stored password hash returns 401 INVALID_EMAIL_OR_PASSWORD (not 500)
+        let u12_ascii: User = insert_user_record_with_config(
+            cfg12.clone(),
+            User {
+                id: "fv-u12-ascii".clone(),
+                name: "Malformed Hash".clone(),
+                email: "malformed@example.test".clone(),
+                email_verified: true,
+                image: .None,
+                created_at: now_iso12.clone(),
+                updated_at: now_iso12,
+            },
+            "{}".clone(),
+            true,
+            false,
+        )?
+        let _ = insert_account_with_config(
+            cfg12.clone(),
+            "{\"accountId\":${json_quote(u12_ascii.id.clone())},\"providerId\":\"credential\",\"userId\":${json_quote(u12_ascii.id.clone())},\"password\":\"deadbeef:00112233\"}".clone(),
+        )?
+        let si_call: Call = Call {
+            config: cfg12.clone(),
+            ..origin_test_call(
+                cfg12,
+                http.Method.Post,
+                "/api/auth/sign-in/email".clone(),
+                .Some("http://127.0.0.1:4317".clone()),
+                .None,
+                .None,
+                .Some("application/json".clone()),
+                "{\"email\":\"malformed@example.test\",\"password\":\"password123\"}".clone(),
+                "".clone(),
+                "127.0.0.1:4317".clone(),
+                .None,
+                .None,
+            )
+        }
+        let si_reply: Reply = sign_in_email(si_call)
+        rt.always("z3_12d_malformed_hash_401", si_reply.status == 401u16)
+    }
+    rt.reachable("z3_12_identity_and_signin")
+
+    // HIGH-1 & MEDIUM-5 live SQLite + SecondaryStorage proofs:
+    //  - Empty/evicted `api-key:by-ref:<id>` falls back to DB when fallback_to_database=true
+    //  - Mixed-storage (`Database` + `SecondaryStorage`) never drops DB keys on 2nd list
+    //  - DB-fallback `list_sessions_by_user_with_config(..., only_active=false, now)` filters expired rows
+    provide {
+        CacheTestClock(1_786_706_388_000_000_000i64),
+        std.sys.Random.Live,
+        crypto.Unaudited,
+        sql.sqlite.Memory,
+        SecondaryStorage.Memory,
+        IdentityHooks.None,
+        VerificationHooks.None,
+        VerificationCleanup.Default,
+        PasswordKdfBudget.Limited(DEFAULT_PASSWORD_MEMORY_BUDGET_BYTES),
+        EmailServices.None,
+        OAuthProviderService.None,
+        SsoDnsService.Empty,
+        OAuthContext.None,
+        OrganizationServices.None,
+        CacheSigner.Default,
+        bloody_jose.PureCrypto,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let base_sec_cfg: Config = apply_api_key_models(Config {
+            authority: Authority.sqlite(),
+            features: Features {
+                api_key: true,
+                ..origin_test_config().features
+            },
+            secondary_storage: SecondaryStorageSettings {
+                enabled: true,
+                store_session_in_database: true,
+                preserve_session_in_database: false,
+                ..origin_test_config().secondary_storage
+            },
+            api_key: ApiKeySettings {
+                enabled: true,
+                configurations: [
+                    ApiKeyConfiguration {
+                        config_id: .Some("db_cfg".clone()),
+                        storage: ApiKeyStorageMode.Database,
+                        fallback_to_database: false,
+                        ..ApiKeyConfiguration.default()
+                    },
+                    ApiKeyConfiguration {
+                        config_id: .Some("sec_cfg".clone()),
+                        storage: ApiKeyStorageMode.SecondaryStorage,
+                        fallback_to_database: true,
+                        ..ApiKeyConfiguration.default()
+                    },
+                ],
+            },
+            ..origin_test_config()
+        })
+        let sec_schema: Schema = schema(base_sec_cfg.clone())?
+        apply(sec_schema)?
+        let now_s: str = format_iso_millis(std.sys.Clock.wall())
+        let past_s: str = format_epoch_ms_iso(1_786_706_000_000i64)
+        let future_s: str = format_epoch_ms_iso(1_786_710_000_000i64)
+        let u_mix: User = insert_user_record_with_config(
+            base_sec_cfg.clone(),
+            User {
+                id: "fv-u-mix".clone(),
+                name: "Mix".clone(),
+                email: "mix@example.test".clone(),
+                email_verified: true,
+                image: .None,
+                created_at: now_s.clone(),
+                updated_at: now_s.clone(),
+            },
+            "{}".clone(),
+            true,
+            false,
+        )?
+        // MEDIUM-5: Insert 1 expired + 1 active session in DB-fallback mode;
+        // list_sessions_by_user_with_config(..., only_active=false, now_s) MUST return only active!
+        let _ = sql.exec(
+            "INSERT INTO \"session\" (\"id\",\"token\",\"userId\",\"expiresAt\",\"createdAt\",\"updatedAt\") VALUES (?,?,?,?,?,?)",
+            [
+                sql.text("fv-s-exp".clone()),
+                sql.text("fv-tok-exp".clone()),
+                sql.text(u_mix.id.clone()),
+                sql.text(past_s),
+                sql.text(now_s.clone()),
+                sql.text(now_s.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO \"session\" (\"id\",\"token\",\"userId\",\"expiresAt\",\"createdAt\",\"updatedAt\") VALUES (?,?,?,?,?,?)",
+            [
+                sql.text("fv-s-act".clone()),
+                sql.text("fv-tok-act".clone()),
+                sql.text(u_mix.id.clone()),
+                sql.text(future_s),
+                sql.text(now_s.clone()),
+                sql.text(now_s.clone()),
+            ],
+        )?
+        let listed_mix: Vec<Session> = list_sessions_by_user_with_config(
+            base_sec_cfg.clone(),
+            u_mix.id.clone(),
+            false,
+            now_s.clone(),
+        )?
+        rt.always(
+            "z3_5e_db_fallback_filters_expired",
+            listed_mix.len() == 1u64 && listed_mix[0u64].token == "fv-tok-act",
+        )
+
+        // HIGH-1: Insert 1 DB-mode API key + 1 Secondary+fallback API key;
+        // 1st and 2nd list MUST BOTH return both keys (DB key never dropped!).
+        let _ = sql.exec(
+            "INSERT INTO \"apikey\" (\"id\",\"configId\",\"name\",\"start\",\"referenceId\",\"prefix\",\"key\",\"enabled\",\"rateLimitEnabled\",\"requestCount\",\"createdAt\",\"updatedAt\") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                sql.text("k_db".clone()),
+                sql.text("db_cfg".clone()),
+                sql.text("db".clone()),
+                sql.text("db".clone()),
+                sql.text(u_mix.id.clone()),
+                sql.text("".clone()),
+                sql.text("hash_k_db".clone()),
+                sql.int(1i64),
+                sql.int(0i64),
+                sql.int(0i64),
+                sql.text(now_s.clone()),
+                sql.text(now_s.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO \"apikey\" (\"id\",\"configId\",\"name\",\"start\",\"referenceId\",\"prefix\",\"key\",\"enabled\",\"rateLimitEnabled\",\"requestCount\",\"createdAt\",\"updatedAt\") VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                sql.text("k_sec".clone()),
+                sql.text("sec_cfg".clone()),
+                sql.text("sec".clone()),
+                sql.text("sec".clone()),
+                sql.text(u_mix.id.clone()),
+                sql.text("".clone()),
+                sql.text("hash_k_sec".clone()),
+                sql.int(1i64),
+                sql.int(0i64),
+                sql.int(0i64),
+                sql.text(now_s.clone()),
+                sql.text(now_s),
+            ],
+        )?
+        let first_list: Vec<ApiKeyRow> = api_key_list_by_reference(
+            base_sec_cfg.clone(),
+            u_mix.id.clone(),
+            .None,
+            "asc".clone(),
+        )?
+        let second_list: Vec<ApiKeyRow> = api_key_list_by_reference(
+            base_sec_cfg.clone(),
+            u_mix.id.clone(),
+            .None,
+            "asc".clone(),
+        )?
+        rt.always("z3_7c_mixed_storage_preserves_db_key", first_list.len() == 2u64 && second_list.len() == 2u64)
+
+        // HIGH-1 part 2: Pure secondary+fallback config with stale empty `by-ref` `[]` MUST fall back to DB!
+        let all_sec_cfg: Config = Config {
+            api_key: ApiKeySettings {
+                configurations: [
+                    ApiKeyConfiguration {
+                        config_id: .Some("sec_cfg".clone()),
+                        storage: ApiKeyStorageMode.SecondaryStorage,
+                        fallback_to_database: true,
+                        ..ApiKeyConfiguration.default()
+                    },
+                ],
+                ..base_sec_cfg.api_key.clone()
+            },
+            ..base_sec_cfg
+        }
+        SecondaryStorage.set("api-key:by-ref:${u_mix.id}".clone(), "[]".clone(), .None)?
+        let fallback_list: Vec<ApiKeyRow> = api_key_list_by_reference(
+            all_sec_cfg,
+            u_mix.id,
+            .None,
+            "asc".clone(),
+        )?
+        rt.always("z3_7c_empty_by_ref_falls_back_to_db", fallback_list.len() >= 1u64)
+    }
+    rt.reachable("z3_high1_and_med5_live_storage")
+
+    rt.assert_all()
+}

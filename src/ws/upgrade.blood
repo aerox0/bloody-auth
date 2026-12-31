@@ -98,7 +98,7 @@ priv fn normalize_origin(raw: str) -> Option<str> {
     let i: u64 = 0u64
     while i < authority.len {
         let b: u8 = authority.byte(i)
-        if b == 47u8 || b == 63u8 || b == 35u8 || b == 64u8 || b <= 32u8 {
+        if b == 47u8 || b == 63u8 || b == 35u8 || b == 64u8 || b == 92u8 || b <= 32u8 {
             return .None
         }
         i += 1u64
@@ -113,43 +113,26 @@ priv fn normalize_origin(raw: str) -> Option<str> {
     .Some("${norm_scheme}://${authority}")
 }
 
-/// Wildcard matching compatible with Better Auth `trustedOrigins` patterns
-/// (e.g., `https://*.example.com`). Only `*` in host segments is matched.
+priv fn normalize_ws_pattern(raw_pattern: str) -> str {
+    let clean: str = raw_pattern.trim().clone()
+    if ascii_starts_with_ignore_case(clean.clone(), "ws://".clone()) {
+        "http://${clean[5u64..clean.len]}"
+    } else if ascii_starts_with_ignore_case(clean.clone(), "wss://".clone()) {
+        "https://${clean[6u64..clean.len]}"
+    } else {
+        clean
+    }
+}
+
+/// Wildcard matching delegated to `bloody_auth.matches_origin_pattern` for
+/// 1:1 parity with HTTP `trustedOrigins` (including IPv4 wildcard anti-spoofing,
+/// host-only wildcards like `*.example.com`, and multi-wildcard patterns).
 priv fn origin_matches_pattern(origin: str, raw_pattern: str) -> bool {
-    let pattern: str = match normalize_origin(raw_pattern) {
-        .Some(p) => p,
-        .None => return false,
+    let pattern: str = normalize_ws_pattern(raw_pattern)
+    if pattern.is_empty() {
+        return false
     }
-    if origin == pattern {
-        return true
-    }
-    match find_opt(pattern.clone(), "*".clone()) {
-        .None => false,
-        .Some(pos) => {
-            let scheme_pos: u64 = match find_opt(pattern.clone(), "://".clone()) {
-                .Some(s) => s,
-                .None => return false,
-            }
-            if pos < scheme_pos + 3u64 {
-                return false
-            }
-            let prefix: str = pattern[0u64..pos].clone()
-            let suffix: str = pattern[pos + 1u64..pattern.len].clone()
-            if find_opt(suffix.clone(), "*".clone()) is Option.Some { .. } {
-                return false
-            }
-            if origin.len < prefix.len + suffix.len {
-                return false
-            }
-            if !origin.starts_with(prefix.clone()) || !origin.ends_with(suffix.clone()) {
-                return false
-            }
-            let middle: str = origin[prefix.len..origin.len - suffix.len].clone()
-            !middle.is_empty()
-                && find_opt(middle.clone(), "/".clone()) is Option.None
-                && find_opt(middle, "@".clone()) is Option.None
-        },
-    }
+    bloody_auth.matches_origin_pattern(origin, pattern, false)
 }
 
 /// Checks whether `origin_header` is trusted by `config.origin` or
@@ -958,20 +941,16 @@ pub fn verify_cookie_header(
     }
     match session_res {
         .Ok(.Some(out)) => {
-            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
-            let principal: WsPrincipal = WsPrincipal {
-                method: .Cookie,
-                user_id: out.user.id,
-                email: .Some(out.user.email),
-                email_verified: .Some(out.user.email_verified),
-                session_id: .Some(out.session.id),
-                session_created_at_ms: bloody_auth.session_timestamp_ms(out.session.created_at),
-                expires_at_ms: bloody_auth.session_timestamp_ms(out.session.expires_at),
-                authenticated_at_ms: now_ms,
-                session_token: .Some(out.session.token),
-                cookie_header: .Some(cookie_header.clone()),
+            // Re-verify the resolved session token directly against DB /
+            // SecondaryStorage so a warm cookie cache can never allow a revoked
+            // session to establish a new WebSocket connection.
+            match verify_session_token_direct(auth, out.session.token, .Cookie, policy) {
+                .Ok(mut_p) => Result.Ok(WsPrincipal {
+                    cookie_header: .Some(cookie_header.clone()),
+                    ..mut_p
+                }),
+                .Err(err) => Result.Err(err),
             }
-            enforce_principal_policy(auth, principal, policy, now_ms)
         },
         _ => Result.Err(WsAuthError.new(
             401u16,

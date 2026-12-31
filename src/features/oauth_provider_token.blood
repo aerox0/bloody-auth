@@ -1084,12 +1084,28 @@ priv fn oauth_token_grant_device(
     if record_client_id != creds.client_id {
         return oauth_token_invalid_grant("Client ID mismatch".clone())
     }
+    // Upstream oauth-provider/src/device-code.ts:144-160 validates client scopes
+    // inside `authorizeRedemption` BEFORE `lastPolledAt` / slow_down / expiry /
+    // pending / denied checks so narrowed scopes never mutate or delete the code.
     let scope_text: str = device_row.scope.clone().unwrap_or("".clone()).trim().clone()
     let scopes: Vec<str> = oauth_token_split_scopes(scope_text)
     match oauth_token_validate_client_scopes(client.clone(), scopes.clone()) {
         .Ok(()) => (),
         .Err(reply) => return reply,
     }
+    // Upstream device-code.ts:138-199 runs polling throttle / lastPolledAt /
+    // expired_token / authorization_pending / access_denied BEFORE prepareRedemption
+    // (resource & DPoP validation), and atomically consumes ONLY after all checks pass.
+    let checked: Result<(DeviceCodeRow, str), AuthError> =
+        device_authorization_check_poll(
+            config.clone(),
+            device_code.clone(),
+            creds.client_id.clone(),
+        );
+    let (checked_row, checked_user_id): (DeviceCodeRow, str) = match checked {
+        .Ok(value) => value,
+        .Err(err) => return oauth_token_auth_error_reply(err),
+    };
     let requested_resources: Vec<str> = match oauth_token_body_resource(body.clone()) {
         .Ok(value) => value,
         .Err(reply) => return reply,
@@ -1150,9 +1166,10 @@ priv fn oauth_token_grant_device(
         },
     }
     let redeemed: Result<(DeviceCodeRow, User), AuthError> =
-        device_authorization_redeem_poll(
+        device_authorization_claim_checked(
             config.clone(),
-            device_code.clone(),
+            checked_row,
+            checked_user_id,
             creds.client_id.clone(),
         );
     let (claimed, user): (DeviceCodeRow, User) = match redeemed {

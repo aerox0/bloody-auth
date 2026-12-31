@@ -3006,6 +3006,35 @@ pub fn sso_saml_process_acs_post(
     let base_url: str = auth_base_url(config.clone())
     let app_origin: str = saml_url_origin(base_url.clone()) ?? "".clone()
     let current_callback_path: str = "${base_url}/sso/saml2/sp/acs/${provider_id}".clone()
+    // Validate response size and resolve provider BEFORE consuming RelayState so
+    // oversized or unknown-provider requests cannot burn a valid RelayState.
+    if saml_response_raw.len > settings.saml_max_response_size {
+        return Result.Err(AuthError.new(
+            .InvalidInput,
+            400u16,
+            "saml_error".clone(),
+            "SAML response exceeds maximum allowed size (${settings.saml_max_response_size} bytes)".clone(),
+        ))
+    }
+    // Provider lookup / config / runtime.
+    let provider: std.json.Value = match sso_resolve_provider(config.clone(), provider_id.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(saml_err(404u16, "NOT_FOUND".clone(), "No SAML provider found".clone())),
+    };
+    let parsed_saml: std.json.Value = match saml_config_from_row(provider.clone()) {
+        .Some(value) => value,
+        .None => return Result.Err(saml_err(404u16, "NOT_FOUND".clone(), "No SAML provider found".clone())),
+    };
+    if settings.domain_verification_enabled {
+        let verified: bool = saml_json_bool(provider.clone(), "domainVerified".clone()) ?? false
+        if !verified {
+            return Result.Err(saml_err(401u16, "UNAUTHORIZED".clone(), "Provider domain has not been verified".clone()))
+        }
+    }
+    let idp: SamlIdpRuntime = match saml_idp_runtime(parsed_saml.clone(), settings.saml_max_metadata_size) {
+        .Ok(value) => value,
+        .Err(err) => return Result.Err(err),
+    };
     // RelayState state parse (cross-site POST: skip cookie check).
     let mut_relay_state: Option<OAuthSsoState> = Option.None
     let mut_relay_failed: bool = false
@@ -3040,25 +3069,6 @@ pub fn sso_saml_process_acs_post(
             },
         }
     }
-    // Provider lookup / config / runtime.
-    let provider: std.json.Value = match sso_resolve_provider(config.clone(), provider_id.clone()) {
-        .Some(value) => value,
-        .None => return Result.Err(saml_err(404u16, "NOT_FOUND".clone(), "No SAML provider found".clone())),
-    };
-    let parsed_saml: std.json.Value = match saml_config_from_row(provider.clone()) {
-        .Some(value) => value,
-        .None => return Result.Err(saml_err(404u16, "NOT_FOUND".clone(), "No SAML provider found".clone())),
-    };
-    if settings.domain_verification_enabled {
-        let verified: bool = saml_json_bool(provider.clone(), "domainVerified".clone()) ?? false
-        if !verified {
-            return Result.Err(saml_err(401u16, "UNAUTHORIZED".clone(), "Provider domain has not been verified".clone()))
-        }
-    }
-    let idp: SamlIdpRuntime = match saml_idp_runtime(parsed_saml.clone(), settings.saml_max_metadata_size) {
-        .Ok(value) => value,
-        .Err(err) => return Result.Err(err),
-    };
     // Redirect candidates.
     let mut_candidates: Vec<Option<str>> = Vec.new<Option<str>>()
     match mut_relay_state.clone() {
@@ -3109,15 +3119,7 @@ pub fn sso_saml_process_acs_post(
         .Some(state) => saml_state_provider_reference(state),
         .None => Option.None,
     };
-    // Size / base64 / single assertion validation.
-    if saml_response_raw.len > settings.saml_max_response_size {
-        return Result.Err(AuthError.new(
-            .InvalidInput,
-            400u16,
-            "saml_error".clone(),
-            "SAML response exceeds maximum allowed size (${settings.saml_max_response_size} bytes)".clone(),
-        ))
-    }
+    // Base64 / single assertion validation.
     let normalized_b64: str = saml_strip_whitespace(saml_response_raw.clone())
     let decoded_bytes: Vec<u8> = match saml_b64_decode(normalized_b64) {
         .Some(value) => value,
@@ -3232,11 +3234,42 @@ pub fn sso_saml_process_acs_post(
         if root_node.local != "Assertion".clone() || root_node.ns != SAML_NS_ASSERTION.clone() {
             return Result.Err(AuthError.new(.InvalidInput, 400u16, "saml_error".clone(), "Invalid SAML response".clone()))
         }
+        // Re-enforce single-assertion & duplicate-ID invariants on the decrypted
+        // XML document (preventing nested/smuggled assertions inside EncryptedAssertion).
+        if saml_xml_count_local(assertion_doc.clone(), "Assertion".clone()) != 1u64
+            || saml_xml_count_local(assertion_doc.clone(), "EncryptedAssertion".clone()) != 0u64
+            || saml_document_has_duplicate_ids(assertion_doc.clone())
+        {
+            return Result.Err(AuthError.new(.InvalidInput, 400u16, "saml_error".clone(), "Invalid SAML response".clone()))
+        }
         mut_assertion_doc = assertion_doc.clone()
         mut_assertion_idx = assertion_doc.root
         mut_assertion_sig_count = saml_direct_signature_count(assertion_doc.clone(), assertion_doc.root)
         if mut_assertion_sig_count > 1u64 {
             return Result.Err(AuthError.new(.InvalidInput, 400u16, "saml_error".clone(), "Invalid SAML response".clone()))
+        }
+        // Validate the decrypted inner Assertion's signature algorithm against
+        // configured allow-lists / `onDeprecated: "reject"` (preventing SHA-1 bypass
+        // when the outer Response is unsigned).
+        if mut_assertion_sig_count == 1u64 {
+            let mut_inner_sig_algs: Vec<str> = Vec.new<str>()
+            match saml_direct_signature(assertion_doc.clone(), assertion_doc.root) {
+                .Some(sig_idx) => match saml_signature_algorithms(assertion_doc.clone(), sig_idx) {
+                    .Some(pair) => {
+                        if !pair.0.is_empty() {
+                            mut_inner_sig_algs.push(pair.0)
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+            if mut_inner_sig_algs.len() > 0u64 {
+                match saml_validate_response_algorithms(settings.clone(), mut_inner_sig_algs, Option.None, Option.None) {
+                    .Ok(_) => (),
+                    .Err(err) => return Result.Err(err),
+                }
+            }
         }
         let assertion_info: SamlAssertionInfo = match saml_parse_assertion(assertion_doc.clone(), assertion_doc.root) {
             .Some(value) => value,

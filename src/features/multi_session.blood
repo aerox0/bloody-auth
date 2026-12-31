@@ -57,6 +57,78 @@ pub fn multi_session_cookie_name(config: Config, token: str) -> str {
     "${multi_session_wire_name(config.clone())}_multi-${credential_ascii_lower(token.clone())}"
 }
 
+priv fn multi_session_trim_ows(text: str) -> str {
+    let mut_start: u64 = 0u64
+    let mut_end: u64 = text.len
+    while mut_start < mut_end {
+        let b: u8 = text.byte(mut_start)
+        if b == 32u8 || b == 9u8 {
+            mut_start += 1u64
+        } else {
+            break
+        }
+    }
+    while mut_end > mut_start {
+        let b: u8 = text.byte(mut_end - 1u64)
+        if b == 32u8 || b == 9u8 {
+            mut_end -= 1u64
+        } else {
+            break
+        }
+    }
+    text[mut_start..mut_end].clone()
+}
+
+priv fn multi_session_valid_cookie_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let mut_i: u64 = 0u64
+    while mut_i < name.len {
+        let b: u8 = name.byte(mut_i)
+        let ok: bool = b == 0x21u8
+            || (b >= 0x23u8 && b <= 0x27u8)
+            || b == 0x2Au8
+            || b == 0x2Bu8
+            || b == 0x2Du8
+            || b == 0x2Eu8
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || (b >= 0x41u8 && b <= 0x5Au8)
+            || b == 0x5Eu8
+            || b == 0x5Fu8
+            || b == 0x60u8
+            || (b >= 0x61u8 && b <= 0x7Au8)
+            || b == 0x7Cu8
+            || b == 0x7Eu8
+        if !ok {
+            return false
+        }
+        mut_i += 1u64
+    }
+    true
+}
+
+priv fn multi_session_valid_cookie_value(value: str) -> bool {
+    // Matches upstream cookie-utils `cookieValueRegex` (/^[\x20\x21\x23-\x3A\x3C-\x5B\x5D-\x7E]*$/).
+    let mut_i: u64 = 0u64
+    while mut_i < value.len {
+        let b: u8 = value.byte(mut_i)
+        let ok: bool = b == 0x20u8
+            || b == 0x21u8
+            || (b >= 0x23u8 && b <= 0x3Au8)
+            || (b >= 0x3Cu8 && b <= 0x5Bu8)
+            || (b >= 0x5Du8 && b <= 0x7Eu8)
+        if !ok {
+            return false
+        }
+        mut_i += 1u64
+    }
+    true
+}
+
+/// Parses RFC 6265 request cookies with OWS-only trimming, valid token/octet
+/// filtering, and first-duplicate-wins semantics (matching upstream
+/// `cookie-utils` filtering + `better-call` `getSignedCookie` first-match).
 priv fn multi_session_request_cookies(call: Call) -> Vec<MultiCookie> {
     let out: Vec<MultiCookie> = Vec.new<MultiCookie>()
     let wire: str = match call.cookie {
@@ -67,7 +139,7 @@ priv fn multi_session_request_cookies(call: Call) -> Vec<MultiCookie> {
         return out
     }
     for part in wire.split(";") {
-        let trimmed: str = part.trim().clone()
+        let trimmed: str = multi_session_trim_ows(part.clone())
         if trimmed.is_empty() {
             continue
         }
@@ -80,28 +152,31 @@ priv fn multi_session_request_cookies(call: Call) -> Vec<MultiCookie> {
             .Some(value) => value,
             .None => continue,
         };
-        let name: str = trimmed[0u64..eq].trim().clone()
-        if name.is_empty() {
+        let name: str = multi_session_trim_ows(trimmed[0u64..eq].clone())
+        if !multi_session_valid_cookie_name(name.clone()) {
             continue
         }
-        let mut_raw: str = trimmed[eq + 1u64..trimmed.len].trim().clone()
+        let mut_raw: str = multi_session_trim_ows(trimmed[eq + 1u64..trimmed.len].clone())
         if mut_raw.len >= 2u64
             && mut_raw.byte(0u64) == 34u8
             && mut_raw.byte(mut_raw.len - 1u64) == 34u8
         {
             mut_raw = mut_raw[1u64..mut_raw.len - 1u64].clone()
         }
-        let found: Option<u64> = Option.None
-        let i: u64 = 0u64
-        while i < out.len() {
-            if out[i].name == name {
-                found = Option.Some(i)
-            }
-            i += 1u64
+        if !multi_session_valid_cookie_value(mut_raw.clone()) {
+            continue
         }
-        match found {
-            .Some(index) => out[index].value = mut_raw,
-            .None => out.push(MultiCookie { name: name.clone(), value: mut_raw.clone() }),
+        let mut_exists: bool = false
+        let mut_i: u64 = 0u64
+        while mut_i < out.len() {
+            if out[mut_i].name == name {
+                mut_exists = true
+                break
+            }
+            mut_i += 1u64
+        }
+        if !mut_exists {
+            out.push(MultiCookie { name: name.clone(), value: mut_raw.clone() })
         }
     }
     out
@@ -795,6 +870,8 @@ pub fn multi_session_after_reply(
         }
         let raw: str = first[eq + 1u64..first.len].trim().clone()
         if raw.is_empty() {
+            // An empty/expiring Set-Cookie supersedes any earlier token Set-Cookie.
+            mut_new_token = Option.None
             continue
         }
         match read_signed(raw, settings.secret.clone()) {
@@ -935,10 +1012,13 @@ pub fn multi_session_after_reply(
             },
         }
     }
-    let current_count: i64 = mut_multi_keys.to_i64()
-        - mut_tokens_to_delete.len().to_i64()
-        + if mut_has_session { 1i64 } else { 0i64 };
-    if current_count > config.multi_session.maximum_sessions.to_i64() {
+    let remaining_keys: u64 = if mut_multi_keys >= mut_tokens_to_delete.len() {
+        mut_multi_keys - mut_tokens_to_delete.len()
+    } else {
+        0u64
+    }
+    let current_count: u64 = remaining_keys + if mut_has_session { 1u64 } else { 0u64 };
+    if current_count > config.multi_session.maximum_sessions {
         return reply
     }
     let signed_value: str = sign_cookie(new_token.clone(), settings.secret.clone());

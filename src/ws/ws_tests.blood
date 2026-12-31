@@ -1563,3 +1563,119 @@ test "ws_conn_multiplexed_single_poller_zero_extra_epoll" {
         }
     }
 }
+
+test "fv_ws_security_invariants_ban_reverify_revoked_cache_and_origin" {
+    let base_cfg: bloody_auth.Config = ws_test_config(true, false, true, true)
+    let cfg: bloody_auth.Config = bloody_auth.Config {
+        features: bloody_auth.Features {
+            session_cache: true,
+            ..base_cfg.features
+        },
+        session_cache: bloody_auth.SessionCacheSettings {
+            enabled: true,
+            strategy: .Compact,
+            max_age_seconds: 300u64,
+            version: "1".clone(),
+            refresh_cache: .Disabled,
+        },
+        ..base_cfg
+    }
+
+    // Z3-11C: WS origin_is_trusted delegates to bloody_auth.matches_origin_pattern:
+    // rejects backslash '\', ':' smuggling, and IPv4 wildcard CSWSH spoofing while
+    // supporting host-only and multi-wildcard trustedOrigins identically to HTTP!
+    assert !origin_is_trusted(cfg.clone(), "https://evil\\.app.example".clone())
+    assert !origin_is_trusted(cfg.clone(), "https://evil.com:443.app.example".clone())
+    assert origin_is_trusted(cfg.clone(), "https://chat.app.example".clone())
+    let ws_wildcard_cfg: bloody_auth.Config = bloody_auth.Config {
+        trusted_origins: [
+            "http://192.168.1.*".clone(),
+            "*.ws.trusted.example".clone(),
+            "http://192.168.*.*".clone(),
+        ],
+        ..cfg.clone()
+    }
+    assert !origin_is_trusted(ws_wildcard_cfg.clone(), "http://192.168.1.evil.com".clone())
+    assert origin_is_trusted(ws_wildcard_cfg.clone(), "http://192.168.1.42".clone())
+    assert origin_is_trusted(ws_wildcard_cfg.clone(), "https://sub.ws.trusted.example".clone())
+    assert origin_is_trusted(ws_wildcard_cfg.clone(), "http://192.168.10.20".clone())
+    assert !origin_is_trusted(ws_wildcard_cfg, "http://192.168.10.evil.com".clone())
+
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        bloody_auth.Defaults,
+    } {
+        let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+        bloody_auth.apply(expected)?
+        let auth: bloody_auth.Auth = bloody_auth.configure(cfg.clone())?
+
+        let (cookie, _bearer, user_id): (str, str, str) = ws_test_signup_user(
+            auth.clone(),
+            "FV WS".clone(),
+            "fv-ws@ws.example".clone(),
+            "StrongPass123!".clone(),
+        )?
+
+        // Capture full cookie header including warm session_data cache cookie via /get-session
+        let sess_req: http.Request = ws_test_parse_request(
+            "GET /api/auth/get-session HTTP/1.1\r\nHost: auth.example\r\nCookie: ${cookie}\r\n\r\n",
+        )?
+        let sess_resp: http.Response = bloody_auth.handle(auth.clone(), sess_req)
+        assert sess_resp.status == 200u16
+        let data_pair: str = ws_test_extract_cookie_pair(sess_resp, "better-auth.session_data=".clone())
+        let warm_cookie: str = if data_pair.is_empty() {
+            cookie.clone()
+        } else {
+            "${cookie}; ${data_pair}"
+        }
+
+        // Mint JWT BEFORE banning the user
+        let jwt_ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+            bloody_auth.TrustedContext.library(),
+            cookie.clone(),
+        )
+        let jwt_res: Result<bloody_auth.JwtTokenOutput, bloody_auth.AuthError> = try {
+            Result.Ok(bloody_auth.api_jwt_get_token(auth.clone(), jwt_ctx)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let jwt_out: bloody_auth.JwtTokenOutput = match jwt_res {
+            .Ok(v) => v,
+            .Err(e) => fail WsTestFail { msg: "api_jwt_get_token failed: ${e.code}: ${e.message}" },
+        }
+        let no_sig_policy: WsAuthPolicy = WsAuthPolicy {
+            reverify_jwt_signature: false,
+            ..WsAuthPolicy.default()
+        }
+        let jwt_principal: WsPrincipal = match verify_jwt_token(
+            auth.clone(),
+            jwt_out.token.clone(),
+            no_sig_policy.clone(),
+        ) {
+            .Ok(p) => p,
+            .Err(_) => fail WsTestFail { msg: "initial JWT verify failed".clone() },
+        }
+
+        // Z3-11B: Revoke session in DB directly while warm_cookie still carries fresh session_data cache!
+        let _ = sql.exec("DELETE FROM \"session\" WHERE \"userId\" = ?", [sql.text(user_id.clone())])?
+        match verify_cookie_header(auth.clone(), warm_cookie, WsAuthPolicy.default()) {
+            .Err(err) => assert err.status == 401u16 && err.close_code == WS_CLOSE_SESSION_REVOKED,
+            .Ok(_) => ws_fail("revoked session with warm cookie cache MUST fail WS cookie upgrade")?,
+        }
+
+        // Z3-11A: Ban the user in DB, then reverify JWT guard with reverify_jwt_signature == false -> MUST REJECT!
+        let _ = sql.exec(
+            "UPDATE \"user\" SET \"banned\" = 1, \"banReason\" = 'fv-ban' WHERE \"id\" = ?",
+            [sql.text(user_id)],
+        )?
+        let jwt_guard: WsSessionGuard = WsSessionGuard.new(jwt_principal, no_sig_policy)
+        match WsSessionGuard.reverify(auth, mut jwt_guard) {
+            .Err(err) => assert err.status == 403u16 && err.code == "user_banned",
+            .Ok(_) => ws_fail("banned user JWT MUST fail WsSessionGuard.reverify even when reverify_jwt_signature == false")?,
+        }
+    }
+}

@@ -110,6 +110,7 @@ pub struct Call {
     pub sec_fetch_mode: Option<str>,
     pub sec_fetch_dest: Option<str>,
     pub forwarded_proto: Option<str>,
+    pub request_scheme: str = "",
     pub body_len: u64,
     pub has_body_stream: bool = false,
     pub cookie: Option<str>,
@@ -717,33 +718,96 @@ priv fn dynamic_strip_host_prefix_and_path(raw: str) -> str {
     no_proto[0u64..slash].clone()
 }
 
+priv fn dynamic_is_ipv6_loopback(addr: str) -> bool {
+    match ipv6_bytes(addr) {
+        .Some(v6) => {
+            // ::1 / 0:0:0:0:0:0:0:1
+            let mut_all_zero_prefix: bool = true
+            let mut_i: u64 = 0u64
+            while mut_i < 15u64 {
+                if v6[mut_i] != 0u8 {
+                    mut_all_zero_prefix = false
+                    break
+                }
+                mut_i += 1u64
+            }
+            if mut_all_zero_prefix && v6[15u64] == 1u8 {
+                return true
+            }
+            // IPv4-mapped IPv6 loopback ::ffff:127.0.0.0/104
+            let mut_mapped: bool = true
+            let mut_j: u64 = 0u64
+            while mut_j < 10u64 {
+                if v6[mut_j] != 0u8 {
+                    mut_mapped = false
+                    break
+                }
+                mut_j += 1u64
+            }
+            mut_mapped && v6[10u64] == 255u8 && v6[11u64] == 255u8 && v6[12u64] == 127u8
+        },
+        .None => false,
+    }
+}
+
 priv fn dynamic_is_loopback_host(raw: str) -> bool {
     let host: str = dynamic_strip_host_prefix_and_path(raw)
     if host.is_empty() {
         return false
     }
-    let hostname: str = if host.byte(0u64) == 91u8 {
+    let raw_hostname: str = if host.byte(0u64) == 91u8 {
         let close: u64 = 1u64
         while close < host.len && host.byte(close) != 93u8 {
             close += 1u64
         }
         if close < host.len {
-            host[0u64..close + 1u64].clone()
+            // Unwrapped inner IPv6 address for ::1 / expanded / ::ffff:127.x.y.z check
+            return dynamic_is_ipv6_loopback(host[1u64..close].clone())
         } else {
-            host.clone()
+            return false
         }
     } else {
-        let colon: u64 = 0u64
-        while colon < host.len && host.byte(colon) != 58u8 {
-            colon += 1u64
+        // Count colons: >1 colons means an unbracketed IPv6 literal (e.g. "::1").
+        let mut_colons: u64 = 0u64
+        let mut_first_colon: u64 = host.len
+        let mut_k: u64 = 0u64
+        while mut_k < host.len {
+            if host.byte(mut_k) == 58u8 {
+                if mut_colons == 0u64 {
+                    mut_first_colon = mut_k
+                }
+                mut_colons += 1u64
+            }
+            mut_k += 1u64
         }
-        host[0u64..colon].clone()
+        if mut_colons > 1u64 {
+            return dynamic_is_ipv6_loopback(host.clone())
+        }
+        host[0u64..mut_first_colon].clone()
     }
-    hostname == "localhost"
-        || hostname == "127.0.0.1"
-        || hostname == "[::1]"
-        || hostname == "::1"
-        || hostname.starts_with("127.")
+    // Strip a single trailing FQDN dot (e.g. "localhost.", "sub.localhost.").
+    let hostname: str = if raw_hostname.len > 1u64
+        && raw_hostname.byte(raw_hostname.len - 1u64) == 46u8
+    {
+        raw_hostname[0u64..raw_hostname.len - 1u64].clone()
+    } else {
+        raw_hostname
+    }
+    if hostname == "localhost" {
+        return true
+    }
+    // RFC 6761 *.localhost subdomain loopback (reject leading dot / empty label).
+    if hostname.ends_with(".localhost") && hostname.len > 10u64 && hostname.byte(0u64) != 46u8 {
+        let prefix: str = hostname[0u64..hostname.len - 10u64].clone()
+        if !prefix.is_empty() && !prefix.ends_with(".") && !prefix.contains("..") {
+            return true
+        }
+    }
+    // Strict IPv4 127.0.0.0/8 loopback — never misclassify domains like "127.evil.com".
+    match ipv4_bytes(hostname) {
+        .Some(v4) => v4[0u64] == 127u8,
+        .None => false,
+    }
 }
 
 priv fn dynamic_matches_host_pattern(host: str, pattern: str) -> bool {
@@ -759,18 +823,100 @@ priv fn dynamic_matches_host_pattern(host: str, pattern: str) -> bool {
     }
 }
 
-priv fn dynamic_valid_host_header(raw: str) -> bool {
-    let trimmed: str = raw.trim().clone()
-    if trimmed.is_empty() || trimmed.len > 255u64 {
+priv fn dynamic_valid_port(port_text: str) -> bool {
+    if port_text.is_empty() || port_text.len > 5u64 {
         return false
     }
-    let i: u64 = 0u64
-    while i < trimmed.len {
-        let b: u8 = trimmed.byte(i)
-        if b <= 32u8 || b >= 127u8 || b == 47u8 || b == 64u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+    let mut_val: u64 = 0u64
+    let mut_i: u64 = 0u64
+    while mut_i < port_text.len {
+        let b: u8 = port_text.byte(mut_i)
+        if b < 48u8 || b > 57u8 {
             return false
         }
-        i += 1u64
+        mut_val = mut_val * 10u64 + (b - 48u8).to_u64()
+        mut_i += 1u64
+    }
+    mut_val >= 1u64 && mut_val <= 65535u64
+}
+
+fn dynamic_valid_host_header(raw: str) -> bool {
+    if raw.is_empty() || raw.len > 255u64 {
+        return false
+    }
+    let mut_ws: u64 = 0u64
+    while mut_ws < raw.len {
+        if raw.byte(mut_ws) <= 32u8 {
+            return false
+        }
+        mut_ws += 1u64
+    }
+    let trimmed: str = raw.clone()
+    if trimmed.byte(0u64) == 91u8 {
+        // Bracketed IPv6 literal with optional :port
+        let mut_close: u64 = 1u64
+        while mut_close < trimmed.len && trimmed.byte(mut_close) != 93u8 {
+            mut_close += 1u64
+        }
+        if mut_close >= trimmed.len || mut_close <= 1u64 {
+            return false
+        }
+        let inner: str = trimmed[1u64..mut_close].clone()
+        if ipv6_bytes(inner).is_none() {
+            return false
+        }
+        if mut_close + 1u64 == trimmed.len {
+            return true
+        }
+        if trimmed.byte(mut_close + 1u64) != 58u8 {
+            return false
+        }
+        return dynamic_valid_port(trimmed[mut_close + 2u64..trimmed.len].clone())
+    }
+    // Split optional :port (must have at most one ':')
+    let mut_colon: Option<u64> = .None
+    let mut_i: u64 = 0u64
+    while mut_i < trimmed.len {
+        if trimmed.byte(mut_i) == 58u8 {
+            if mut_colon is .Some(_) {
+                return false
+            }
+            mut_colon = .Some(mut_i)
+        }
+        mut_i += 1u64
+    }
+    let hostname: str = match mut_colon {
+        .Some(at) => {
+            if !dynamic_valid_port(trimmed[at + 1u64..trimmed.len].clone()) {
+                return false
+            }
+            trimmed[0u64..at].clone()
+        },
+        .None => trimmed.clone(),
+    }
+    if hostname.is_empty() || hostname.byte(0u64) == 46u8 || hostname.byte(hostname.len - 1u64) == 46u8 {
+        return false
+    }
+    let labels: Vec<str> = hostname.split(".")
+    for label in labels {
+        if label.is_empty() || label.len > 63u64 {
+            return false
+        }
+        if label.byte(0u64) == 45u8 || label.byte(label.len - 1u64) == 45u8 {
+            return false
+        }
+        let mut_j: u64 = 0u64
+        while mut_j < label.len {
+            let b: u8 = label.byte(mut_j)
+            let ok: bool = (b >= 65u8 && b <= 90u8)
+                || (b >= 97u8 && b <= 122u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 45u8
+            if !ok {
+                return false
+            }
+            mut_j += 1u64
+        }
     }
     true
 }
@@ -1077,8 +1223,12 @@ pub fn dispatch_handle(
     } else {
         allowed_media_types_for_path(route_path.clone())
     }
+    let call_config: Config = match dynamic_config_opt {
+        .Some(c) => c,
+        .None => auth.config.clone(),
+    }
     let request_policy: RequestPolicy = RequestPolicy.from_config(
-        auth.config,
+        call_config.clone(),
         allowed_types,
         route_max_body,
         route_rate_max,
@@ -1104,16 +1254,12 @@ pub fn dispatch_handle(
             .None => false,
         }
     let ip_header_values: Vec<Option<str>> = Vec.new<Option<str>>()
-    for header_name in auth.config.ip_address_headers {
+    for header_name in call_config.ip_address_headers {
         ip_header_values.push(req.header(header_name.clone()))
     }
     let policy_value: Policy = match op_opt {
         .Some(found) => found.policy,
         .None => Policy.Public,
-    }
-    let call_config: Config = match dynamic_config_opt {
-        .Some(c) => c,
-        .None => auth.config.clone(),
     }
     let call: Call = Call {
         input: input,

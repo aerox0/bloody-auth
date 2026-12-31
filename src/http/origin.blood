@@ -111,47 +111,114 @@ priv fn origin_of_url(url: str) -> Option<str> {
     }
 }
 
+priv fn find_scheme_separator(text: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(text, "://")?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn valid_rfc3986_scheme(scheme: str) -> bool {
+    if scheme.is_empty() {
+        return false
+    }
+    let first: u8 = scheme.byte(0u64)
+    let first_alpha: bool = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+    if !first_alpha {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < scheme.len {
+        let b: u8 = scheme.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 43u8
+            || b == 45u8
+            || b == 46u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn host_of_url(url: str) -> Option<str> {
-    match origin_of_url(url.clone()) {
-        .Some(origin) => {
-            match find_first_of(origin.clone(), "://") {
-                .Some(at) => .Some(origin[at + 3u64..origin.len].clone()),
-                .None => .None,
-            }
-        },
-        .None => {
-            // Custom schemes report a null WHATWG origin; extract the authority directly.
-            let colon: Option<u64> = find_first_of(url.clone(), ":")
-            let at: u64 = match colon {
-                .Some(v) => v,
-                .None => return .None,
-            }
-            if at + 2u64 < url.len
-                && url.byte(at + 1u64) == 47u8
-                && url.byte(at + 2u64) == 47u8
-            {
-                let rest: str = url[at + 3u64..url.len].clone()
-                match find_first_of(rest.clone(), "/?#") {
-                    .Some(end) => {
-                        let authority: str = rest[0u64..end].clone()
-                        if authority.is_empty() {
-                            .None
-                        } else {
-                            .Some(origin_ascii_lower(authority))
-                        }
-                    },
-                    .None => {
-                        if rest.is_empty() {
-                            .None
-                        } else {
-                            .Some(origin_ascii_lower(rest))
-                        }
-                    },
-                }
-            } else {
-                .None
-            }
-        },
+    if origin_has_control(url.clone()) {
+        return .None
+    }
+    let parsed_opt: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(url.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let parsed: std.url.Url = match parsed_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // WHATWG `new URL("blob:https://...").host` is "" (not the inner origin host).
+    if parsed.scheme == "blob" {
+        return .None
+    }
+    let origin: str = parsed.origin()
+    if origin != "null" {
+        return match find_scheme_separator(origin.clone()) {
+            .Some(at) => .Some(origin[at + 3u64..origin.len].clone()),
+            .None => .None,
+        }
+    }
+    // Special schemes with a null WHATWG origin never fall through to raw slicing.
+    if parsed.scheme == "http"
+        || parsed.scheme == "https"
+        || parsed.scheme == "ws"
+        || parsed.scheme == "wss"
+        || parsed.scheme == "ftp"
+        || parsed.scheme == "file"
+    {
+        return .None
+    }
+    // Custom schemes report a null WHATWG origin; validate RFC 3986 scheme
+    // and extract host after any `@` userinfo so `user@evil.com` never matches `user*`.
+    let at: u64 = match find_scheme_separator(url.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let scheme: str = url[0u64..at].clone()
+    if !valid_rfc3986_scheme(scheme) {
+        return .None
+    }
+    let rest: str = url[at + 3u64..url.len].clone()
+    let authority_raw: str = match find_first_of(rest.clone(), "/?#") {
+        .Some(end) => rest[0u64..end].clone(),
+        .None => rest,
+    }
+    if authority_raw.is_empty() {
+        return .None
+    }
+    // Strip any `userinfo@` prefix (matching WHATWG `URL.host` semantics).
+    let mut_host_start: u64 = 0u64
+    let mut_i: u64 = 0u64
+    while mut_i < authority_raw.len {
+        let b: u8 = authority_raw.byte(mut_i)
+        if b <= 32u8 || b == 92u8 {
+            return .None
+        }
+        if b == 64u8 {
+            mut_host_start = mut_i + 1u64
+        }
+        mut_i += 1u64
+    }
+    if mut_host_start >= authority_raw.len {
+        return .None
+    }
+    let host_only: str = authority_raw[mut_host_start..authority_raw.len].clone()
+    if host_only.is_empty() {
+        .None
+    } else {
+        .Some(origin_ascii_lower(host_only))
     }
 }
 
@@ -357,11 +424,11 @@ pub fn matches_origin_pattern(
         if !wildcard_match(pattern.clone(), value.clone()) {
             return false
         }
-        let pattern_authority: str = match find_first_of(pattern.clone(), "://") {
+        let pattern_authority: str = match find_scheme_separator(pattern.clone()) {
             .Some(at) => pattern[at + 3u64..pattern.len].clone(),
             .None => pattern.clone(),
         }
-        let origin_authority: str = match find_first_of(value.clone(), "://") {
+        let origin_authority: str = match find_scheme_separator(value.clone()) {
             .Some(at) => value[at + 3u64..value.len].clone(),
             .None => value.clone(),
         }
@@ -750,6 +817,18 @@ priv fn validate_callback_url(
     }
 }
 
+priv fn origin_header_ci(call: Call, name_lower: str) -> Option<str> {
+    for h in call.headers {
+        if origin_ascii_lower(h.name.clone()) == name_lower {
+            let trimmed: str = h.value.trim().clone()
+            if !trimmed.is_empty() {
+                return .Some(trimmed)
+            }
+        }
+    }
+    .None
+}
+
 priv fn validate_origin_inner(
     call: Call,
     force_validate: bool,
@@ -787,18 +866,40 @@ priv fn validate_origin_inner(
     }
     let can_infer: bool = origin_is_null && same_origin_fetch
     let inferred: str = ""
-    if can_infer && !call.host.is_empty() {
-        let scheme: str = if call.request_policy.trusted_proxy_headers {
-            match call.forwarded_proto {
-                .Some(value) => {
-                    if value == "https" { "https".clone() } else { "http".clone() }
+    if can_infer {
+        let mut_used_proxy: bool = false
+        if call.request_policy.trusted_proxy_headers {
+            let xfwd_proto_opt: Option<str> = match call.forwarded_proto.clone() {
+                .Some(p) => {
+                    let pt: str = origin_ascii_lower(p.trim().clone())
+                    if pt == "http" || pt == "https" { .Some(pt) } else { .None }
                 },
-                .None => "http".clone(),
+                .None => .None,
             }
-        } else {
-            "http".clone()
+            let xfwd_host_opt: Option<str> = match origin_header_ci(call.clone(), "x-forwarded-host".clone()) {
+                .Some(h) => if dynamic_valid_host_header(h.clone()) { .Some(h) } else { .None },
+                .None => .None,
+            }
+            match (xfwd_proto_opt, xfwd_host_opt) {
+                (.Some(proto), .Some(host)) => {
+                    inferred = "${proto}://${host}"
+                    mut_used_proxy = true
+                },
+                _ => (),
+            }
         }
-        inferred = "${scheme}://${call.host}"
+        if !mut_used_proxy && dynamic_valid_host_header(call.host.clone()) {
+            // Upstream url.ts:154-174 uses proxy headers ONLY when BOTH
+            // x-forwarded-host and x-forwarded-proto are valid; otherwise it
+            // uses the actual incoming request scheme (`http` unless TLS/https).
+            let req_scheme_norm: str = origin_ascii_lower(call.request_scheme.trim().clone())
+            let scheme: str = if req_scheme_norm == "https" {
+                "https".clone()
+            } else {
+                "http".clone()
+            }
+            inferred = "${scheme}://${call.host}"
+        }
     }
     let origin_to_validate: str = if !inferred.is_empty() {
         inferred
@@ -829,7 +930,9 @@ priv fn validate_form_csrf(call: Call) -> () fails { AuthError } {
         return
     }
     let policy: RequestPolicy = call.request_policy
-    if policy.disable_csrf_check || policy.disable_origin_check {
+    let skip_csrf_compat: bool =
+        policy.disable_origin_check && !policy.disable_csrf_check_explicit
+    if policy.disable_csrf_check || skip_csrf_compat {
         return
     }
     if call.cookie is .Some { .. } {
@@ -876,6 +979,22 @@ priv fn validate_form_csrf(call: Call) -> () fails { AuthError } {
     }
 }
 
+priv fn is_origin_check_exempt_path(config: Config, route_path: str) -> bool {
+    if config.features.sso && config.sso.enabled {
+        if route_path == "/sso/saml2/sp/acs"
+            || route_path.starts_with("/sso/saml2/sp/acs/".clone())
+            || route_path == "/sso/saml2/sp/slo"
+            || route_path.starts_with("/sso/saml2/sp/slo/".clone())
+        {
+            return true
+        }
+    }
+    if config.features.stripe && config.stripe.enabled && route_path == "/stripe/webhook" {
+        return true
+    }
+    false
+}
+
 /// Enforce the Better Auth origin, CSRF, Fetch Metadata and callback URL checks
 /// for unsafe methods. Safe methods (GET/OPTIONS/HEAD) skip browser origin checks.
 pub fn validate_origin(call: Call) -> () fails { AuthError } {
@@ -886,35 +1005,31 @@ pub fn validate_origin(call: Call) -> () fails { AuthError } {
         return
     }
     let route_path: str = request_path(call.clone())
-    if route_path.starts_with("/sso/saml2/sp/acs/".clone())
-        || route_path.starts_with("/sso/saml2/sp/slo/".clone())
-        || route_path == "/stripe/webhook"
-    {
+    if is_origin_check_exempt_path(call.config.clone(), route_path) {
         return
     }
     validate_origin_inner(call, false)?
-    if call.request_policy.disable_origin_check {
-        return
+    if !call.request_policy.disable_origin_check {
+        validate_callback_url(
+            call,
+            body_or_query_lookup(call, "callbackURL".clone()),
+            "callbackURL",
+        )?
+        validate_callback_url(
+            call,
+            body_lookup(call, "redirectTo".clone()),
+            "redirectURL",
+        )?
+        validate_callback_url(
+            call,
+            body_lookup(call, "errorCallbackURL".clone()),
+            "errorCallbackURL",
+        )?
+        validate_callback_url(
+            call,
+            body_lookup(call, "newUserCallbackURL".clone()),
+            "newUserCallbackURL",
+        )?
     }
-    validate_callback_url(
-        call,
-        body_or_query_lookup(call, "callbackURL".clone()),
-        "callbackURL",
-    )?
-    validate_callback_url(
-        call,
-        body_lookup(call, "redirectTo".clone()),
-        "redirectURL",
-    )?
-    validate_callback_url(
-        call,
-        body_lookup(call, "errorCallbackURL".clone()),
-        "errorCallbackURL",
-    )?
-    validate_callback_url(
-        call,
-        body_lookup(call, "newUserCallbackURL".clone()),
-        "newUserCallbackURL",
-    )?
     validate_form_csrf(call)?
 }
