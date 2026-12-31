@@ -14,7 +14,7 @@ pub layer Runtime:
     PasswordKdfBudget,
     CacheSigner,
     VerificationCleanup
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, bloody_jose.JoseCrypto }
 {
     let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
         std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
@@ -115,7 +115,7 @@ pub layer RuntimeWithKdfBudget(budget_bytes: u64):
     PasswordKdfBudget,
     CacheSigner,
     VerificationCleanup
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, bloody_jose.JoseCrypto }
 {
     let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
         std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
@@ -209,21 +209,21 @@ pub layer RuntimeWithKdfBudget(budget_bytes: u64):
 
 /// All-in-one flat default layer for embedded `bloody_auth` hosts.
 ///
-/// Wires all 14 internal `bloody_auth` services required by `handle` and
-/// `invoke` in a single flat layer (requiring only `http.Client`,
-/// `std.sys.Clock`, and `std.sys.Random`, which `handle`/`invoke` already
-/// require):
+/// Wires all 14 internal `bloody_auth` services plus `bloody_jose.JoseCrypto`
+/// (backed by `bloody_jose.PureCrypto` over the caller's `crypto.Crypto`) in a
+/// single flat layer:
 /// - Stateful process-scoped defaults (`RateLimitMemory`, `PasswordKdfBudget`,
 ///   `CacheSigner`, `VerificationCleanup`)
 /// - Built-in live `OAuthProviderService` (all 36 social providers + Generic
 ///   OAuth; `.Custom` fails closed)
+/// - Pure-Blood `bloody_jose.JoseCrypto` (`bloody_jose.PureCrypto`)
 /// - Stateless no-op/fail-closed defaults (`DispatchHooks`, `CustomOperations`,
 ///   `IdentityHooks`, `VerificationHooks`, `EmailServices`, `SsoDnsService`,
 ///   `OAuthContext`, `OrganizationServices`, `SecondaryStorage`)
 ///
 /// Override any individual service (for example custom `EmailServices`, Redis
-/// `SecondaryStorage`, or `OAuthProviderService.None`) in a single inner
-/// `provide { ... }` block.
+/// `SecondaryStorage`, `OAuthProviderService.None`, or `bloody_jose_awslc.Live`)
+/// in a single inner `provide { ... }` block.
 pub layer Defaults:
     RateLimitMemory,
     PasswordKdfBudget,
@@ -238,8 +238,9 @@ pub layer Defaults:
     SsoDnsService,
     OAuthContext,
     OrganizationServices,
-    SecondaryStorage
-    needs { http.Client, std.sys.Clock, std.sys.Random }
+    SecondaryStorage,
+    bloody_jose.JoseCrypto
+    needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Random }
 {
     let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
         std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
@@ -292,14 +293,18 @@ pub layer Defaults:
 
     // CacheSigner
     fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError } {
-        match cache_default_jwt_sign(call, data, ttl_seconds) {
-            .Ok(value) => value,
-            .Err(err) => fail err,
+        provide { bloody_jose.PureCrypto } {
+            match cache_default_jwt_sign(call, data, ttl_seconds) {
+                .Ok(value) => value,
+                .Err(err) => fail err,
+            }
         }
     }
 
     fn verify(call: Call, token: str) -> Option<VerifiedCache> {
-        cache_default_jwt_verify(call, token)
+        provide { bloody_jose.PureCrypto } {
+            cache_default_jwt_verify(call, token)
+        }
     }
 
     fn queue_logout(plan: OAuthLogoutPlan) -> () {
@@ -469,6 +474,83 @@ pub layer Defaults:
     fn increment(_key: str, _ttl_seconds: u64) -> i64 fails { SecondaryStorageError } {
         fail SecondaryStorageError.Unavailable("secondary storage is not configured".clone())
     }
+
+    // bloody_jose.JoseCrypto (pure-Blood default delegating to caller's crypto.Crypto)
+    fn hmac(hash: bloody_jose.HashAlg, key: [u8], data: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.hmac(hash, key, data)? }
+    }
+    fn pbkdf2(hash: bloody_jose.HashAlg, password: [u8], salt: [u8], iterations: u32, out_len: u64) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.pbkdf2(hash, password, salt, iterations, out_len)? }
+    }
+    fn aes_gcm_seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> (Vec<u8>, [u8; 16]) fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_gcm_seal(key, nonce, aad, plain)? }
+    }
+    fn aes_gcm_open(key: [u8], nonce: [u8; 12], aad: [u8], cipher: [u8], tag: [u8; 16]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_gcm_open(key, nonce, aad, cipher, tag)? }
+    }
+    fn aes_cbc_hmac_encrypt(enc: bloody_jose.ContentEncAlg, cek: [u8], iv: [u8; 16], aad: [u8], plain: [u8]) -> (Vec<u8>, Vec<u8>) fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_cbc_hmac_encrypt(enc, cek, iv, aad, plain)? }
+    }
+    fn aes_cbc_hmac_decrypt(enc: bloody_jose.ContentEncAlg, cek: [u8], iv: [u8; 16], aad: [u8], cipher: [u8], tag: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_cbc_hmac_decrypt(enc, cek, iv, aad, cipher, tag)? }
+    }
+    fn aes_cbc_decrypt_raw(key: [u8], iv: [u8; 16], cipher: [u8], pkcs7_unpad: bool) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_cbc_decrypt_raw(key, iv, cipher, pkcs7_unpad)? }
+    }
+    fn aes_kw_wrap(kek: [u8], cek: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_kw_wrap(kek, cek)? }
+    }
+    fn aes_kw_unwrap(kek: [u8], wrapped: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_kw_unwrap(kek, wrapped)? }
+    }
+    fn ed25519_public(seed: [u8; 32]) -> [u8; 32] fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ed25519_public(seed)? }
+    }
+    fn ed25519_sign(seed: [u8; 32], msg: [u8]) -> [u8; 64] fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ed25519_sign(seed, msg)? }
+    }
+    fn ed25519_verify(pub_key: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ed25519_verify(pub_key, msg, sig) }
+    }
+    fn x25519_public(scalar: [u8; 32]) -> [u8; 32] fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.x25519_public(scalar)? }
+    }
+    fn x25519_ecdh(scalar: [u8; 32], peer_pub: [u8; 32]) -> [u8; 32] fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.x25519_ecdh(scalar, peer_pub)? }
+    }
+    fn ec_generate(crv: bloody_jose.EcCurve) -> bloody_jose.EcRawKeyPair fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ec_generate(crv)? }
+    }
+    fn ec_sign(crv: bloody_jose.EcCurve, priv_d: [u8], hash: bloody_jose.HashAlg, msg: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ec_sign(crv, priv_d, hash, msg)? }
+    }
+    fn ec_verify(crv: bloody_jose.EcCurve, pub_x: [u8], pub_y: [u8], hash: bloody_jose.HashAlg, msg: [u8], sig: [u8]) -> bool {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ec_verify(crv, pub_x, pub_y, hash, msg, sig) }
+    }
+    fn ec_ecdh(crv: bloody_jose.EcCurve, priv_d: [u8], peer_x: [u8], peer_y: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ec_ecdh(crv, priv_d, peer_x, peer_y)? }
+    }
+    fn rsa_generate(modulus_bits: u64) -> bloody_jose.RsaRawKeyPair fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_generate(modulus_bits)? }
+    }
+    fn rsa_sign_pkcs1(priv_key: bloody_jose.RsaRawPrivate, hash: bloody_jose.HashAlg, msg: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_sign_pkcs1(priv_key, hash, msg)? }
+    }
+    fn rsa_verify_pkcs1(pub_key: bloody_jose.RsaRawPublic, hash: bloody_jose.HashAlg, msg: [u8], sig: [u8]) -> bool {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_verify_pkcs1(pub_key, hash, msg, sig) }
+    }
+    fn rsa_sign_pss(priv_key: bloody_jose.RsaRawPrivate, hash: bloody_jose.HashAlg, msg: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_sign_pss(priv_key, hash, msg)? }
+    }
+    fn rsa_verify_pss(pub_key: bloody_jose.RsaRawPublic, hash: bloody_jose.HashAlg, msg: [u8], sig: [u8]) -> bool {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_verify_pss(pub_key, hash, msg, sig) }
+    }
+    fn rsa_oaep_encrypt(pub_key: bloody_jose.RsaRawPublic, hash: bloody_jose.HashAlg, plain: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_oaep_encrypt(pub_key, hash, plain)? }
+    }
+    fn rsa_oaep_decrypt(priv_key: bloody_jose.RsaRawPrivate, hash: bloody_jose.HashAlg, cipher: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_oaep_decrypt(priv_key, hash, cipher)? }
+    }
 }
 
 /// Same as `Defaults` with an explicit password KDF memory budget in bytes
@@ -487,8 +569,9 @@ pub layer DefaultsWithKdfBudget(budget_bytes: u64):
     SsoDnsService,
     OAuthContext,
     OrganizationServices,
-    SecondaryStorage
-    needs { http.Client, std.sys.Clock, std.sys.Random }
+    SecondaryStorage,
+    bloody_jose.JoseCrypto
+    needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Random }
 {
     let entries: std.sync.Shared<std.sync.Mutex<Vec<MemoryLimitEntry>>> =
         std.sync.Shared.new_mutex<Vec<MemoryLimitEntry>>(Vec.new<MemoryLimitEntry>())
@@ -513,12 +596,18 @@ pub layer DefaultsWithKdfBudget(budget_bytes: u64):
     fn checkin_v(move buf: Vec<u32>) { kdf_checkin_v(scratch_pool, budget_bytes, move buf) }
 
     fn sign(call: Call, data: str, ttl_seconds: i64) -> str fails { AuthError } {
-        match cache_default_jwt_sign(call, data, ttl_seconds) {
-            .Ok(value) => value,
-            .Err(err) => fail err,
+        provide { bloody_jose.PureCrypto } {
+            match cache_default_jwt_sign(call, data, ttl_seconds) {
+                .Ok(value) => value,
+                .Err(err) => fail err,
+            }
         }
     }
-    fn verify(call: Call, token: str) -> Option<VerifiedCache> { cache_default_jwt_verify(call, token) }
+    fn verify(call: Call, token: str) -> Option<VerifiedCache> {
+        provide { bloody_jose.PureCrypto } {
+            cache_default_jwt_verify(call, token)
+        }
+    }
     fn queue_logout(plan: OAuthLogoutPlan) -> () { cache_queue_logout(logout_queue, plan) }
     fn drain_logouts() -> Vec<OAuthLogoutPlan> { cache_drain_logouts(logout_queue) }
     fn cimd_cache_get(key: str) -> Option<str> { cache_cimd_get(cimd_cache, key) }
@@ -619,5 +708,80 @@ pub layer DefaultsWithKdfBudget(budget_bytes: u64):
     fn get_and_delete(_key: str) -> Option<str> fails { SecondaryStorageError } { Option.None }
     fn increment(_key: str, _ttl_seconds: u64) -> i64 fails { SecondaryStorageError } {
         fail SecondaryStorageError.Unavailable("secondary storage is not configured".clone())
+    }
+    fn hmac(hash: bloody_jose.HashAlg, key: [u8], data: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.hmac(hash, key, data)? }
+    }
+    fn pbkdf2(hash: bloody_jose.HashAlg, password: [u8], salt: [u8], iterations: u32, out_len: u64) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.pbkdf2(hash, password, salt, iterations, out_len)? }
+    }
+    fn aes_gcm_seal(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8]) -> (Vec<u8>, [u8; 16]) fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_gcm_seal(key, nonce, aad, plain)? }
+    }
+    fn aes_gcm_open(key: [u8], nonce: [u8; 12], aad: [u8], cipher: [u8], tag: [u8; 16]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_gcm_open(key, nonce, aad, cipher, tag)? }
+    }
+    fn aes_cbc_hmac_encrypt(enc: bloody_jose.ContentEncAlg, cek: [u8], iv: [u8; 16], aad: [u8], plain: [u8]) -> (Vec<u8>, Vec<u8>) fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_cbc_hmac_encrypt(enc, cek, iv, aad, plain)? }
+    }
+    fn aes_cbc_hmac_decrypt(enc: bloody_jose.ContentEncAlg, cek: [u8], iv: [u8; 16], aad: [u8], cipher: [u8], tag: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_cbc_hmac_decrypt(enc, cek, iv, aad, cipher, tag)? }
+    }
+    fn aes_cbc_decrypt_raw(key: [u8], iv: [u8; 16], cipher: [u8], pkcs7_unpad: bool) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_cbc_decrypt_raw(key, iv, cipher, pkcs7_unpad)? }
+    }
+    fn aes_kw_wrap(kek: [u8], cek: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_kw_wrap(kek, cek)? }
+    }
+    fn aes_kw_unwrap(kek: [u8], wrapped: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.aes_kw_unwrap(kek, wrapped)? }
+    }
+    fn ed25519_public(seed: [u8; 32]) -> [u8; 32] fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ed25519_public(seed)? }
+    }
+    fn ed25519_sign(seed: [u8; 32], msg: [u8]) -> [u8; 64] fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ed25519_sign(seed, msg)? }
+    }
+    fn ed25519_verify(pub_key: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ed25519_verify(pub_key, msg, sig) }
+    }
+    fn x25519_public(scalar: [u8; 32]) -> [u8; 32] fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.x25519_public(scalar)? }
+    }
+    fn x25519_ecdh(scalar: [u8; 32], peer_pub: [u8; 32]) -> [u8; 32] fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.x25519_ecdh(scalar, peer_pub)? }
+    }
+    fn ec_generate(crv: bloody_jose.EcCurve) -> bloody_jose.EcRawKeyPair fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ec_generate(crv)? }
+    }
+    fn ec_sign(crv: bloody_jose.EcCurve, priv_d: [u8], hash: bloody_jose.HashAlg, msg: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ec_sign(crv, priv_d, hash, msg)? }
+    }
+    fn ec_verify(crv: bloody_jose.EcCurve, pub_x: [u8], pub_y: [u8], hash: bloody_jose.HashAlg, msg: [u8], sig: [u8]) -> bool {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ec_verify(crv, pub_x, pub_y, hash, msg, sig) }
+    }
+    fn ec_ecdh(crv: bloody_jose.EcCurve, priv_d: [u8], peer_x: [u8], peer_y: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.ec_ecdh(crv, priv_d, peer_x, peer_y)? }
+    }
+    fn rsa_generate(modulus_bits: u64) -> bloody_jose.RsaRawKeyPair fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_generate(modulus_bits)? }
+    }
+    fn rsa_sign_pkcs1(priv_key: bloody_jose.RsaRawPrivate, hash: bloody_jose.HashAlg, msg: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_sign_pkcs1(priv_key, hash, msg)? }
+    }
+    fn rsa_verify_pkcs1(pub_key: bloody_jose.RsaRawPublic, hash: bloody_jose.HashAlg, msg: [u8], sig: [u8]) -> bool {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_verify_pkcs1(pub_key, hash, msg, sig) }
+    }
+    fn rsa_sign_pss(priv_key: bloody_jose.RsaRawPrivate, hash: bloody_jose.HashAlg, msg: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_sign_pss(priv_key, hash, msg)? }
+    }
+    fn rsa_verify_pss(pub_key: bloody_jose.RsaRawPublic, hash: bloody_jose.HashAlg, msg: [u8], sig: [u8]) -> bool {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_verify_pss(pub_key, hash, msg, sig) }
+    }
+    fn rsa_oaep_encrypt(pub_key: bloody_jose.RsaRawPublic, hash: bloody_jose.HashAlg, plain: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_oaep_encrypt(pub_key, hash, plain)? }
+    }
+    fn rsa_oaep_decrypt(priv_key: bloody_jose.RsaRawPrivate, hash: bloody_jose.HashAlg, cipher: [u8]) -> Vec<u8> fails { bloody_jose.JoseError } {
+        provide { bloody_jose.PureCrypto } { bloody_jose.JoseCrypto.rsa_oaep_decrypt(priv_key, hash, cipher)? }
     }
 }
