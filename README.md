@@ -6,7 +6,7 @@ Bloody Auth implements Better Auth's HTTP wire protocol, cookies, signing/encryp
 
 > **Credit & Attribution:** Bloody Auth is a Blood-language port inspired by and wire-compatible with [**Better Auth**](https://github.com/better-auth/better-auth) by Bereket Engida and the Better Auth contributors (MIT License). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full upstream attributions and pinned baselines.
 
-> **Security & Pre-Alpha Status Notice:** Blood `0.0.28`'s default standard-library cryptography and TLS (`crypto.Unaudited` / `tls.Unaudited`) are **unaudited pre-alpha software**, and Bloody Auth's pure-Blood auth codecs have not yet undergone independent specialist security review. Downstream applications can swap in statically linked AWS-LC (`crypto.awslc` / `tls.awslc`) at their `main()` entrypoint via Blood dependency injection without modifying `bloody_auth`. See [docs/security.md](docs/security.md) before deploying to production.
+> **Recommended for Production (AWS-LC):** Blood `0.0.28`'s default `crypto.Unaudited` / `tls.Unaudited` providers and `bloody_jose.PureCrypto` are **unaudited** pure-Blood fallbacks intended for local development, tests, and zero-FFI environments. For production deployments, **always wire statically linked AWS-LC (`crypto.awslc`, `tls.awslc`, and [`bloody_jose_awslc`](https://github.com/aerox0/bloody-jose-awslc))** at your application's `main()` entrypoint via Blood dependency injection (no edits to `bloody_auth` required; see [5. Production Wiring (Recommended: AWS-LC)](#5-production-wiring-recommended-aws-lc) and [docs/security.md](docs/security.md)). Note that Bloody Auth's own auth codecs have not yet undergone independent specialist security review.
 
 ## Contents
 
@@ -20,7 +20,7 @@ Bloody Auth implements Better Auth's HTTP wire protocol, cookies, signing/encryp
   - [2. Standalone Server (`bloody_auth_server`)](#2-standalone-server-bloody_auth_server)
   - [3. CLI Reference (Schema, Migrations, Types & Admin)](#3-cli-reference-schema-migrations-types--admin)
   - [4. Connect with the Official Better Auth JS/TS Client](#4-connect-with-the-official-better-auth-jsts-client)
-  - [5. Production Wiring: AWS-LC Swap, KDF Budget & Service Overrides](#5-production-wiring-aws-lc-swap-kdf-budget--service-overrides)
+  - [5. Production Wiring (Recommended: AWS-LC)](#5-production-wiring-recommended-aws-lc)
 - [Side-by-Side Comparison: Better Auth vs Bloody Auth](#side-by-side-comparison-better-auth-vs-bloody-auth)
 - [Examples](#examples)
 - [Documentation & Community](#documentation--community)
@@ -321,9 +321,15 @@ await authClient.signUp.email({
 const { data: session } = await authClient.getSession();
 ```
 
-### 5. Production Wiring: AWS-LC Swap, KDF Budget & Service Overrides
+### 5. Production Wiring (Recommended: AWS-LC)
 
-Because `bloody_auth` threads `needs { crypto.Crypto, tls.Tls }` without hardcoding `crypto.Unaudited`/`tls.Unaudited`, downstream apps can opt into Blood's statically linked AWS-LC providers at `main()` and override only the auth services they customize (such as email delivery or Redis secondary storage) in one inner `provide`:
+**AWS-LC is the recommended cryptographic backend for all production deployments.** Because `bloody_auth` threads `needs { crypto.Crypto, tls.Tls }` without hardcoding `crypto.Unaudited`/`tls.Unaudited`, downstream apps should wire Blood's statically linked AWS-LC providers (`crypto.awslc` + `tls.awslc`) together with [`bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc) at `main()` so that TLS 1.3, PostgreSQL SCRAM-SHA-256, passwords/HMAC/GCM, and **100% of JOSE algorithms** (RSA, NIST EC, X25519, AES-CBC/KW/GCM, HMAC, Ed25519) run on AWS-LC's constant-time native assembly:
+
+```sh
+blood pkg add crypto.awslc --allow-ffi
+blood pkg add tls.awslc --allow-ffi --caps Fs,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.1.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+```
 
 ```blood
 provide {
@@ -333,6 +339,7 @@ provide {
     crypto.awslc.Live,
     tls.awslc.Sys,
     tls.awslc.Live,
+    bloody_jose_awslc.Sys,
     sql.pg.Pooled(pg_pool),
     http.DnsLookup,
     http.ClientFetch(http.ClientFetchConfig {
@@ -341,25 +348,20 @@ provide {
     }),
     bloody_auth.DefaultsWithKdfBudget(4u64 * bloody_auth.PASSWORD_DERIVATION_MEMORY_BYTES),
 } {
-    // Override only the services you customize; all other defaults stay active
+    // Override bloody_jose.JoseCrypto with AWS-LC plus any app-specific services
     provide {
+        bloody_jose_awslc.Live,
         MySmtpEmailServices,
         MyRedisSecondaryStorage(redis_pool),
     } {
-        // HTTP TLS 1.3 and PostgreSQL TLS 1.3 + SCRAM-SHA-256 run on AWS-LC
+        // HTTP TLS 1.3, PostgreSQL TLS 1.3 + SCRAM-SHA-256, and all JOSE ops run on AWS-LC
         let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
         // ...
     }
 }
 ```
 
-`bloody_auth.Defaults` wires `bloody_jose.PureCrypto` automatically over your caller-provided `crypto.Crypto`, so embedded callers need zero extra `provide` entries. With `crypto.awslc.Live`, `bloody_jose.PureCrypto` already accelerates `HS*`, `EdDSA`/`Ed25519`, `A128GCM`/`A256GCM`, and `PBES2-HS256+A128KW` with no extra repository. To also accelerate **RSA** (`RS*`, `PS*`, `RSA-OAEP*`), **NIST EC** (`P-256`/`P-384`/`P-521`), **`X25519`**, **`AES-CBC`** (`A*CBC-HS*`), **`AES-KW`**, **`A192GCM`**, and **`PBES2-HS384`/`512`**, add the optional [`bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc) (`v0.1.0`, `allow_ffi: true`) package and override `bloody_jose.JoseCrypto`:
-
-```sh
-blood pkg add github:aerox0/bloody-jose-awslc@v0.1.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
-```
-
-Then provide `bloody_jose_awslc.Sys` and `bloody_jose_awslc.Live` in the inner `provide` block (or directly alongside `bloody_auth.CacheSigner.Default` in standalone `bloody_auth_server_runtime` hosts).
+> **Note:** `bloody_auth.Defaults` wires `bloody_jose.PureCrypto` automatically over your caller-provided `crypto.Crypto` so local/dev apps need zero extra packages. If you wire only `crypto.awslc.Live` (without `bloody_jose_awslc`), `HS*`, `EdDSA`/`Ed25519`, `A128GCM`/`A256GCM`, and `PBES2-HS256+A128KW` use AWS-LC while RSA, NIST EC (`ES256`/`384`/`512`, `ECDH-ES`), `X25519`, `AES-CBC`, and `AES-KW` stay in `PureCrypto`. For production JWT/OIDC/JWE workloads (especially RSA/EC), adding `bloody_jose_awslc.Live` as shown above is strongly recommended (up to `24x–91x` faster and side-channel hardened). In standalone `bloody_auth_server_runtime` hosts, provide `bloody_jose_awslc.Sys` and `bloody_jose_awslc.Live` alongside `bloody_auth.CacheSigner.Default`.
 
 ---
 
