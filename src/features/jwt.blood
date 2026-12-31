@@ -105,19 +105,57 @@ priv fn jwt_make_object(
     .Object { keys: kbuf, values: vbuf }
 }
 
+/// Extracts object entries while deduplicating duplicate JSON keys (last-wins,
+/// matching JavaScript `JSON.parse` semantics) so claim validation and overrides
+/// (`iss`, `aud`, `exp`, `iat`, `sub`) can never be bypassed via duplicate keys.
 priv fn jwt_object_entries(
     value: std.json.Value,
 ) -> Option<(Vec<str>, Vec<std.json.Value>)> {
     match value {
         .Object { keys, values } => {
-            let out_keys: Vec<str> = Vec.with_capacity<str>(keys.len())
-            let out_values: Vec<std.json.Value> =
-                Vec.with_capacity<std.json.Value>(values.len())
-            let i: u64 = 0u64
-            while i < keys.len() && i < values.len() {
-                out_keys.push(keys[i].clone())
-                out_values.push(values[i].clone())
-                i += 1u64
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let out_keys: Vec<str> = Vec.with_capacity<str>(n)
+            let out_values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            if n <= 16u64 {
+                let i: u64 = 0u64
+                while i < n {
+                    let k: str = keys[i].clone()
+                    let v: std.json.Value = values[i].clone()
+                    match jwt_entry_index(out_keys.view_of(), k) {
+                        .Some(pos) => {
+                            out_values[pos] = v
+                        },
+                        .None => {
+                            out_keys.push(k)
+                            out_values.push(v)
+                        },
+                    }
+                    i += 1u64
+                }
+            } else {
+                let seen: Map<str, u64> = Map.new<str, u64>()
+                let i: u64 = 0u64
+                while i < n {
+                    let k: str = keys[i].clone()
+                    let v: std.json.Value = values[i].clone()
+                    let found_pos: Option<u64> = try {
+                        Option.Some(seen.get_str(k)?)
+                    } catch {
+                        _ => Option.None,
+                    };
+                    match found_pos {
+                        .Some(pos) => {
+                            out_values[pos] = v
+                        },
+                        .None => {
+                            let pos: u64 = out_keys.len()
+                            seen.insert(k.clone(), pos)
+                            out_keys.push(k)
+                            out_values.push(v)
+                        },
+                    }
+                    i += 1u64
+                }
             }
             Option.Some((out_keys, out_values))
         },
@@ -760,6 +798,64 @@ priv fn jwt_protected_header_field(token: str, key: str) -> Option<str> {
     }
 }
 
+priv fn jwt_entry_index(keys: [str], target: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == target {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn jwt_entry_set_in_place(
+    mut keys: Vec<str>,
+    mut values: Vec<std.json.Value>,
+    key: str,
+    value: std.json.Value,
+) {
+    match jwt_entry_index(keys.view_of(), key) {
+        .Some(idx) => {
+            values[idx] = value.clone()
+        },
+        .None => {
+            keys.push(key.clone())
+            values.push(value.clone())
+        },
+    }
+}
+
+priv fn jwt_sign_header_with_jose(
+    alg: str,
+    kid: str,
+    typ: Option<str>,
+    cty: Option<str>,
+    payload_json: str,
+    private_jwk: str,
+) -> str needs { bloody_jose.JoseCrypto } fails { AuthError } {
+    let key: bloody_jose.Key = try {
+        bloody_jose.import_jwk(private_jwk, .Some(alg.clone()))?
+    } catch {
+        err => fail jose_error_to_auth_error(err),
+    }
+    let hdr: bloody_jose.JwsHeader = bloody_jose.JwsHeader.with_alg(alg)
+    hdr.kid = .Some(kid.clone())
+    hdr.typ = typ.clone()
+    hdr.cty = cty.clone()
+    let payload_bytes: Vec<u8> = std.bytes.of_str(payload_json)
+    try {
+        bloody_jose.compact_sign(
+            payload_bytes.view_of(),
+            hdr,
+            key,
+            bloody_jose.SignOptions.default(),
+        )?
+    } catch {
+        err => fail jose_error_to_auth_error(err),
+    }
+}
+
 priv fn jwt_sign_with_jose(
     alg: str,
     header_json: str,
@@ -883,32 +979,20 @@ priv fn jwt_verify_compact_with_jwk(
     Option.Some(claims_text)
 }
 
-pub fn jwt_sign_payload(
+priv fn jwt_sign_entries(
     config: Config,
     options: JwtSettings,
-    payload_json: str,
+    mut mut_keys: Vec<str>,
+    mut mut_values: Vec<std.json.Value>,
     header_typ: Option<str>,
     header_cty: Option<str>,
     signing_key_id: Option<str>,
     signing_algorithm: Option<str>,
 ) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, bloody_jose.JoseCrypto } fails { AuthError } {
-    if payload_json.len() > MAX_JWT_CLAIMS_BYTES {
-        fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT payload".clone())
-    }
-    let payload_value: std.json.Value = match jwt_parse_json(payload_json.clone()) {
-        .Some(value) if value is .Object { .. } => value,
-        _ => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT payload".clone()),
-    };
-    let entries: (Vec<str>, Vec<std.json.Value>) = match jwt_object_entries(payload_value) {
-        .Some(value) => value,
-        .None => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT payload".clone()),
-    };
-    let mut_keys: Vec<str> = entries.0
-    let mut_values: Vec<std.json.Value> = entries.1
     let now_seconds: i64 = jwt_now_seconds()
-    let payload_iat: Option<i64> = match jwt_json_field(jwt_make_object(mut_keys.clone(), mut_values.clone()), "iat".clone()) {
-        .Some(.Number { .. }) => match jwt_json_field(jwt_make_object(mut_keys.clone(), mut_values.clone()), "iat".clone()) {
-            .Some(.Number { value }) => {
+    let payload_iat: Option<i64> = match jwt_entry_index(mut_keys.view_of(), "iat") {
+        .Some(idx) => match mut_values[idx] {
+            .Number { value } => {
                 let parsed_opt: Option<i64> = try {
                     Option.Some(std.num.parse_i64(value.text.clone())?)
                 } catch {
@@ -929,19 +1013,35 @@ pub fn jwt_sign_payload(
                     },
                 }
             },
-            _ => Option.Some(now_seconds),
+            .Null => Option.None,
+            _ => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT iat claim".clone()),
         },
-        .Some(.Null) => Option.None,
-        .Some(_) => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT iat claim".clone()),
         .None => Option.None,
     };
     let iat_base: i64 = match payload_iat {
         .Some(value) => value,
         .None => now_seconds,
     };
-    let payload_obj: std.json.Value = jwt_make_object(mut_keys.clone(), mut_values.clone())
-    let exp_value: std.json.Value = match jwt_json_field(payload_obj.clone(), "exp".clone()) {
-        .Some(.Null) | .None => {
+    let exp_value: std.json.Value = match jwt_entry_index(mut_keys.view_of(), "exp") {
+        .Some(idx) => match mut_values[idx] {
+            .Null => {
+                let default_exp: i64 = match jwt_expiration_seconds(options.clone()) {
+                    .Some(value) => if match options.expiration_time.clone() {
+                        .Some(.Seconds { .. }) => true,
+                        _ => false,
+                    } {
+                        value
+                    } else {
+                        std.i64.saturating_add(iat_base, value)
+                    },
+                    .None => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid jwt.expirationTime".clone()),
+                };
+                .Number { value: std.json.Number { text: std.text.show(default_exp) } }
+            },
+            .Number { .. } => mut_values[idx].clone(),
+            _ => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT exp claim".clone()),
+        },
+        .None => {
             let default_exp: i64 = match jwt_expiration_seconds(options.clone()) {
                 .Some(value) => if match options.expiration_time.clone() {
                     .Some(.Seconds { .. }) => true,
@@ -955,48 +1055,79 @@ pub fn jwt_sign_payload(
             };
             .Number { value: std.json.Number { text: std.text.show(default_exp) } }
         },
-        .Some(value) if value is .Number { .. } => value,
-        .Some(_) => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT exp claim".clone()),
     };
-    let iss_value: std.json.Value = match jwt_json_field(payload_obj.clone(), "iss".clone()) {
-        .Some(.Str { value }) => .Str { value: value },
-        .Some(.Null) | .None => .Str { value: jwt_default_issuer(options.clone(), config.clone()) },
-        .Some(_) => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT iss claim".clone()),
+    let iss_value: std.json.Value = match jwt_entry_index(mut_keys.view_of(), "iss") {
+        .Some(idx) => match mut_values[idx] {
+            .Str { value } => .Str { value: value.clone() },
+            .Null => .Str { value: jwt_default_issuer(options.clone(), config.clone()) },
+            _ => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT iss claim".clone()),
+        },
+        .None => .Str { value: jwt_default_issuer(options.clone(), config.clone()) },
     };
-    let aud_value: std.json.Value = match jwt_json_field(payload_obj.clone(), "aud".clone()) {
-        .Some(.Str { value }) => .Str { value: value },
-        .Some(.List { .. }) => jwt_json_field(payload_obj.clone(), "aud".clone()) ?? .Null,
-        .Some(.Null) | .None => jwt_default_audience_value(options.clone(), config.clone()),
-        .Some(_) => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT aud claim".clone()),
+    let aud_value: std.json.Value = match jwt_entry_index(mut_keys.view_of(), "aud") {
+        .Some(idx) => match mut_values[idx] {
+            .Str { value } => .Str { value: value.clone() },
+            .List { .. } => mut_values[idx].clone(),
+            .Null => jwt_default_audience_value(options.clone(), config.clone()),
+            _ => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT aud claim".clone()),
+        },
+        .None => jwt_default_audience_value(options.clone(), config.clone()),
     };
-    let updated: (Vec<str>, Vec<std.json.Value>) = jwt_object_set(mut_keys, mut_values, "exp".clone(), exp_value)
-    mut_keys = updated.0
-    mut_values = updated.1
-    let updated_iss: (Vec<str>, Vec<std.json.Value>) = jwt_object_set(mut_keys, mut_values, "iss".clone(), iss_value)
-    mut_keys = updated_iss.0
-    mut_values = updated_iss.1
-    let updated_aud: (Vec<str>, Vec<std.json.Value>) = jwt_object_set(mut_keys, mut_values, "aud".clone(), aud_value)
-    mut_keys = updated_aud.0
-    mut_values = updated_aud.1
+    jwt_entry_set_in_place(mut mut_keys, mut mut_values, "exp".clone(), exp_value)
+    jwt_entry_set_in_place(mut mut_keys, mut mut_values, "iss".clone(), iss_value)
+    jwt_entry_set_in_place(mut mut_keys, mut mut_values, "aud".clone(), aud_value)
     let final_payload: std.json.Value = jwt_make_object(mut_keys, mut_values)
     let payload_text: str = cache_json_encode_value(final_payload)
+    if payload_text.len() > MAX_JWT_CLAIMS_BYTES {
+        fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT payload".clone())
+    }
     let resolved: ResolvedJwtKey = jwt_resolve_signing_key(
         config,
         options,
         signing_key_id,
         signing_algorithm,
     )?
-    let header_json: str = jwt_build_header_json(
-        resolved.alg.clone(),
-        resolved.kid.clone(),
+    jwt_sign_header_with_jose(
+        resolved.alg,
+        resolved.kid,
         header_typ,
         header_cty,
-    )
-    jwt_sign_with_jose(
-        resolved.alg,
-        header_json,
         payload_text,
         resolved.private_jwk,
+    )?
+}
+
+pub fn jwt_sign_payload(
+    config: Config,
+    options: JwtSettings,
+    payload_json: str,
+    header_typ: Option<str>,
+    header_cty: Option<str>,
+    signing_key_id: Option<str>,
+    signing_algorithm: Option<str>,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, bloody_jose.JoseCrypto } fails { AuthError } {
+    if payload_json.len() > MAX_JWT_CLAIMS_BYTES {
+        fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT payload".clone())
+    }
+    let payload_value: std.json.Value = match jwt_parse_json(payload_json) {
+        .Some(value) if value is .Object { .. } => value,
+        _ => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT payload".clone()),
+    };
+    let entries: (Vec<str>, Vec<std.json.Value>) = match jwt_object_entries(payload_value) {
+        .Some(value) => value,
+        .None => fail jwt_error(400u16, "VALIDATION_ERROR".clone(), "Invalid JWT payload".clone()),
+    };
+    let keys: Vec<str> = entries.0
+    let values: Vec<std.json.Value> = entries.1
+    jwt_sign_entries(
+        config,
+        options,
+        mut keys,
+        mut values,
+        header_typ,
+        header_cty,
+        signing_key_id,
+        signing_algorithm,
     )?
 }
 
@@ -1288,97 +1419,92 @@ priv fn jwt_effective_options(
 // HTTP handlers and hooks
 // ---------------------------------------------------------------------------
 
-priv fn jwt_session_payload_json(
+priv fn jwt_entry_str(keys: [str], values: [std.json.Value], target: str) -> Option<str> {
+    match jwt_entry_index(keys, target) {
+        .Some(idx) => match values[idx] {
+            .Str { value } => Option.Some(value.clone()),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn jwt_session_payload_entries(
     config: Config,
     options: JwtSettings,
     session_json: str,
     user_json: str,
-) -> Result<str, AuthError> needs { std.sys.Clock } {
-    let user_value: std.json.Value = match jwt_parse_json(user_json.clone()) {
+) -> Result<(Vec<str>, Vec<std.json.Value>), AuthError> needs { std.sys.Clock } {
+    let _ = config
+    let user_value: std.json.Value = match jwt_parse_json(user_json) {
         .Some(value) if value is .Object { .. } => value,
         _ => return Result.Err(jwt_internal_error("Invalid session user".clone())),
     };
-    let session_value: std.json.Value = match jwt_parse_json(session_json.clone()) {
-        .Some(value) if value is .Object { .. } => value,
-        _ => return Result.Err(jwt_internal_error("Invalid session".clone())),
+    let user_entries: (Vec<str>, Vec<std.json.Value>) = match jwt_object_entries(user_value) {
+        .Some(value) => value,
+        .None => return Result.Err(jwt_internal_error("Invalid session user".clone())),
     };
-    let base_entries: (Vec<str>, Vec<std.json.Value>) = match jwt_json_field(user_value, "id".clone()) {
-        .Some(.Str { value: user_id }) => {
-            match jwt_json_field(user_value.clone(), "email".clone()) {
-                .Some(.Str { value: email }) => {
-                    let _ = (user_id, email)
-                    match jwt_object_entries(user_value.clone()) {
-                        .Some(value) => value,
-                        .None => return Result.Err(jwt_internal_error("Invalid session user".clone())),
-                    }
-                },
-                _ => match jwt_object_entries(user_value.clone()) {
-                    .Some(value) => value,
-                    .None => return Result.Err(jwt_internal_error("Invalid session user".clone())),
-                },
-            }
-        },
-        _ => match jwt_object_entries(user_value.clone()) {
-            .Some(value) => value,
-            .None => return Result.Err(jwt_internal_error("Invalid session user".clone())),
-        },
+    let user_id: str = jwt_entry_str(user_entries.0.view_of(), user_entries.1.view_of(), "id") ?? "".clone()
+    let subject: str = if options.subject_source == "user.id" {
+        user_id.clone()
+    } else if options.subject_source == "user.email" {
+        jwt_entry_str(user_entries.0.view_of(), user_entries.1.view_of(), "email") ?? user_id.clone()
+    } else if options.subject_source == "user.name" {
+        jwt_entry_str(user_entries.0.view_of(), user_entries.1.view_of(), "name") ?? user_id.clone()
+    } else if options.subject_source == "session.token"
+        || options.subject_source == "session.id"
+        || options.subject_source == "session.userId"
+    {
+        let session_value: std.json.Value = match jwt_parse_json(session_json) {
+            .Some(value) if value is .Object { .. } => value,
+            _ => return Result.Err(jwt_internal_error("Invalid session".clone())),
+        };
+        let field_name: str = if options.subject_source == "session.token" {
+            "token".clone()
+        } else if options.subject_source == "session.id" {
+            "id".clone()
+        } else {
+            "userId".clone()
+        };
+        jwt_json_str(session_value, field_name) ?? user_id.clone()
+    } else {
+        user_id.clone()
     };
-    let mut_keys: Vec<str> = base_entries.0
-    let mut_values: Vec<std.json.Value> = base_entries.1
-    let payload_obj: std.json.Value = match options.define_payload_json.clone() {
+
+    let mut_keys: Vec<str> = user_entries.0
+    let mut_values: Vec<std.json.Value> = user_entries.1
+    match options.define_payload_json.clone() {
         .Some(define_json) => match jwt_parse_json(define_json) {
             .Some(value) if value is .Object { .. } => {
                 match jwt_object_entries(value) {
                     .Some(entries) => {
                         mut_keys = entries.0
                         mut_values = entries.1
-                        jwt_make_object(mut_keys.clone(), mut_values.clone())
                     },
                     .None => return Result.Err(jwt_internal_error("Invalid definePayload".clone())),
                 }
             },
             _ => return Result.Err(jwt_internal_error("Invalid definePayload".clone())),
         },
-        .None => jwt_make_object(mut_keys.clone(), mut_values.clone()),
-    };
-    let _ = payload_obj
+        .None => (),
+    }
+
     let now_seconds: i64 = jwt_now_seconds()
-    if !jwt_json_has(jwt_make_object(mut_keys.clone(), mut_values.clone()), "iat".clone()) {
-        let updated_iat: (Vec<str>, Vec<std.json.Value>) = jwt_object_set(
-            mut_keys,
-            mut_values,
+    if jwt_entry_index(mut_keys.view_of(), "iat") is Option.None {
+        jwt_entry_set_in_place(
+            mut mut_keys,
+            mut mut_values,
             "iat".clone(),
             .Number { value: std.json.Number { text: std.text.show(now_seconds) } },
         )
-        mut_keys = updated_iat.0
-        mut_values = updated_iat.1
     }
-    let user_id: str = match jwt_json_str(user_value.clone(), "id".clone()) {
-        .Some(value) => value,
-        .None => "".clone(),
-    };
-    let subject: str = if options.subject_source == "user.id" {
-        user_id.clone()
-    } else if options.subject_source == "user.email" {
-        jwt_json_str(user_value.clone(), "email".clone()) ?? user_id.clone()
-    } else if options.subject_source == "user.name" {
-        jwt_json_str(user_value.clone(), "name".clone()) ?? user_id.clone()
-    } else if options.subject_source == "session.token" {
-        jwt_json_str(session_value.clone(), "token".clone()) ?? user_id.clone()
-    } else if options.subject_source == "session.id" {
-        jwt_json_str(session_value.clone(), "id".clone()) ?? user_id.clone()
-    } else if options.subject_source == "session.userId" {
-        jwt_json_str(session_value, "userId".clone()) ?? user_id.clone()
-    } else {
-        user_id.clone()
-    };
-    let updated_sub: (Vec<str>, Vec<std.json.Value>) = jwt_object_set(
-        mut_keys,
-        mut_values,
+    jwt_entry_set_in_place(
+        mut mut_keys,
+        mut mut_values,
         "sub".clone(),
         .Str { value: subject },
     )
-    Result.Ok(cache_json_encode_value(jwt_make_object(updated_sub.0, updated_sub.1)))
+    Result.Ok((mut_keys, mut_values))
 }
 
 pub fn jwt_get_jwt_token(
@@ -1392,7 +1518,7 @@ pub fn jwt_get_jwt_token(
     bloody_jose.JoseCrypto,
 } {
     let options: JwtSettings = config.jwt.clone()
-    let payload_json: str = match jwt_session_payload_json(
+    let entries: (Vec<str>, Vec<std.json.Value>) = match jwt_session_payload_entries(
         config.clone(),
         options.clone(),
         session_json,
@@ -1401,11 +1527,14 @@ pub fn jwt_get_jwt_token(
         .Ok(value) => value,
         .Err(err) => return Result.Err(err),
     };
+    let keys: Vec<str> = entries.0
+    let values: Vec<std.json.Value> = entries.1
     let signed: Result<str, AuthError> = try {
-        Result.Ok(jwt_sign_payload(
+        Result.Ok(jwt_sign_entries(
             config,
             options,
-            payload_json,
+            mut keys,
+            mut values,
             Option.None,
             Option.None,
             Option.None,
@@ -1885,10 +2014,11 @@ pub fn jwt_cookie_cache_sign(
         Option.None,
         Option.None,
     )?
-    let header_json: str = "{\"alg\":${json_quote(resolved.alg.clone())},\"kid\":${json_quote(resolved.kid.clone())},\"typ\":${json_quote(SESSION_COOKIE_JWT_TYPE.clone())}}"
-    jwt_sign_with_jose(
+    jwt_sign_header_with_jose(
         resolved.alg,
-        header_json,
+        resolved.kid,
+        Option.Some(SESSION_COOKIE_JWT_TYPE.clone()),
+        Option.None,
         claims_json,
         resolved.private_jwk,
     )?
