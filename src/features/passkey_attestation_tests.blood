@@ -6,7 +6,7 @@ namespace bloody_auth
 //   - `android-safetynet` (Android SafetyNet Attestation)
 //   - `tpm` (TPM 2.0 Attestation)
 // All X.509 CA + leaf chains and attestation signatures are generated and signed
-// live using pure-Blood P-256 ECDSA (`jose_generate_key_pair` / `jose_sign_es256_raw`).
+// live using pure-Blood P-256 ECDSA (`bloody_jose.generate_key_pair` / `bloody_jose.raw_sign_es256`).
 
 // ---------------------------------------------------------------------------
 // Minimal DER & CBOR builders for real-crypto test vectors
@@ -113,8 +113,8 @@ priv fn att_test_build_cert(
     pub_y: [u8],
     is_ca: bool,
     extra_exts: [Vec<u8>],
-    signer_private_jwk: str,
-) -> Vec<u8> needs { std.sys.Random } {
+    signer_private_key: bloody_jose.Key,
+) -> Vec<u8> needs { bloody_jose.JoseCrypto } {
     // Version [0] EXPLICIT INTEGER 2 (v3)
     let ver: Vec<u8> = att_test_der_tlv(0xa0u8, att_test_der_tlv(0x02u8, [0x02u8].to_vec().view_of()).view_of())
     let serial: Vec<u8> = att_test_der_tlv(0x02u8, [0x01u8].to_vec().view_of())
@@ -146,7 +146,7 @@ priv fn att_test_build_cert(
         0x30u8,
         att_test_der_concat([ver, serial, sig_alg.clone(), issuer, validity, subject, spki, exts_wrapped].to_vec().view_of()).view_of(),
     )
-    let raw_sig: Vec<u8> = jose_sign_es256_raw(signer_private_jwk, tbs.view_of()) ?? Vec.new<u8>()
+    let raw_sig: Vec<u8> = match try bloody_jose.raw_sign_es256(signer_private_key, tbs.view_of()) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
     let der_sig: Vec<u8> = att_test_ecdsa_raw_to_der(raw_sig.view_of())
     let sig_bits: Vec<u8> = att_test_der_bitstring(der_sig.view_of())
     att_test_der_tlv(0x30u8, att_test_der_concat([tbs, sig_alg, sig_bits].to_vec().view_of()).view_of())
@@ -218,14 +218,18 @@ priv fn att_test_att_stmt_from_cbor(raw: [u8]) -> CborValue {
 }
 
 test "passkey_attestation_apple_android_key_safetynet_and_tpm_real_crypto" {
-    provide { std.sys.Host } {
-        let ca_kp: JoseKeyPair = jose_generate_key_pair(JOSE_ES256.clone(), .None, .None)?
-        let (ca_x, ca_y) = jose_ec_p256_xy(ca_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
-        let other_ca_kp: JoseKeyPair = jose_generate_key_pair(JOSE_ES256.clone(), .None, .None)?
-        let (oca_x, oca_y) = jose_ec_p256_xy(other_ca_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
+    provide { std.sys.Host, crypto.Unaudited, bloody_jose.PureCrypto } {
+        let kp_opts: bloody_jose.GenerateKeyPairOptions = bloody_jose.GenerateKeyPairOptions {
+            modulus_length: 0u64,
+            crv: .Some("P-256"),
+        }
+        let ca_kp: bloody_jose.KeyPair = bloody_jose.generate_key_pair("ES256", kp_opts)?
+        let (ca_x, ca_y) = bloody_jose.raw_ec_p256_xy(ca_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
+        let other_ca_kp: bloody_jose.KeyPair = bloody_jose.generate_key_pair("ES256", kp_opts)?
+        let (oca_x, oca_y) = bloody_jose.raw_ec_p256_xy(other_ca_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
 
-        let cred_kp: JoseKeyPair = jose_generate_key_pair(JOSE_ES256.clone(), .None, .None)?
-        let (cred_x, cred_y) = jose_ec_p256_xy(cred_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
+        let cred_kp: bloody_jose.KeyPair = bloody_jose.generate_key_pair("ES256", kp_opts)?
+        let (cred_x, cred_y) = bloody_jose.raw_ec_p256_xy(cred_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
         let cose_key: Vec<u8> = att_test_cose_p256(cred_x.view_of(), cred_y.view_of())
 
         let ca_cert: Vec<u8> = att_test_build_cert(
@@ -358,7 +362,7 @@ test "passkey_attestation_apple_android_key_safetynet_and_tpm_real_crypto" {
             [ak_ext].to_vec().view_of(),
             ca_kp.private_key.clone(),
         )
-        let ak_sig_raw: Vec<u8> = jose_sign_es256_raw(cred_kp.private_key.clone(), concat_data.view_of()) ?? Vec.new<u8>()
+        let ak_sig_raw: Vec<u8> = match try bloody_jose.raw_sign_es256(cred_kp.private_key.clone(), concat_data.view_of()) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
         let ak_sig_der: Vec<u8> = att_test_ecdsa_raw_to_der(ak_sig_raw.view_of())
         let ak_cbor: Vec<u8> = Vec.new<u8>()
         att_test_cbor_head(mut ak_cbor, 5u8, 3u64)
@@ -406,7 +410,7 @@ test "passkey_attestation_apple_android_key_safetynet_and_tpm_real_crypto" {
         let sn_h_b64: str = std.enc.base64_str(std.bytes.of_str(sn_header_json).view_of(), std.enc.Base64.UrlNoPad)
         let sn_p_b64: str = std.enc.base64_str(std.bytes.of_str(sn_payload_json).view_of(), std.enc.Base64.UrlNoPad)
         let sn_signing_input: str = "${sn_h_b64}.${sn_p_b64}"
-        let sn_sig_raw: Vec<u8> = jose_sign_es256_raw(cred_kp.private_key.clone(), std.bytes.of_str(sn_signing_input.clone()).view_of()) ?? Vec.new<u8>()
+        let sn_sig_raw: Vec<u8> = match try bloody_jose.raw_sign_es256(cred_kp.private_key.clone(), std.bytes.of_str(sn_signing_input.clone()).view_of()) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
         let sn_sig_b64: str = std.enc.base64_str(sn_sig_raw.view_of(), std.enc.Base64.UrlNoPad)
         let sn_jws: str = "${sn_signing_input}.${sn_sig_b64}"
         let sn_cbor: Vec<u8> = Vec.new<u8>()
@@ -431,8 +435,8 @@ test "passkey_attestation_apple_android_key_safetynet_and_tpm_real_crypto" {
         // ---------------------------------------------------------------
         // 4. TPM 2.0 Attestation (`tpm`)
         // ---------------------------------------------------------------
-        let aik_kp: JoseKeyPair = jose_generate_key_pair(JOSE_ES256.clone(), .None, .None)?
-        let (aik_x, aik_y) = jose_ec_p256_xy(aik_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
+        let aik_kp: bloody_jose.KeyPair = bloody_jose.generate_key_pair("ES256", kp_opts)?
+        let (aik_x, aik_y) = bloody_jose.raw_ec_p256_xy(aik_kp.public_key.clone()) ?? (Vec.new<u8>(), Vec.new<u8>())
         // EKU 2.5.29.37 containing tcg-kp-AIKCertificate (2.23.133.8.3 -> 67 81 05 08 03)
         let aik_eku_oid: Vec<u8> = att_test_der_oid([0x67u8, 0x81u8, 0x05u8, 0x08u8, 0x03u8].to_vec().view_of())
         let aik_eku_ext: Vec<u8> = att_test_der_ext(
@@ -479,7 +483,7 @@ test "passkey_attestation_apple_android_key_safetynet_and_tpm_real_crypto" {
         att_test_push_tpm2b(mut cert_info, att_name.view_of())
         att_test_push_tpm2b(mut cert_info, [0x03u8, 0x04u8].to_vec().view_of()) // qualifiedName
 
-        let tpm_sig_raw: Vec<u8> = jose_sign_es256_raw(aik_kp.private_key.clone(), cert_info.view_of()) ?? Vec.new<u8>()
+        let tpm_sig_raw: Vec<u8> = match try bloody_jose.raw_sign_es256(aik_kp.private_key.clone(), cert_info.view_of()) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
         let tpm_sig_der: Vec<u8> = att_test_ecdsa_raw_to_der(tpm_sig_raw.view_of())
         let tpm_cbor: Vec<u8> = Vec.new<u8>()
         att_test_cbor_head(mut tpm_cbor, 5u8, 6u64)
