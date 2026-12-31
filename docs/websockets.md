@@ -95,10 +95,26 @@ fn on_upgrade(
     _flight: http.FlightId,
     move detached: http.DetachedConn,
 ) -> Option<http.DetachedConn> {
+    // Non-blocking handoff to a bounded pool of WebSocket worker tasks so the
+    // HTTP accept/upgrade reactor never blocks on long-lived sockets.
+    // Returning `.Some(move detached)` on `.Full` applies clean backpressure
+    // and lets the reactor close the descriptor with zero leaks.
+    match std.sync.Channel.try_send<http.DetachedConn>(ws_ch, move detached) {
+        .Ok(()) => .None,
+        .Err(.Full { item }) => .Some(move item),
+        .Err(.Closed { item }) => .Some(move item),
+    }
+}
+
+// Each concurrent worker task pulls `move detached` from `ws_ch` and runs:
+fn serve_ws_connection(
+    auth: bloody_auth.Auth,
+    move detached: http.DetachedConn,
+) {
     let policy: bloody_auth.ws.WsAuthPolicy = bloody_auth.ws.WsAuthPolicy.default()
     let sock: bloody_auth.ws.WsSocket = match bloody_auth.ws.WsSocket.from_detached(move detached, policy.clone()) {
         .Ok(s) => s,
-        .Err(_) => return .None,
+        .Err(_) => return,
     }
     let principal: bloody_auth.ws.WsPrincipal =
         match bloody_auth.ws.WsSocket.authenticate_first_frame(auth.clone(), mut sock, policy.clone()) {
@@ -106,7 +122,7 @@ fn on_upgrade(
             .Err(err) => {
                 // Slowloris clients close cleanly with 4408 (auth_timeout).
                 bloody_auth.ws.WsSocket.close(move sock, err.close_code, err.code)
-                return .None
+                return
             },
         }
 
@@ -128,19 +144,18 @@ fn on_upgrade(
                         .Ok(()) => (),
                         .Err(err) => {
                             bloody_auth.ws.WsSocket.close(move sock, err.close_code, err.code)
-                            return .None
+                            return
                         },
                     }
                 }
             },
             .Err(err) => {
                 bloody_auth.ws.WsSocket.close(move sock, err.close_code, err.code)
-                return .None
+                return
             },
         }
     }
     bloody_auth.ws.WsSocket.close(move sock, bloody_auth.ws.WS_CLOSE_NORMAL, "bye".clone())
-    .None
 }
 ```
 
