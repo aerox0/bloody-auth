@@ -185,6 +185,31 @@ const ws = new WebSocket("wss://realtime.example/ws", [
 ]);
 ```
 
+### Stateless JWT (`jwtClient`)
+
+```ts
+import { createAuthClient } from "better-auth/client";
+import { jwtClient } from "better-auth/client/plugins";
+
+const authClient = createAuthClient({
+  baseURL: "https://auth.example",
+  plugins: [jwtClient()],
+});
+
+const { data } = await authClient.token();
+// Send via subprotocol (or first frame: `{ type: "auth", method: "jwt", token }`).
+const ws = new WebSocket("wss://realtime.example/ws", [
+  `bloody-auth.jwt.${data!.token}`,
+  "chat.v1",
+]);
+```
+
+### Native / Bun / Node Clients (`Bearer`) & Handling Close Codes
+
+Capture `set-auth-token` in `fetchOptions.onSuccess` (when `[auth.features] bearer = true`) and send `Authorization: Bearer <token>` on upgrade or `{"type":"auth","method":"bearer","token":"..."}` in the first frame. Handle close codes `4440` (session revoked) and `4403` (banned/forbidden) by stopping reconnects and prompting sign-in, and handle `4401`/`4408` by minting a fresh OTT or JWT.
+
+See [`examples/configs/better-auth-ws-client.ts`](../examples/configs/better-auth-ws-client.ts) for a complete TypeScript client covering Cookie, OTT, JWT, Bearer, and close-code handling.
+
 ---
 
 ## Close Codes & Policy Defaults

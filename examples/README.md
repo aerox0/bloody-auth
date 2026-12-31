@@ -21,6 +21,7 @@ All `.blood` examples live in the `bloody_auth_examples` workspace member and us
 | [`configs/minimal-sqlite.toml`](configs/minimal-sqlite.toml) | Minimal standalone `bloody_auth_server` config using pure-Blood SQLite and OpenAPI |
 | [`configs/postgres-saas.toml`](configs/postgres-saas.toml) | Full SaaS config with PostgreSQL 16, Redis secondary storage, compact cookie cache, GitHub OAuth, 2FA, Organizations, API Keys, Bearer, and OpenAPI |
 | [`configs/better-auth-client.ts`](configs/better-auth-client.ts) | Official `better-auth@1.7.31` TypeScript client calling Bloody Auth directly |
+| [`configs/better-auth-ws-client.ts`](configs/better-auth-ws-client.ts) | Official `better-auth@1.7.31` TypeScript client connecting to `bloody_auth.ws` (Cookie, OTT, JWT, Bearer, and close-code handling) |
 
 ### Running a Standalone Server Config
 
