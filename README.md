@@ -95,7 +95,7 @@ Blood uses Git-based package management (no central registry) and targets **Bloo
 
 ### Option 1: Install `bloody_auth` as a Library in Another Blood Project
 
-1. Add transitive grants for `bloody_auth`'s external dependencies (first-party Blood packages plus pure-Blood [`bloody-jose`](https://github.com/aerox0/bloody-jose) `v0.1.0`) to your `package.blood` (or `workspace.blood`):
+1. Add transitive grants for `bloody_auth`'s external dependencies (first-party Blood packages plus pure-Blood [`bloody-jose`](https://github.com/aerox0/bloody-jose) `v0.4.0`) to your `package.blood` (or `workspace.blood`):
 
 ```blood
 Package {
@@ -328,7 +328,7 @@ const { data: session } = await authClient.getSession();
 ```sh
 blood pkg add crypto.awslc --allow-ffi
 blood pkg add tls.awslc --allow-ffi --caps Fs,Random
-blood pkg add github:aerox0/bloody-jose-awslc@v0.1.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.4.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 ```
 
 ```blood
