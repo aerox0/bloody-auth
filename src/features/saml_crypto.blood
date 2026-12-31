@@ -365,13 +365,125 @@ priv fn saml_pkcs1_prefix(hash_name: str) -> Option<Vec<u8>> {
     Option.None
 }
 
+pub fn saml_hash_bytes(hash_name: str, data: [u8]) -> Option<Vec<u8>> {
+    if hash_name == "sha1" {
+        let digest: [u8; 20] = std.crypto.sha1(data)
+        let out: Vec<u8> = Vec.with_capacity<u8>(20u64)
+        out.push_bytes(digest)
+        return Option.Some(out)
+    }
+    let modern: str = if hash_name == "sha256" {
+        "SHA-256"
+    } else if hash_name == "sha384" {
+        "SHA-384"
+    } else if hash_name == "sha512" {
+        "SHA-512"
+    } else {
+        return Option.None
+    }
+    try {
+        Option.Some(bloody_jose.raw_hash_bytes(modern, data)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn saml_rsa_bit_len(n: [u8]) -> u64 {
+    let start: u64 = 0u64
+    while start < n.len() && n[start] == 0u8 {
+        start += 1u64
+    }
+    if start == n.len() {
+        return 0u64
+    }
+    let msb: u8 = n[start]
+    let top_bits: u64 = 0u64
+    while msb > 0u8 {
+        top_bits += 1u64
+        msb = msb >> 1u8
+    }
+    (n.len() - start - 1u64) * 8u64 + top_bits
+}
+
+/// Legacy PKCS#1 v1.5 verifier retained exclusively for SAML `RSA-SHA1`,
+/// WebAuthn `RS1`, and legacy 1024..2047-bit RSA moduli. Modern >= 2048-bit
+/// SHA-256/384/512 RSA verification delegates to `bloody_jose.raw_verify_rsa`.
+pub fn saml_legacy_rsa_verify_pkcs1(
+    hash_name: str,
+    n: [u8],
+    e: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool {
+    if n.len() == 0u64 || n.len() > 1024u64 || e.len() == 0u64 || e.len() > 8u64 {
+        return false
+    }
+    let n_int: std.bigint.BigInt = match saml_bigint_from_bytes(n) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let e_int: std.bigint.BigInt = match saml_bigint_from_bytes(e) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if n_int.is_zero() || n_int.is_neg() || e_int.is_zero() || e_int.is_neg() {
+        return false
+    }
+    let bits: u64 = std.bigint.BigInt.bit_len(n_int.clone())
+    if bits < 1024u64 || bits > 8192u64 {
+        return false
+    }
+    let modulus_bytes: u64 = (bits + 7u64) / 8u64
+    if signature.len() != modulus_bytes {
+        return false
+    }
+    let s: std.bigint.BigInt = match saml_bigint_from_bytes(signature) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if s.is_neg() || s >= n_int.clone() {
+        return false
+    }
+    let m: std.bigint.BigInt = match saml_bigint_modpow(s, e_int, n_int) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let prefix: Vec<u8> = match saml_pkcs1_prefix(hash_name.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let digest: Vec<u8> = match saml_hash_bytes(hash_name, message) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if modulus_bytes < 3u64 + prefix.len() + digest.len() {
+        return false
+    }
+    let expected: Vec<u8> = Vec.with_capacity<u8>(modulus_bytes)
+    expected.push(0x00u8)
+    expected.push(0x01u8)
+    let ps_len: u64 = modulus_bytes - 3u64 - prefix.len() - digest.len()
+    let i: u64 = 0u64
+    while i < ps_len {
+        expected.push(0xffu8)
+        i += 1u64
+    }
+    expected.push(0x00u8)
+    expected.push_bytes(prefix.view_of())
+    expected.push_bytes(digest.view_of())
+    match saml_bigint_from_bytes(expected.view_of()) {
+        .Some(expected_int) => m == expected_int,
+        .None => false,
+    }
+}
+
 pub fn saml_rsa_sign_pkcs1(
     key: SamlRsaPrivateKey,
     hash_name: str,
     message: [u8],
 ) -> Option<Vec<u8>> {
     let prefix: Vec<u8> = saml_pkcs1_prefix(hash_name.clone())?
-    let digest: Vec<u8> = jose_hash_bytes(hash_name, message)?
+    let digest: Vec<u8> = saml_hash_bytes(hash_name, message)?
     let k: u64 = key.n.len()
     if k < 3u64 + prefix.len() + digest.len() {
         return Option.None
@@ -447,7 +559,7 @@ priv fn saml_mgf1(hash_name: str, seed: [u8], mask_len: u64) -> Option<Vec<u8>> 
         input.push(((counter >> 16u32) & 255u32).to_u8())
         input.push(((counter >> 8u32) & 255u32).to_u8())
         input.push((counter & 255u32).to_u8())
-        let digest: Vec<u8> = jose_hash_bytes(hash_name.clone(), input.view_of())?
+        let digest: Vec<u8> = saml_hash_bytes(hash_name.clone(), input.view_of())?
         let mut_i: u64 = 0u64
         while mut_i < digest.len() && out.len() < mask_len {
             out.push(digest[mut_i])
@@ -472,7 +584,7 @@ pub fn saml_rsa_decrypt_oaep(
         return Option.None
     }
     let k: u64 = key.n.len()
-    let l_hash: Vec<u8> = jose_hash_bytes(hash_name.clone(), label)?
+    let l_hash: Vec<u8> = saml_hash_bytes(hash_name.clone(), label)?
     let h_len: u64 = l_hash.len()
     if k < 2u64 * h_len + 2u64 {
         return Option.None

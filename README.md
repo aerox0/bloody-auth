@@ -95,7 +95,7 @@ Blood uses Git-based package management (no central registry) and targets **Bloo
 
 ### Option 1: Install `bloody_auth` as a Library in Another Blood Project
 
-1. Add transitive grants for `bloody_auth`'s first-party Blood dependencies to your `package.blood` (or `workspace.blood`):
+1. Add transitive grants for `bloody_auth`'s external dependencies (first-party Blood packages plus pure-Blood [`bloody-jose`](https://github.com/aerox0/bloody-jose) `v0.1.0`) to your `package.blood` (or `workspace.blood`):
 
 ```blood
 Package {
@@ -108,11 +108,12 @@ Package {
         Grant { via: ["bloody_auth", "sql"], source: .Blood, caps: [.Clock] }
         Grant { via: ["bloody_auth", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["bloody_auth", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["bloody_auth", "bloody_jose"], source: .Git { url: "https://github.com/aerox0/bloody-jose.git" }, caps: [.Clock, .Random] }
     ]
 }
 ```
 
-> Note: If your package already declares `http`, `sql`, or `tls` directly in `deps`, omit the duplicate `Grant` for that direct dependency (Blood allows one `Grant` per transitive target package).
+> Note: If your package already declares `http`, `sql`, `tls`, or `bloody_jose` directly in `deps`, omit the duplicate `Grant` for that direct dependency (Blood allows one `Grant` per transitive target package). `bloody_jose` (`v0.1.0`) is 100% pure Blood with zero FFI and requires only `[.Clock, .Random]`.
 
 2. Install `bloody_auth` with the Blood CLI:
 
@@ -351,6 +352,14 @@ provide {
     }
 }
 ```
+
+`bloody_auth.Defaults` wires `bloody_jose.PureCrypto` automatically over your caller-provided `crypto.Crypto`, so embedded callers need zero extra `provide` entries. With `crypto.awslc.Live`, `bloody_jose.PureCrypto` already accelerates `HS*`, `EdDSA`/`Ed25519`, `A128GCM`/`A256GCM`, and `PBES2-HS256+A128KW` with no extra repository. To also accelerate **RSA** (`RS*`, `PS*`, `RSA-OAEP*`), **NIST EC** (`P-256`/`P-384`/`P-521`), **`X25519`**, **`AES-CBC`** (`A*CBC-HS*`), **`AES-KW`**, **`A192GCM`**, and **`PBES2-HS384`/`512`**, add the optional [`bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc) (`v0.1.0`, `allow_ffi: true`) package and override `bloody_jose.JoseCrypto`:
+
+```sh
+blood pkg add github:aerox0/bloody-jose-awslc@v0.1.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+```
+
+Then provide `bloody_jose_awslc.Sys` and `bloody_jose_awslc.Live` in the inner `provide` block (or directly alongside `bloody_auth.CacheSigner.Default` in standalone `bloody_auth_server_runtime` hosts).
 
 ---
 
