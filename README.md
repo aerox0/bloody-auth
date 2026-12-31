@@ -95,7 +95,7 @@ Blood uses Git-based package management (no central registry) and targets **Bloo
 
 ### Option 1: Install `bloody_auth` as a Library in Another Blood Project
 
-1. Add transitive grants for `bloody_auth`'s external dependencies (first-party Blood packages plus pure-Blood [`bloody-jose`](https://github.com/aerox0/bloody-jose) `v0.4.0`) to your `package.blood` (or `workspace.blood`):
+1. Add transitive grants for `bloody_auth`'s external dependencies (first-party Blood packages plus pure-Blood [`bloody-jose`](https://github.com/aerox0/bloody-jose) `v0.4.2`) to your `package.blood` (or `workspace.blood`):
 
 ```blood
 Package {
@@ -113,12 +113,12 @@ Package {
 }
 ```
 
-> Note: If your package already declares `http`, `sql`, `tls`, or `bloody_jose` directly in `deps`, omit the duplicate `Grant` for that direct dependency (Blood allows one `Grant` per transitive target package). `bloody_jose` (`v0.1.0`) is 100% pure Blood with zero FFI and requires only `[.Clock, .Random]`.
+> Note: If your package already declares `http`, `sql`, `tls`, or `bloody_jose` directly in `deps`, omit the duplicate `Grant` for that direct dependency (Blood allows one `Grant` per transitive target package). `bloody_jose` (`v0.4.2`) is 100% pure Blood with zero FFI and requires only `[.Clock, .Random]`.
 
 2. Install `bloody_auth` with the Blood CLI:
 
 ```sh
-blood pkg add github:aerox0/bloody-auth@v0.1.0 \
+blood pkg add github:aerox0/bloody-auth@v0.2.0 \
   --name bloody_auth \
   --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio
 ```
@@ -328,7 +328,7 @@ const { data: session } = await authClient.getSession();
 ```sh
 blood pkg add crypto.awslc --allow-ffi
 blood pkg add tls.awslc --allow-ffi --caps Fs,Random
-blood pkg add github:aerox0/bloody-jose-awslc@v0.4.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.4.2 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 ```
 
 ```blood
@@ -497,7 +497,7 @@ enabled = true
 
 ### Wire & Runtime Parity at a Glance
 
-| Aspect | Better Auth (`v1.7.31`) | Bloody Auth (`v0.1.0`) |
+| Aspect | Better Auth (`v1.7.31`) | Bloody Auth (`v0.2.0`) |
 | --- | --- | --- |
 | Configuration | TypeScript `betterAuth({ ... })` | Typed Blood code (`bloody_auth.Config`) **or** declarative `config.toml` (standalone & CLIs) |
 | HTTP endpoints | `/api/auth/sign-up/email`, `/api/auth/get-session`, `/api/auth/organization/*`, etc. | Identical paths, methods, status codes, JSON shapes & error codes |
