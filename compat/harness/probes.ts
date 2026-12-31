@@ -556,6 +556,7 @@ const AWSLC_CONSUMER_PACKAGE = `Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "bloody_auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bloody_jose", source: .Git { url: "https://github.com/aerox0/bloody-jose.git", tag: "v0.1.0" }, caps: [.Clock, .Random] }
         Dep { name: "bloody_auth_server_runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
         Dep { name: "crypto", source: .Blood }
         Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
@@ -585,6 +586,7 @@ pub fn main() -> u8 {
         crypto.awslc.Live,
         tls.awslc.Sys,
         tls.awslc.Live,
+        bloody_jose.PureCrypto,
         bloody_auth.OAuthCustomProvider.None,
         bloody_auth.VerificationHooks.None,
         bloody_auth.VerificationCleanup.Default,
