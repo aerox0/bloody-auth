@@ -79,6 +79,10 @@ pub fn authenticate_first_frame(
     bloody_auth.OrganizationServices,
     bloody_auth.SecondaryStorage,
 } {
+    match WsAuthPolicy.validate(policy.clone()) {
+        .Ok(()) => (),
+        .Err(err) => return Result.Err(err),
+    }
     let decoded: http.WsDecoded = http.ws_decode_frame(raw_frame, policy.max_auth_frame_bytes)
     let (frame, consumed): (http.WsFrame, u64) = match decoded {
         .Frame { frame, consumed } => (frame, consumed),
@@ -364,6 +368,7 @@ pub struct WsSocket {
     priv max_message_bytes: u64,
     priv max_fragments: u64,
     priv write_timeout_ms: u64,
+    priv close_timeout_ms: u64,
     priv closed: bool,
 }
 
@@ -421,6 +426,7 @@ pub fn WsSocket.from_detached(
         max_message_bytes: policy.max_message_bytes,
         max_fragments: policy.max_fragments,
         write_timeout_ms: policy.write_timeout_ms,
+        close_timeout_ms: policy.close_timeout_ms,
         closed: false,
     })
 }
@@ -522,13 +528,14 @@ priv fn ws_poll_ready(
     Result.Ok(false)
 }
 
-priv fn ws_send_all(
+priv fn ws_send_all_timeout(
     mut sock: WsSocket,
     data: std.bytes.Bytes,
+    timeout_ms: u64,
 ) -> Result<(), WsAuthError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let total: u64 = data.len()
     let sent: u64 = 0u64
-    let deadline_ns: i64 = std.sys.Clock.wall().ns + (sock.write_timeout_ms.to_i64() * 1_000_000i64)
+    let deadline_ns: i64 = std.sys.Clock.wall().ns + (timeout_ms.to_i64() * 1_000_000i64)
     while sent < total {
         let step: Result<u64, std.sys.IoError> = try {
             Result.Ok(std.sys.Net.send_from(sock.fd, data, sent)?)
@@ -581,6 +588,14 @@ priv fn ws_send_all(
     Result.Ok(())
 }
 
+priv fn ws_send_all(
+    mut sock: WsSocket,
+    data: std.bytes.Bytes,
+) -> Result<(), WsAuthError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let t: u64 = sock.write_timeout_ms
+    ws_send_all_timeout(mut sock, data, t)
+}
+
 /// Sends an unmasked server-to-client UTF-8 text message.
 pub fn WsSocket.send_text(
     mut sock: WsSocket,
@@ -629,14 +644,17 @@ pub fn WsSocket.send_ping(
     ws_send_all(mut sock, encode_ping(payload))
 }
 
-/// Sends an RFC 6455 CLOSE frame and releases both the poller and socket fd.
+/// Sends an RFC 6455 CLOSE frame under a short bounded `close_timeout_ms`
+/// deadline (so stalled/hostile peers never pin workers) and releases both the
+/// poller and socket fd.
 pub fn WsSocket.close(
     move sock: WsSocket,
     code: u16,
     reason: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !sock.closed {
-        let _ = ws_send_all(mut sock, encode_close(code, reason))
+        let close_ms: u64 = sock.close_timeout_ms
+        let _ = ws_send_all_timeout(mut sock, encode_close(code, reason), close_ms)
     }
     let _ = try { std.sys.Poll.close(mut sock.poller)? } catch { _ => () }
     let _ = try { std.sys.Net.close(move sock.fd)? } catch { _ => () }
@@ -729,10 +747,26 @@ pub fn WsSocket.authenticate_first_frame(
                 _ => {
                     match authenticate_first_frame(auth, slice, policy) {
                         .Ok((principal, consumed)) => {
+                            // Zero raw auth credential bytes in RX/scratch buffers immediately.
+                            let wipe_end: u64 = if sock.rx_head + consumed <= sock.rx.len() {
+                                sock.rx_head + consumed
+                            } else {
+                                sock.rx.len()
+                            }
+                            let wi: u64 = sock.rx_head
+                            while wi < wipe_end {
+                                sock.rx[wi] = 0u8
+                                wi += 1u64
+                            }
+                            sock.scratch.clear()
                             ws_rx_consume(mut sock, consumed)
                             return Result.Ok(principal)
                         },
-                        .Err(err) => return Result.Err(err),
+                        .Err(err) => {
+                            std.crypto.Wipe.wipe_in_place(mut sock.rx)
+                            sock.scratch.clear()
+                            return Result.Err(err)
+                        },
                     }
                 },
             }

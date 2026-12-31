@@ -1,0 +1,609 @@
+namespace bloody_auth.ws
+
+// Zero-Poller, 1-FD-per-socket non-blocking RFC 6455 WebSocket connection
+// (`WsConn`) designed for high-scale M:1 `std.sys.Poller` event loops
+// (thousands to tens of thousands of concurrent WebSockets sharing a single
+// `epoll`/`kqueue` instance without hitting `fs.epoll.max_user_instances`).
+
+/// Non-blocking read outcome from `WsConn.try_read_message`.
+@derive(Eq)
+pub enum WsTryMessage {
+    Message { message: WsMessage },
+    WouldBlock,
+    Eof,
+}
+
+/// Pure non-blocking RFC 6455 WebSocket connection owning ONLY `std.os.Fd`
+/// (zero per-connection `std.sys.Poller` / `epoll` instances).
+///
+/// Register `WsConn.fd_borrow(conn)` on your shared `std.sys.Poller` with
+/// `.Readable` (plus `.Writable` whenever `WsConn.has_pending_write(conn)` is
+/// true), drive `WsConn.flush_tx` on writability, and drive
+/// `WsConn.try_authenticate_first_frame` / `WsConn.try_read_message` on
+/// readability.
+pub linear struct WsConn {
+    priv fd: std.os.Fd,
+    priv scratch: std.bytes.Bytes,
+    priv rx: Vec<u8>,
+    priv rx_head: u64,
+    priv tx: Vec<u8>,
+    priv tx_head: u64,
+    priv frag_opcode: u8,
+    priv frag_count: u64,
+    priv frag_buf: Vec<u8>,
+    priv max_frame_bytes: u64,
+    priv max_message_bytes: u64,
+    priv max_fragments: u64,
+    priv max_tx_buffer_bytes: u64,
+    priv closed: bool,
+}
+
+/// Wraps an upgraded `http.DetachedConn` in a non-blocking, zero-Poller
+/// `WsConn`, preserving any trailing pipelined bytes received with the upgrade.
+pub fn WsConn.from_detached(
+    move detached: http.DetachedConn,
+    policy: WsAuthPolicy,
+) -> WsConn needs { std.sys.Net } {
+    let (fd, buffered): (std.os.Fd, std.bytes.Bytes) = http.DetachedConn.into_fd(move detached)
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => () }
+    let rx: Vec<u8> = Vec.with_capacity<u8>(buffered.len() + 512u64)
+    rx.push_bytes(buffered.view_of())
+    WsConn {
+        fd,
+        scratch: std.bytes.Bytes.with_capacity(4096u64),
+        rx,
+        rx_head: 0u64,
+        tx: Vec.new<u8>(),
+        tx_head: 0u64,
+        frag_opcode: 0u8,
+        frag_count: 0u64,
+        frag_buf: Vec.new<u8>(),
+        max_frame_bytes: policy.max_frame_bytes,
+        max_message_bytes: policy.max_message_bytes,
+        max_fragments: policy.max_fragments,
+        max_tx_buffer_bytes: policy.max_tx_buffer_bytes,
+        closed: false,
+    }
+}
+
+/// Borrows the underlying socket descriptor for registration on a shared `std.sys.Poller`.
+pub fn WsConn.fd_borrow(conn: WsConn) -> std.os.BorrowedFd from { conn } {
+    conn.fd.borrow()
+}
+
+/// Returns the raw OS descriptor number for `std.sys.Poll.modify` / `deregister`.
+pub fn WsConn.raw_fd(conn: WsConn) -> i32 {
+    conn.fd.borrow().raw_fd()
+}
+
+/// True when outbound frame bytes are queued and awaiting socket writability.
+pub fn WsConn.has_pending_write(conn: WsConn) -> bool {
+    conn.tx_head < conn.tx.len()
+}
+
+/// True when unread bytes are already buffered in memory (e.g., pipelined
+/// frames after upgrade or coalesced TCP reads) so callers can drain without
+/// waiting for another `Poll.wait` cycle.
+pub fn WsConn.has_buffered_rx(conn: WsConn) -> bool {
+    conn.rx_head < conn.rx.len()
+}
+
+/// True once a `CLOSE` frame or EOF has ended this connection.
+pub fn WsConn.is_closed(conn: WsConn) -> bool {
+    conn.closed
+}
+
+priv fn ws_conn_rx_len(conn: WsConn) -> u64 {
+    if conn.rx_head >= conn.rx.len() {
+        0u64
+    } else {
+        conn.rx.len() - conn.rx_head
+    }
+}
+
+priv fn ws_conn_rx_consume(mut conn: WsConn, consumed: u64) {
+    conn.rx_head += consumed
+    if conn.rx_head >= conn.rx.len() {
+        conn.rx.clear()
+        conn.rx_head = 0u64
+        return
+    }
+    if conn.rx_head >= 4096u64 {
+        let rem: u64 = conn.rx.len() - conn.rx_head
+        let next: Vec<u8> = Vec.with_capacity<u8>(rem)
+        next.push_bytes(conn.rx.view_of()[conn.rx_head..conn.rx.len()])
+        conn.rx.clear()
+        conn.rx.push_bytes(next.view_of())
+        conn.rx_head = 0u64
+    }
+}
+
+priv fn ws_conn_tx_len(conn: WsConn) -> u64 {
+    if conn.tx_head >= conn.tx.len() {
+        0u64
+    } else {
+        conn.tx.len() - conn.tx_head
+    }
+}
+
+/// Drains queued outbound bytes non-blockingly. Returns `Ok(true)` when the
+/// outbound queue is completely empty, `Ok(false)` when `WouldBlock` paused
+/// flushing (register `.Writable` on your shared `Poller` and call again).
+pub fn WsConn.flush_tx(mut conn: WsConn) -> Result<bool, WsAuthError> needs { std.sys.Net } {
+    while conn.tx_head < conn.tx.len() {
+        let rem: u64 = conn.tx.len() - conn.tx_head
+        let chunk_len: u64 = if rem > 16_384u64 { 16_384u64 } else { rem }
+        let out_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk_len)
+        out_bytes.push_bytes(conn.tx.view_of()[conn.tx_head..conn.tx_head + chunk_len])
+        let step: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(conn.fd, out_bytes, 0u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match step {
+            .Ok(0u64) => {
+                conn.closed = true
+                return Result.Err(WsAuthError.new(
+                    500u16,
+                    WS_CLOSE_NORMAL,
+                    "io_closed",
+                    "WebSocket peer closed connection during write",
+                ))
+            },
+            .Ok(n) => {
+                conn.tx_head += n
+                if conn.tx_head >= conn.tx.len() {
+                    conn.tx.clear()
+                    conn.tx_head = 0u64
+                } else if conn.tx_head >= 4096u64 {
+                    let left: u64 = conn.tx.len() - conn.tx_head
+                    let next: Vec<u8> = Vec.with_capacity<u8>(left)
+                    next.push_bytes(conn.tx.view_of()[conn.tx_head..conn.tx.len()])
+                    conn.tx.clear()
+                    conn.tx.push_bytes(next.view_of())
+                    conn.tx_head = 0u64
+                }
+            },
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    return Result.Ok(false)
+                }
+                conn.closed = true
+                return Result.Err(WsAuthError.new(
+                    500u16,
+                    WS_CLOSE_NORMAL,
+                    "io_write_error",
+                    "WebSocket write failed",
+                ))
+            },
+        }
+    }
+    Result.Ok(true)
+}
+
+priv fn ws_conn_queue_frame(
+    mut conn: WsConn,
+    frame_bytes: std.bytes.Bytes,
+) -> Result<bool, WsAuthError> needs { std.sys.Net } {
+    let pending: u64 = ws_conn_tx_len(conn)
+    if pending + frame_bytes.len() > conn.max_tx_buffer_bytes {
+        return Result.Err(WsAuthError.new(
+            503u16,
+            WS_CLOSE_MESSAGE_TOO_BIG,
+            "slow_consumer",
+            "outbound WebSocket TX buffer exceeded max_tx_buffer_bytes",
+        ))
+    }
+    // Fast path: when queue is empty, attempt direct non-blocking send before buffering.
+    if pending == 0u64 {
+        let step: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(conn.fd, frame_bytes, 0u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match step {
+            .Ok(n) => {
+                if n >= frame_bytes.len() {
+                    return Result.Ok(true)
+                }
+                if n == 0u64 {
+                    conn.closed = true
+                    return Result.Err(WsAuthError.new(
+                        500u16,
+                        WS_CLOSE_NORMAL,
+                        "io_closed",
+                        "WebSocket peer closed connection during write",
+                    ))
+                }
+                conn.tx.push_bytes(frame_bytes.view_of()[n..frame_bytes.len()])
+                return Result.Ok(false)
+            },
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    conn.tx.push_bytes(frame_bytes.view_of())
+                    return Result.Ok(false)
+                }
+                conn.closed = true
+                return Result.Err(WsAuthError.new(
+                    500u16,
+                    WS_CLOSE_NORMAL,
+                    "io_write_error",
+                    "WebSocket write failed",
+                ))
+            },
+        }
+    }
+    conn.tx.push_bytes(frame_bytes.view_of())
+    WsConn.flush_tx(mut conn)
+}
+
+/// Queues (and immediately tries to flush) an unmasked server-to-client TEXT frame.
+pub fn WsConn.queue_text(
+    mut conn: WsConn,
+    text: str,
+) -> Result<bool, WsAuthError> needs { std.sys.Net } {
+    if conn.closed {
+        return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_NORMAL,
+            "socket_closed",
+            "WebSocket is already closed",
+        ))
+    }
+    ws_conn_queue_frame(mut conn, encode_text(text))
+}
+
+/// Queues (and immediately tries to flush) an unmasked server-to-client BINARY frame.
+pub fn WsConn.queue_binary(
+    mut conn: WsConn,
+    payload: [u8],
+) -> Result<bool, WsAuthError> needs { std.sys.Net } {
+    if conn.closed {
+        return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_NORMAL,
+            "socket_closed",
+            "WebSocket is already closed",
+        ))
+    }
+    ws_conn_queue_frame(mut conn, encode_binary(payload))
+}
+
+/// Queues (and immediately tries to flush) an unmasked server-to-client PING frame.
+pub fn WsConn.queue_ping(
+    mut conn: WsConn,
+    payload: [u8],
+) -> Result<bool, WsAuthError> needs { std.sys.Net } {
+    if conn.closed {
+        return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_NORMAL,
+            "socket_closed",
+            "WebSocket is already closed",
+        ))
+    }
+    ws_conn_queue_frame(mut conn, encode_ping(payload))
+}
+
+/// Non-blocking single-attempt CLOSE frame flush + linear OS fd close.
+/// Never blocks the caller's event loop, even if the peer's TCP window is full.
+pub fn WsConn.close(
+    move conn: WsConn,
+    code: u16,
+    reason: str,
+) needs { std.sys.Net } {
+    let WsConn { fd, rx, closed, .. } = move conn
+    if !closed {
+        let close_bytes: std.bytes.Bytes = encode_close(code, reason)
+        let _ = try { std.sys.Net.send_from(fd, close_bytes, 0u64)? } catch { _ => 0u64 }
+    }
+    std.crypto.Wipe.wipe_in_place(mut rx)
+    let _ = try { std.sys.Net.close(move fd)? } catch { _ => () }
+}
+
+priv enum ConnRecvStep {
+    GotBytes,
+    WouldBlock,
+    Eof,
+}
+
+priv fn ws_conn_recv_once(
+    mut conn: WsConn,
+    max_chunk: u64,
+) -> Result<ConnRecvStep, WsAuthError> needs { std.sys.Net } {
+    conn.scratch.clear()
+    let got: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.recv_upto(conn.fd, mut conn.scratch, max_chunk)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match got {
+        .Ok(0u64) => Result.Ok(.Eof),
+        .Ok(_) => {
+            conn.rx.push_bytes(conn.scratch.view_of())
+            Result.Ok(.GotBytes)
+        },
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.WouldBlock {
+                Result.Ok(.WouldBlock)
+            } else {
+                Result.Err(WsAuthError.new(
+                    500u16,
+                    WS_CLOSE_NORMAL,
+                    "io_read_error",
+                    "WebSocket read failed",
+                ))
+            }
+        },
+    }
+}
+
+/// Non-blocking first-frame authentication for multiplexed event loops.
+/// Returns:
+/// - `Ok(Some(principal))` once the masked JSON auth frame succeeds (wiping raw
+///   credential bytes from RX/scratch memory immediately)
+/// - `Ok(None)` when the socket would block or needs more bytes (caller checks
+///   `auth_timeout_ms` on its shared timer wheel!)
+/// - `Err(err)` on protocol violation, oversized frame, EOF, or invalid auth
+pub fn WsConn.try_authenticate_first_frame(
+    auth: bloody_auth.Auth,
+    mut conn: WsConn,
+    policy: WsAuthPolicy,
+) -> Result<Option<WsPrincipal>, WsAuthError> needs {
+    std.sys.Net,
+    http.Client,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.SecondaryStorage,
+} {
+    WsAuthPolicy.validate(policy.clone())?
+    let max_wire: u64 = policy.max_auth_frame_bytes + 14u64
+    let mut_reads: u64 = 0u64
+    while mut_reads < 16u64 {
+        let avail: u64 = ws_conn_rx_len(conn)
+        if avail >= 2u64 {
+            let slice: [u8] = conn.rx.view_of()[conn.rx_head..conn.rx.len()]
+            match http.ws_decode_frame(slice, policy.max_auth_frame_bytes) {
+                .Incomplete => (),
+                _ => {
+                    match authenticate_first_frame(auth, slice, policy) {
+                        .Ok((principal, consumed)) => {
+                            let wipe_end: u64 = if conn.rx_head + consumed <= conn.rx.len() {
+                                conn.rx_head + consumed
+                            } else {
+                                conn.rx.len()
+                            }
+                            let wi: u64 = conn.rx_head
+                            while wi < wipe_end {
+                                conn.rx[wi] = 0u8
+                                wi += 1u64
+                            }
+                            conn.scratch.clear()
+                            ws_conn_rx_consume(mut conn, consumed)
+                            return Result.Ok(.Some(principal))
+                        },
+                        .Err(err) => {
+                            std.crypto.Wipe.wipe_in_place(mut conn.rx)
+                            conn.scratch.clear()
+                            return Result.Err(err)
+                        },
+                    }
+                },
+            }
+        }
+        if avail > max_wire {
+            std.crypto.Wipe.wipe_in_place(mut conn.rx)
+            conn.scratch.clear()
+            return Result.Err(WsAuthError.new(
+                413u16,
+                WS_CLOSE_PAYLOAD_TOO_LARGE,
+                "auth_frame_too_large",
+                "WebSocket auth frame exceeds max_auth_frame_bytes",
+            ))
+        }
+        match ws_conn_recv_once(mut conn, 4096u64)? {
+            .GotBytes => mut_reads += 1u64,
+            .WouldBlock => return Result.Ok(.None),
+            .Eof => return Result.Err(WsAuthError.new(
+                401u16,
+                WS_CLOSE_UNAUTHORIZED,
+                "eof_before_auth",
+                "peer closed WebSocket before sending auth frame",
+            )),
+        }
+    }
+    Result.Ok(.None)
+}
+
+/// Non-blocking RFC 6455 message read with persistent cross-call fragmented
+/// message reassembly and interleaved PING (auto-queued PONG), PONG, and CLOSE.
+pub fn WsConn.try_read_message(
+    mut conn: WsConn,
+) -> Result<WsTryMessage, WsAuthError> needs { std.sys.Net } {
+    if conn.closed {
+        return Result.Ok(.Eof)
+    }
+    let max_wire: u64 = conn.max_frame_bytes + 14u64
+    let mut_steps: u64 = 0u64
+    while mut_steps < 128u64 {
+        let avail: u64 = ws_conn_rx_len(conn)
+        if avail >= 2u64 {
+            let slice: [u8] = conn.rx.view_of()[conn.rx_head..conn.rx.len()]
+            match http.ws_decode_frame(slice, conn.max_frame_bytes) {
+                .Incomplete => (),
+                .TooLarge { .. } => return Result.Err(WsAuthError.new(
+                    413u16,
+                    WS_CLOSE_MESSAGE_TOO_BIG,
+                    "frame_too_large",
+                    "WebSocket frame exceeds max_frame_bytes",
+                )),
+                .Malformed => return Result.Err(WsAuthError.new(
+                    400u16,
+                    WS_CLOSE_PROTOCOL_ERROR,
+                    "malformed_frame",
+                    "malformed WebSocket frame",
+                )),
+                .Frame { frame, consumed } => {
+                    ws_conn_rx_consume(mut conn, consumed)
+                    if !frame.masked {
+                        return Result.Err(WsAuthError.new(
+                            400u16,
+                            WS_CLOSE_PROTOCOL_ERROR,
+                            "unmasked_client_frame",
+                            "RFC 6455 requires client frames to be masked",
+                        ))
+                    }
+                    if frame.opcode == http.WS_OPCODE_PING {
+                        let _ = ws_conn_queue_frame(mut conn, encode_pong(frame.payload.view_of()))?
+                        mut_steps += 1u64
+                        continue
+                    }
+                    if frame.opcode == http.WS_OPCODE_PONG {
+                        mut_steps += 1u64
+                        continue
+                    }
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let code: u16 = if frame.payload.len() >= 2u64 {
+                            (frame.payload[0u64].to_u16() << 8u16) | frame.payload[1u64].to_u16()
+                        } else {
+                            WS_CLOSE_NORMAL
+                        }
+                        let reason: str = if frame.payload.len() > 2u64 {
+                            bytes_to_str_opt(frame.payload.view_of()[2u64..frame.payload.len()]) ?? "".clone()
+                        } else {
+                            "".clone()
+                        }
+                        let _ = ws_conn_queue_frame(mut conn, encode_close(code, "".clone()))
+                        conn.closed = true
+                        return Result.Ok(.Message { message: .Close { code, reason } })
+                    }
+                    if frame.opcode == http.WS_OPCODE_CONTINUATION {
+                        if conn.frag_opcode == 0u8 {
+                            return Result.Err(WsAuthError.new(
+                                400u16,
+                                WS_CLOSE_PROTOCOL_ERROR,
+                                "unexpected_continuation",
+                                "received CONTINUATION frame without active fragmented message",
+                            ))
+                        }
+                        conn.frag_count += 1u64
+                        if conn.frag_count > conn.max_fragments {
+                            return Result.Err(WsAuthError.new(
+                                413u16,
+                                WS_CLOSE_MESSAGE_TOO_BIG,
+                                "too_many_fragments",
+                                "fragmented WebSocket message exceeded max_fragments",
+                            ))
+                        }
+                        if conn.frag_buf.len() + frame.payload.len() > conn.max_message_bytes {
+                            return Result.Err(WsAuthError.new(
+                                413u16,
+                                WS_CLOSE_MESSAGE_TOO_BIG,
+                                "message_too_large",
+                                "reassembled WebSocket message exceeded max_message_bytes",
+                            ))
+                        }
+                        conn.frag_buf.push_bytes(frame.payload.view_of())
+                        if frame.fin {
+                            let op: u8 = conn.frag_opcode
+                            let assembled: Vec<u8> = Vec.with_capacity<u8>(conn.frag_buf.len())
+                            assembled.push_bytes(conn.frag_buf.view_of())
+                            conn.frag_buf.clear()
+                            conn.frag_opcode = 0u8
+                            conn.frag_count = 0u64
+                            if op == http.WS_OPCODE_TEXT {
+                                let text: str = match bytes_to_str_opt(assembled.view_of()) {
+                                    .Some(s) => s,
+                                    .None => return Result.Err(WsAuthError.new(
+                                        400u16,
+                                        WS_CLOSE_INVALID_DATA,
+                                        "invalid_utf8",
+                                        "reassembled WebSocket text message is not valid UTF-8",
+                                    )),
+                                }
+                                return Result.Ok(.Message { message: .Text { text } })
+                            }
+                            return Result.Ok(.Message { message: .Binary { data: assembled } })
+                        }
+                        mut_steps += 1u64
+                        continue
+                    }
+                    if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY {
+                        if conn.frag_opcode != 0u8 {
+                            return Result.Err(WsAuthError.new(
+                                400u16,
+                                WS_CLOSE_PROTOCOL_ERROR,
+                                "interleaved_data_frame",
+                                "received new data frame before previous fragmented message finished",
+                            ))
+                        }
+                        if frame.fin {
+                            if frame.opcode == http.WS_OPCODE_TEXT {
+                                let text: str = match bytes_to_str_opt(frame.payload.view_of()) {
+                                    .Some(s) => s,
+                                    .None => return Result.Err(WsAuthError.new(
+                                        400u16,
+                                        WS_CLOSE_INVALID_DATA,
+                                        "invalid_utf8",
+                                        "WebSocket text frame is not valid UTF-8",
+                                    )),
+                                }
+                                return Result.Ok(.Message { message: .Text { text } })
+                            }
+                            return Result.Ok(.Message { message: .Binary { data: frame.payload } })
+                        }
+                        if frame.payload.len() > conn.max_message_bytes {
+                            return Result.Err(WsAuthError.new(
+                                413u16,
+                                WS_CLOSE_MESSAGE_TOO_BIG,
+                                "message_too_large",
+                                "WebSocket message exceeded max_message_bytes",
+                            ))
+                        }
+                        conn.frag_opcode = frame.opcode
+                        conn.frag_count = 1u64
+                        conn.frag_buf.clear()
+                        conn.frag_buf.push_bytes(frame.payload.view_of())
+                        mut_steps += 1u64
+                        continue
+                    }
+                    return Result.Err(WsAuthError.new(
+                        400u16,
+                        WS_CLOSE_PROTOCOL_ERROR,
+                        "unsupported_frame",
+                        "unsupported WebSocket opcode",
+                    ))
+                },
+            }
+        }
+        if avail > max_wire {
+            return Result.Err(WsAuthError.new(
+                413u16,
+                WS_CLOSE_MESSAGE_TOO_BIG,
+                "frame_too_large",
+                "WebSocket frame exceeds max_frame_bytes",
+            ))
+        }
+        match ws_conn_recv_once(mut conn, 4096u64)? {
+            .GotBytes => mut_steps += 1u64,
+            .WouldBlock => return Result.Ok(.WouldBlock),
+            .Eof => {
+                conn.closed = true
+                return Result.Ok(.Eof)
+            },
+        }
+    }
+    Result.Ok(.WouldBlock)
+}

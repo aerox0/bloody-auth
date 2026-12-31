@@ -27,10 +27,10 @@ Because upstream Better Auth `v1.7.31` has no WebSocket plugin, `bloody_auth.ws`
    - Query-string tickets (`?ticket=...`) are **disabled by default** (`allow_query_ticket = false`) to prevent access-log and proxy leaks.
    - `WsPrincipal` intentionally does **not** derive `Show` — use `WsPrincipal.summary(p)` for safe redacted logging.
    - `WsAuthError` carries sanitized error codes and messages only.
-5. **Production `WsSocket` over `http.DetachedConn`:**
-   - Non-blocking socket I/O with a reusable `std.sys.Poller` for real wall-clock `auth_timeout_ms` (`4408`), `read_message_timeout`, and `write_timeout_ms` deadlines (zero busy-wait polling, EINTR-safe, no redundant `Poll.modify` syscalls).
-   - O(1) amortized head-cursor RX buffer (compacts only when empty or `rx_head >= 4 KiB`).
-   - Full RFC 6455 §5.4 fragmented `TEXT`/`BINARY` reassembly bounded by `max_frame_bytes`, `max_message_bytes`, and `max_fragments`, with strict client-mask enforcement (`1002`), UTF-8 validation (`1007`), and interleaved `PING` (auto-`PONG`), `PONG`, and `CLOSE` handling.
+5. **Two production connection primitives over `http.DetachedConn`:**
+   - **`WsSocket`** (ergonomic 1-task-per-connection): non-blocking I/O with a reusable `std.sys.Poller` for real wall-clock `auth_timeout_ms` (`4408`), `read_message_timeout`, `write_timeout_ms`, and short `close_timeout_ms` (`250 ms` so stalled peers never pin workers).
+   - **`WsConn`** (C10K+ multiplexed event-loop primitive): **zero per-connection `std.sys.Poller`** (1 OS fd per socket total — never hits Linux `fs.epoll.max_user_instances`), non-blocking `try_authenticate_first_frame` / `try_read_message` / `queue_text` / `flush_tx` with bounded `max_tx_buffer_bytes` slow-consumer backpressure and instant non-blocking `WsConn.close`.
+   - Both wipe raw first-frame auth credentials from memory immediately after verification (`std.crypto.Wipe.wipe_in_place`), use O(1) amortized head-cursor RX buffering, and implement full RFC 6455 §5.4 fragmented `TEXT`/`BINARY` reassembly bounded by `max_frame_bytes`, `max_message_bytes`, and `max_fragments`, strict client-mask enforcement (`1002`), UTF-8 validation (`1007`), and interleaved `PING` (auto-`PONG`), `PONG`, and `CLOSE`.
 6. **Live mid-connection revocation (`WsSessionGuard`):**
    - Periodically re-verifies active connections against the session store + Admin ban status (for Cookie/Bearer/OTT) or JWT expiry + JWKS signature re-verification (for JWT), closing zombie sockets cleanly with `4440` (`session_revoked`), `4403` (`user_banned`), or `4401` (`jwt_expired`).
 
@@ -252,10 +252,14 @@ Key `WsAuthPolicy` defaults:
 - `reverify_jwt_signature = true`
 - `auth_timeout_ms = 5_000`
 - `write_timeout_ms = 5_000`
+- `close_timeout_ms = 250`
+- `max_tx_buffer_bytes = 524_288` (512 KiB slow-consumer cap for `WsConn`)
 - `reverify_interval_ms = 30_000`
 - `max_auth_frame_bytes = 4_096`
 - `max_frame_bytes = 65_536`
 - `max_message_bytes = 262_144` (256 KiB)
 - `max_fragments = 64`
+
+Call `WsAuthPolicy.validate(policy)` at startup to fail fast on invalid limits or control characters (also enforced automatically on every upgrade/auth entrypoint). All HTTP error responses emit `Cache-Control: no-store`, and `426 Upgrade Required` includes `Sec-WebSocket-Version: 13` per RFC 6455 §4.4.
 
 See [`examples/websocket_auth.blood`](../examples/websocket_auth.blood) for a runnable end-to-end example (`blood run bloody_auth_examples.websocket_auth.main`).

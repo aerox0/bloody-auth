@@ -1218,3 +1218,346 @@ test "ws_live_tcp_upgrade_fragmentation_timeout_and_revocation" {
         }
     }
 }
+
+test "ws_policy_validation_http_headers_and_subprotocol_tokens" {
+    // 1. Default policy is valid
+    assert WsAuthPolicy.validate(WsAuthPolicy.default()) is Result.Ok
+
+    // 2. Empty allowed_methods fails closed
+    let empty_pol: WsAuthPolicy = WsAuthPolicy {
+        allowed_methods: Vec.new<WsAuthMethod>(),
+    }
+    assert WsAuthPolicy.validate(empty_pol) is Result.Err
+
+    // 3. Inverted max_message_bytes < max_frame_bytes fails closed
+    let inverted_pol: WsAuthPolicy = WsAuthPolicy {
+        max_frame_bytes: 8192u64,
+        max_message_bytes: 1024u64,
+        ..WsAuthPolicy.default()
+    }
+    assert WsAuthPolicy.validate(inverted_pol) is Result.Err
+
+    // 4. Control character in query_param_name fails closed
+    let ctl_pol: WsAuthPolicy = WsAuthPolicy {
+        query_param_name: "ticket\r\n".clone(),
+        ..WsAuthPolicy.default()
+    }
+    assert WsAuthPolicy.validate(ctl_pol) is Result.Err
+
+    // 5. 426 Upgrade Required includes RFC 6455 §4.4 Sec-WebSocket-Version: 13 + Cache-Control: no-store
+    let err_426: WsAuthError = WsAuthError.new(
+        426u16,
+        WS_CLOSE_BAD_REQUEST,
+        "unsupported_ws_version",
+        "Sec-WebSocket-Version must be 13",
+    )
+    let resp_426: http.Response = WsAuthError.to_http_response(err_426)
+    assert resp_426.status == 426u16
+    assert find_opt(resp_426.headers.lower(), "sec-websocket-version: 13".clone()) is Option.Some { .. }
+    assert find_opt(resp_426.headers.lower(), "cache-control: no-store".clone()) is Option.Some { .. }
+
+    // 6. 401/403 always include Cache-Control: no-store
+    let resp_401: http.Response = WsAuthError.to_http_response(
+        WsAuthError.new(401u16, WS_CLOSE_UNAUTHORIZED, "unauthorized", "nope"),
+    )
+    assert find_opt(resp_401.headers.lower(), "cache-control: no-store".clone()) is Option.Some { .. }
+
+    // 7. RFC 7230 token validation for Sec-WebSocket-Protocol
+    assert is_valid_http_token("graphql-ws".clone())
+    assert is_valid_http_token("chat.v1".clone())
+    assert !is_valid_http_token("bad token".clone())
+    assert !is_valid_http_token("bad;param=1".clone())
+    assert !is_valid_http_token("".clone())
+    assert build_101_head("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".clone(), .Some("bad;token".clone())) is Result.Err
+}
+
+priv layer MultiplexConnExchange(
+    auth: bloody_auth.Auth,
+    conn_ch: std.sync.Channel<http.DetachedConn>,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let pol: http.RoutePolicy = http.RoutePolicy {
+            max_body: .Some(65_536u64),
+            body_plan: http.BodyPlan.Buffer { max_bytes: .Some(65_536u64) },
+        }
+        b.add(http.Method.Get, "/ws/mux", 1u32, pol)?
+    }
+
+    fn handle(
+        _meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        match prepare_deferred_upgrade(auth.clone(), req, WsAuthPolicy.default()) {
+            .Ok(deferred) => http.Outcome.Upgrade {
+                head: deferred.response_head,
+                flight: http.FlightId.new(1u64),
+            },
+            .Err(resp) => http.Outcome.Reply(resp),
+        }
+    }
+
+    fn on_upgrade(
+        _meta: http.RequestMeta,
+        _flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        match std.sync.Channel.try_send<http.DetachedConn>(conn_ch, move detached) {
+            .Ok(()) => .None,
+            .Err(.Full { item }) => .Some(move item),
+            .Err(.Closed { item }) => .Some(move item),
+        }
+    }
+}
+
+test "ws_conn_multiplexed_single_poller_zero_extra_epoll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(
+            http.ServerConfig {
+                port: 0u16,
+                drain_ms: 500u64,
+                ..http.ServerConfig {}
+            },
+        )?
+        defer http.ServerHandle.release(move handle)
+        let port: u16 = http.BoundServer.port(server)
+        let srv_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+        defer std.sync.Channel.close_drain<http.BoundServer>(
+            move srv_ch,
+            |move s: http.BoundServer| -> () { http.BoundServer.close(move s) },
+        )
+        match std.sync.Channel.send<http.BoundServer>(srv_ch, move server) {
+            .Ok(()) => (),
+            .Err(.Closed { item }) => http.BoundServer.close(move item),
+            .Err(.Full { item }) => http.BoundServer.close(move item),
+        }
+        let conn_ch: std.sync.Channel<http.DetachedConn> = std.sync.Channel.new<http.DetachedConn>(32u64)
+        defer std.sync.Channel.close_drain<http.DetachedConn>(
+            move conn_ch,
+            |move d: http.DetachedConn| -> () { http.DetachedConn.close(move d) },
+        )
+        let ready_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let stop_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move stop_ch)
+
+        scope {
+            let server_task = fork {
+                provide {
+                    std.sys.Host,
+                    crypto.Unaudited,
+                    tls.Unaudited,
+                    sql.sqlite.Memory,
+                    http.Client.Stub(http.ClientStubConfig.empty()),
+                    bloody_auth.Defaults,
+                } {
+                    let _ = try {
+                        let cfg: bloody_auth.Config = ws_test_config(false, false, false, false)
+                        let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+                        bloody_auth.apply(expected)?
+                        let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+                        let srv: http.BoundServer = std.sync.Channel.recv<http.BoundServer>(srv_ch)?
+                        let _ = std.sync.Channel.send<bool>(ready_ch, true)
+
+                        provide {
+                            MultiplexConnExchange(auth, conn_ch),
+                            http.Ticker.None,
+                            http.SseHub.None,
+                            http.WorkerLane.None,
+                            http.PipeLane.None,
+                        } {
+                            let _ = try { http.BoundServer.run(move srv)? } catch { _ => () }
+                        }
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+
+            // ONE single-Poller event loop serving ALL 12 simultaneous WsConn sockets
+            // with ZERO per-connection epoll/Poller instances!
+            let mux_task = fork {
+                provide { std.sys.Host } {
+                    let _ = try {
+                        let poller: std.sys.Poller = std.sys.Poll.open()?
+                        defer std.sys.Poll.close(mut poller) ?? ()
+                        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
+                        let slots: Vec<Option<WsConn>> = Vec.new<Option<WsConn>>()
+                        let policy: WsAuthPolicy = WsAuthPolicy.default()
+                        let mut_closed_count: u64 = 0u64
+                        let mut_stopping: bool = false
+
+                        while !mut_stopping || mut_closed_count < slots.len() {
+                            if !mut_stopping && (std.sync.Channel.try_recv<bool>(stop_ch) is Result.Ok) {
+                                mut_stopping = true
+                            }
+                            while true {
+                                match std.sync.Channel.try_recv<http.DetachedConn>(conn_ch) {
+                                    .Ok(detached) => {
+                                        let c: WsConn = WsConn.from_detached(move detached, policy.clone())
+                                        let idx: u64 = slots.len()
+                                        let _ = try {
+                                            std.sys.Poll.register_fd(
+                                                mut poller,
+                                                WsConn.fd_borrow(c),
+                                                std.sys.Token { raw: idx + 1u64 },
+                                                std.sys.Interest.of(.Readable),
+                                            )?
+                                        } catch {
+                                            _ => (),
+                                        }
+                                        slots.push(.Some(move c))
+                                    },
+                                    .Err(_) => break,
+                                }
+                            }
+                            let n: u64 = try {
+                                std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000u64))?
+                            } catch {
+                                _ => 0u64,
+                            }
+                            let ei: u64 = 0u64
+                            while ei < n {
+                                let slot_idx: u64 = events[ei].token.raw - 1u64
+                                if slot_idx < slots.len() {
+                                    let cur: Option<WsConn> = std.mem.replace<Option<WsConn>>(mut slots[slot_idx], .None)
+                                    match cur {
+                                        .Some(conn) => {
+                                            let mut_keep: bool = true
+                                            let _ = WsConn.flush_tx(mut conn)
+                                            while true {
+                                                match WsConn.try_read_message(mut conn) {
+                                                    .Ok(.Message { message: .Text { text } }) => {
+                                                        let _ = WsConn.queue_text(mut conn, "mux:${text}")
+                                                    },
+                                                    .Ok(.Message { message: .Close { .. } }) => {
+                                                        mut_keep = false
+                                                        break
+                                                    },
+                                                    .Ok(.Eof) => {
+                                                        mut_keep = false
+                                                        break
+                                                    },
+                                                    .Ok(.WouldBlock) => break,
+                                                    .Err(_) => {
+                                                        mut_keep = false
+                                                        break
+                                                    },
+                                                    _ => (),
+                                                }
+                                            }
+                                            if mut_keep {
+                                                let old: Option<WsConn> = std.mem.replace<Option<WsConn>>(mut slots[slot_idx], .Some(move conn))
+                                                match old {
+                                                    .Some(prev) => WsConn.close(move prev, WS_CLOSE_NORMAL, "".clone()),
+                                                    .None => (),
+                                                }
+                                            } else {
+                                                let _ = try { std.sys.Poll.deregister(mut poller, WsConn.raw_fd(conn))? } catch { _ => () }
+                                                WsConn.close(move conn, WS_CLOSE_NORMAL, "bye".clone())
+                                                mut_closed_count += 1u64
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                                ei += 1u64
+                            }
+                        }
+                        for opt in move slots {
+                            match opt {
+                                .Some(conn) => WsConn.close(move conn, WS_CLOSE_NORMAL, "shutdown".clone()),
+                                .None => (),
+                            }
+                        }
+                    } catch {
+                        _ => (),
+                    }
+                }
+            }
+            defer mux_task.join()
+            defer server_task.join()
+            defer {
+                let _ = std.sync.Channel.try_send<bool>(stop_ch, true)
+                http.ServerHandle.shutdown(handle)
+            }
+
+            let _ = std.sync.Channel.recv<bool>(ready_ch)?
+            let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+
+            // Open 12 simultaneous WebSockets ALL multiplexed onto ONE single Poller!
+            let fds: Vec<std.os.Fd> = Vec.with_capacity(12u64)
+            defer {
+                for fd in move fds {
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            let rxs: Vec<Vec<u8>> = Vec.with_capacity(12u64)
+            let i: u64 = 0u64
+            while i < 12u64 {
+                let fd: std.os.Fd = tcp_connect_loopback(port)?
+                fds.push(move fd)
+                let req_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                req_bytes.push_str(
+                    "GET /ws/mux HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                )
+                tcp_send_all(fds[i], req_bytes)?
+                let rx: Vec<u8> = Vec.new<u8>()
+                let head: str = tcp_read_http_head(fds[i], mut rx)?
+                assert head.starts_with("HTTP/1.1 101")
+                rxs.push(rx)
+                i += 1u64
+            }
+
+            // Send fragmented TEXT + interleaved PING on ALL 12 sockets concurrently!
+            let j: u64 = 0u64
+            while j < 12u64 {
+                let f1: std.bytes.Bytes = http.ws_encode_frame(
+                    false,
+                    http.WS_OPCODE_TEXT,
+                    std.bytes.of_str("sock-${std.text.show(j)}-").view_of(),
+                    .Some(mask),
+                )
+                let ping: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_PING,
+                    std.bytes.of_str("p${std.text.show(j)}").view_of(),
+                    .Some(mask),
+                )
+                let f2: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_CONTINUATION,
+                    std.bytes.of_str("ok").view_of(),
+                    .Some(mask),
+                )
+                tcp_send_all(fds[j], f1)?
+                tcp_send_all(fds[j], ping)?
+                tcp_send_all(fds[j], f2)?
+                j += 1u64
+            }
+
+            // Verify PONG + reassembled TEXT reply on ALL 12 sockets, then close cleanly!
+            let k: u64 = 0u64
+            while k < 12u64 {
+                let rx_k: Vec<u8> = rxs[k].clone()
+                let pong: http.WsFrame = tcp_read_ws_frame(fds[k], mut rx_k)?
+                assert pong.opcode == http.WS_OPCODE_PONG
+                assert (bytes_to_str_opt(pong.payload.view_of()) ?? "".clone()) == "p${std.text.show(k)}"
+                let reply: http.WsFrame = tcp_read_ws_frame(fds[k], mut rx_k)?
+                assert reply.opcode == http.WS_OPCODE_TEXT
+                assert (bytes_to_str_opt(reply.payload.view_of()) ?? "".clone()) == "mux:sock-${std.text.show(k)}-ok"
+                let close_payload: Vec<u8> = Vec.new<u8>()
+                close_payload.push(0x03u8)
+                close_payload.push(0xE8u8)
+                let close_f: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_CLOSE,
+                    close_payload.view_of(),
+                    .Some(mask),
+                )
+                tcp_send_all(fds[k], close_f)?
+                k += 1u64
+            }
+        }
+    }
+}

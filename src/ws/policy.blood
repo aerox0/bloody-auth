@@ -31,7 +31,9 @@ pub const DEFAULT_MAX_FRAGMENTS: u64 = 64u64
 pub const DEFAULT_MAX_AUTH_FRAME_BYTES: u64 = 4_096u64
 pub const DEFAULT_AUTH_TIMEOUT_MS: u64 = 5_000u64
 pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 5_000u64
+pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 250u64
 pub const DEFAULT_REVERIFY_INTERVAL_MS: u64 = 30_000u64
+pub const DEFAULT_MAX_TX_BUFFER_BYTES: u64 = 524_288u64
 
 /// Supported credential transports for authenticating WebSocket connections.
 @derive(Copy, Eq, std.Show)
@@ -60,6 +62,8 @@ pub struct WsAuthPolicy {
     pub max_auth_frame_bytes: u64 = DEFAULT_MAX_AUTH_FRAME_BYTES,
     pub auth_timeout_ms: u64 = DEFAULT_AUTH_TIMEOUT_MS,
     pub write_timeout_ms: u64 = DEFAULT_WRITE_TIMEOUT_MS,
+    pub close_timeout_ms: u64 = DEFAULT_CLOSE_TIMEOUT_MS,
+    pub max_tx_buffer_bytes: u64 = DEFAULT_MAX_TX_BUFFER_BYTES,
     pub reverify_interval_ms: u64 = DEFAULT_REVERIFY_INTERVAL_MS,
     pub reverify_jwt_signature: bool = true,
     pub require_email_verified: bool = false,
@@ -112,6 +116,54 @@ pub fn WsAuthPolicy.allows(policy: WsAuthPolicy, method: WsAuthMethod) -> bool {
     false
 }
 
+/// Validates a `WsAuthPolicy` at the configuration boundary so zero/inverted
+/// limits or control characters fail closed immediately.
+pub fn WsAuthPolicy.validate(policy: WsAuthPolicy) -> Result<(), WsAuthError> {
+    if policy.allowed_methods.is_empty() {
+        return Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_FORBIDDEN,
+            "invalid_ws_policy",
+            "WsAuthPolicy.allowed_methods must not be empty",
+        ))
+    }
+    if policy.max_frame_bytes == 0u64
+        || policy.max_message_bytes == 0u64
+        || policy.max_fragments == 0u64
+        || policy.max_auth_frame_bytes == 0u64
+        || policy.auth_timeout_ms == 0u64
+        || policy.write_timeout_ms == 0u64
+        || policy.max_tx_buffer_bytes == 0u64
+    {
+        return Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_ws_policy",
+            "WsAuthPolicy size and timeout limits must be > 0",
+        ))
+    }
+    if policy.max_message_bytes < policy.max_frame_bytes {
+        return Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_ws_policy",
+            "WsAuthPolicy.max_message_bytes must be >= max_frame_bytes",
+        ))
+    }
+    if has_ctl_or_nul(policy.query_param_name.clone())
+        || has_ctl_or_nul(policy.ticket_subprotocol_prefix.clone())
+        || has_ctl_or_nul(policy.jwt_subprotocol_prefix.clone())
+    {
+        return Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_ws_policy",
+            "WsAuthPolicy prefixes/names must not contain control bytes",
+        ))
+    }
+    Result.Ok(())
+}
+
 /// Sanitized WebSocket authentication/protocol error. Never carries raw tokens,
 /// cookies, headers, secrets, or database URLs.
 @derive(std.Json, Eq, std.Show)
@@ -143,14 +195,25 @@ priv struct WsErrorBody {
 }
 
 /// Encodes a sanitized JSON HTTP error response for pre-upgrade rejections.
+/// Always emits `Cache-Control: no-store`, plus `Sec-WebSocket-Version: 13`
+/// on `426 Upgrade Required` per RFC 6455 §4.4.
 pub fn WsAuthError.to_http_response(err: WsAuthError) -> http.Response {
-    http.Response.json(
+    let base: http.Response = http.Response.json(
         err.status,
         WsErrorBody {
             code: err.code.clone(),
             message: err.message.clone(),
         },
     )
+    let extra_headers: str = if err.status == 426u16 {
+        "Cache-Control: no-store\r\nSec-WebSocket-Version: 13\r\n".clone()
+    } else {
+        "Cache-Control: no-store\r\n".clone()
+    }
+    http.Response {
+        headers: "${extra_headers}${base.headers}",
+        ..base
+    }
 }
 
 /// Authenticated WebSocket principal. Intentionally omits `std.Show` so
@@ -212,4 +275,39 @@ pub fn has_ctl_or_nul(value: str) -> bool {
         i += 1u64
     }
     false
+}
+
+/// Validates RFC 7230 HTTP token characters (`tchar`) required by RFC 6455 §4.1
+/// for `Sec-WebSocket-Protocol` values.
+pub fn is_valid_http_token(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 33u8
+            || b == 35u8
+            || b == 36u8
+            || b == 37u8
+            || b == 38u8
+            || b == 39u8
+            || b == 42u8
+            || b == 43u8
+            || b == 45u8
+            || b == 46u8
+            || b == 94u8
+            || b == 95u8
+            || b == 96u8
+            || b == 124u8
+            || b == 126u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
