@@ -1,0 +1,1225 @@
+namespace bloody_auth.ws
+
+// RFC 6455 WebSocket upgrade handshake validation, CSWSH `Origin` defense,
+// credential extraction, and authoritative `bloody_auth` verification
+// (including direct session revocation, admin ban, freshness, and email checks).
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ascii_starts_with_ignore_case(haystack: str, prefix: str) -> bool {
+    if haystack.len < prefix.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if ascii_lower_byte(haystack.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn header_has_token(value: str, expected: str) -> bool {
+    let parts: Vec<str> = value.split(",")
+    for part in parts {
+        let trimmed: str = part.trim().clone()
+        if ascii_eq_ignore_case(trimmed, expected.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    try {
+        .Some(haystack.find(needle)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn bytes_to_str_opt(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(bytes)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Normalizes an `Origin` string to `scheme://host[:port]` (lowercased,
+/// trailing slash stripped), rejecting CRLF, NUL, path segments, credentials,
+/// or malformed schemes.
+priv fn normalize_origin(raw: str) -> Option<str> {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() || has_ctl_or_nul(trimmed.clone()) {
+        return .None
+    }
+    let clean: str = if trimmed.len > 1u64 && trimmed.byte(trimmed.len - 1u64) == 47u8 {
+        trimmed[0u64..trimmed.len - 1u64].clone()
+    } else {
+        trimmed
+    }
+    let idx: u64 = match find_opt(clean.clone(), "://".clone()) {
+        .Some(pos) => pos,
+        .None => return .None,
+    }
+    if idx == 0u64 || idx + 3u64 >= clean.len {
+        return .None
+    }
+    let scheme: str = clean[0u64..idx].lower()
+    if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
+        return .None
+    }
+    let authority: str = clean[idx + 3u64..clean.len].lower()
+    if authority.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < authority.len {
+        let b: u8 = authority.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 || b == 64u8 || b <= 32u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let norm_scheme: str = if scheme == "ws" {
+        "http".clone()
+    } else if scheme == "wss" {
+        "https".clone()
+    } else {
+        scheme
+    }
+    .Some("${norm_scheme}://${authority}")
+}
+
+/// Wildcard matching compatible with Better Auth `trustedOrigins` patterns
+/// (e.g., `https://*.example.com`). Only `*` in host segments is matched.
+priv fn origin_matches_pattern(origin: str, raw_pattern: str) -> bool {
+    let pattern: str = match normalize_origin(raw_pattern) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if origin == pattern {
+        return true
+    }
+    match find_opt(pattern.clone(), "*".clone()) {
+        .None => false,
+        .Some(pos) => {
+            let scheme_pos: u64 = match find_opt(pattern.clone(), "://".clone()) {
+                .Some(s) => s,
+                .None => return false,
+            }
+            if pos < scheme_pos + 3u64 {
+                return false
+            }
+            let prefix: str = pattern[0u64..pos].clone()
+            let suffix: str = pattern[pos + 1u64..pattern.len].clone()
+            if find_opt(suffix.clone(), "*".clone()) is Option.Some { .. } {
+                return false
+            }
+            if origin.len < prefix.len + suffix.len {
+                return false
+            }
+            if !origin.starts_with(prefix.clone()) || !origin.ends_with(suffix.clone()) {
+                return false
+            }
+            let middle: str = origin[prefix.len..origin.len - suffix.len].clone()
+            !middle.is_empty()
+                && find_opt(middle.clone(), "/".clone()) is Option.None
+                && find_opt(middle, "@".clone()) is Option.None
+        },
+    }
+}
+
+/// Checks whether `origin_header` is trusted by `config.origin` or
+/// `config.trusted_origins` (CSWSH defense).
+pub fn origin_is_trusted(config: bloody_auth.Config, origin_header: str) -> bool {
+    let norm: str = match normalize_origin(origin_header) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if origin_matches_pattern(norm.clone(), config.origin.clone()) {
+        return true
+    }
+    for trusted in config.trusted_origins {
+        if origin_matches_pattern(norm.clone(), trusted) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates RFC 6455 §4.2.1 WebSocket upgrade headers and returns the
+/// computed `Sec-WebSocket-Accept` key.
+pub fn validate_upgrade_request(req: http.Request) -> Result<str, WsAuthError> {
+    if req.method() != http.Method.Get {
+        return Result.Err(WsAuthError.new(
+            405u16,
+            WS_CLOSE_BAD_REQUEST,
+            "method_not_allowed",
+            "WebSocket upgrade requires GET",
+        ))
+    }
+    let upgrade_hdr: str = match req.header("upgrade") {
+        .Some(v) => v,
+        .None => return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_BAD_REQUEST,
+            "missing_upgrade",
+            "missing Upgrade: websocket header",
+        )),
+    }
+    if has_ctl_or_nul(upgrade_hdr.clone()) || !header_has_token(upgrade_hdr, "websocket") {
+        return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_upgrade",
+            "Upgrade header must be websocket",
+        ))
+    }
+    let conn_hdr: str = match req.header("connection") {
+        .Some(v) => v,
+        .None => return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_BAD_REQUEST,
+            "missing_connection",
+            "missing Connection: Upgrade header",
+        )),
+    }
+    if has_ctl_or_nul(conn_hdr.clone())
+        || !header_has_token(conn_hdr.clone(), "upgrade")
+        || header_has_token(conn_hdr, "close")
+    {
+        return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_connection",
+            "Connection header must include Upgrade",
+        ))
+    }
+    let version_hdr: str = match req.header("sec-websocket-version") {
+        .Some(v) => v.trim().clone(),
+        .None => return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_BAD_REQUEST,
+            "missing_ws_version",
+            "missing Sec-WebSocket-Version header",
+        )),
+    }
+    if version_hdr != "13" {
+        return Result.Err(WsAuthError.new(
+            426u16,
+            WS_CLOSE_BAD_REQUEST,
+            "unsupported_ws_version",
+            "Sec-WebSocket-Version must be 13",
+        ))
+    }
+    let key_hdr: str = match req.header("sec-websocket-key") {
+        .Some(v) => v,
+        .None => return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_BAD_REQUEST,
+            "missing_ws_key",
+            "missing Sec-WebSocket-Key header",
+        )),
+    }
+    if has_ctl_or_nul(key_hdr.clone()) {
+        return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_ws_key",
+            "invalid Sec-WebSocket-Key header",
+        ))
+    }
+    let accept_key: str = http.websocket_accept_key(key_hdr)
+    if accept_key.is_empty() {
+        return Result.Err(WsAuthError.new(
+            400u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_ws_key",
+            "Sec-WebSocket-Key must be a valid 16-byte base64 nonce",
+        ))
+    }
+    Result.Ok(accept_key)
+}
+
+/// Builds an RFC 6455 `101 Switching Protocols` `http.ResponseHead`.
+/// Rejects CRLF/NUL in `subprotocol` fail-closed.
+pub fn build_101_head(
+    accept_key: str,
+    subprotocol: Option<str>,
+) -> Result<http.ResponseHead, WsAuthError> {
+    let head_result: Result<http.ResponseHead, http.InvalidHeader> = try {
+        let h0: http.ResponseHead = http.ResponseHead.new(101u16)
+        let h1: http.ResponseHead = http.ResponseHead.with_header(move h0, "Upgrade", "websocket")?
+        let h2: http.ResponseHead = http.ResponseHead.with_header(move h1, "Connection", "Upgrade")?
+        let h3: http.ResponseHead = http.ResponseHead.with_header(move h2, "Sec-WebSocket-Accept", accept_key)?
+        let h4: http.ResponseHead = match subprotocol {
+            .Some(proto) => {
+                if !is_valid_http_token(proto.clone()) {
+                    return Result.Err(WsAuthError.new(
+                        400u16,
+                        WS_CLOSE_BAD_REQUEST,
+                        "invalid_subprotocol",
+                        "invalid Sec-WebSocket-Protocol token",
+                    ))
+                }
+                http.ResponseHead.with_header(move h3, "Sec-WebSocket-Protocol", proto)?
+            },
+            .None => h3,
+        }
+        Result.Ok(h4)
+    } catch {
+        err => Result.Err(err),
+    }
+    match head_result {
+        .Ok(head) => Result.Ok(head),
+        .Err(_) => Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_BAD_REQUEST,
+            "upgrade_head_error",
+            "failed to build WebSocket 101 response head",
+        )),
+    }
+}
+
+priv struct ExtractedSubprotocols {
+    pub ticket: Option<str>,
+    pub jwt: Option<str>,
+    pub safe_app_protocol: Option<str>,
+}
+
+priv fn parse_subprotocols(
+    raw: Option<str>,
+    ticket_prefix: str,
+    jwt_prefix: str,
+) -> ExtractedSubprotocols {
+    let mut_ticket: Option<str> = .None
+    let mut_jwt: Option<str> = .None
+    let mut_app: Option<str> = .None
+    match raw {
+        .None => (),
+        .Some(header_val) => {
+            if has_ctl_or_nul(header_val.clone()) {
+                return ExtractedSubprotocols {
+                    ticket: .None,
+                    jwt: .None,
+                    safe_app_protocol: .None,
+                }
+            }
+            let parts: Vec<str> = header_val.split(",")
+            for part in parts {
+                let token: str = part.trim().clone()
+                if token.is_empty() {
+                    continue
+                }
+                if !ticket_prefix.is_empty() && token.starts_with(ticket_prefix.clone()) {
+                    let secret_val: str = token[ticket_prefix.len..token.len].clone()
+                    if !secret_val.is_empty() && mut_ticket is Option.None {
+                        mut_ticket = .Some(secret_val)
+                    }
+                } else if !jwt_prefix.is_empty() && token.starts_with(jwt_prefix.clone()) {
+                    let secret_val: str = token[jwt_prefix.len..token.len].clone()
+                    if !secret_val.is_empty() && mut_jwt is Option.None {
+                        mut_jwt = .Some(secret_val)
+                    }
+                } else if mut_app is Option.None && is_valid_http_token(token.clone()) {
+                    // Only valid RFC 7230 non-credential app subprotocols are ever echoed back.
+                    mut_app = .Some(token)
+                }
+            }
+        },
+    }
+    ExtractedSubprotocols {
+        ticket: mut_ticket,
+        jwt: mut_jwt,
+        safe_app_protocol: mut_app,
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn percent_decode_simple(raw: str) -> Option<str> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= raw.len {
+                return .None
+            }
+            match (hex_nibble(raw.byte(i + 1u64)), hex_nibble(raw.byte(i + 2u64))) {
+                (.Some(h), .Some(l)) => {
+                    let decoded: u8 = (h << 4u8) | l
+                    if decoded == 0u8 || decoded == 10u8 || decoded == 13u8 {
+                        return .None
+                    }
+                    out.push(decoded)
+                    i += 3u64
+                },
+                _ => return .None,
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    bytes_to_str_opt(out.view_of())
+}
+
+priv fn extract_query_param(query_bytes: [u8], key: str) -> Option<str> {
+    if query_bytes.len == 0u64 || key.is_empty() {
+        return .None
+    }
+    let query_str: str = match bytes_to_str_opt(query_bytes) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let pairs: Vec<str> = query_str.split("&")
+    for pair in pairs {
+        match find_opt(pair.clone(), "=".clone()) {
+            .Some(eq) => {
+                let k: str = pair[0u64..eq].clone()
+                if k == key {
+                    let v: str = pair[eq + 1u64..pair.len].clone()
+                    if v.is_empty() {
+                        return .None
+                    }
+                    return percent_decode_simple(v)
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn extract_bearer_token(req: http.Request) -> Option<str> {
+    let hdr: str = match req.header("authorization") {
+        .Some(v) => v.trim().clone(),
+        .None => return .None,
+    }
+    if has_ctl_or_nul(hdr.clone()) || !ascii_starts_with_ignore_case(hdr.clone(), "bearer ") {
+        return .None
+    }
+    let tok: str = hdr[7u64..hdr.len].trim().clone()
+    if tok.is_empty() {
+        .None
+    } else {
+        .Some(tok)
+    }
+}
+
+priv fn looks_like_jws(token: str) -> bool {
+    let dots: u64 = 0u64
+    let i: u64 = 0u64
+    while i < token.len {
+        if token.byte(i) == 46u8 {
+            dots += 1u64
+        }
+        i += 1u64
+    }
+    dots == 2u64
+}
+
+priv fn json_field_str(obj: std.json.Value, name: str) -> Option<str> {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    match values[i].clone() {
+                        .Str { value } => return .Some(value),
+                        _ => return .None,
+                    }
+                }
+                i += 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_field_bool(obj: std.json.Value, name: str) -> Option<bool> {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    match values[i].clone() {
+                        .Bool { value } => return .Some(value),
+                        _ => return .None,
+                    }
+                }
+                i += 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_field_i64(obj: std.json.Value, name: str) -> Option<i64> {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == name {
+                    let field_val: std.json.Value = values[i].clone()
+                    match field_val {
+                        .Number { .. } => return field_val.as_i64(),
+                        _ => return .None,
+                    }
+                }
+                i += 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn check_admin_ban(
+    config: bloody_auth.Config,
+    user_id: str,
+    now_ms: i64,
+) -> Result<(), WsAuthError> needs { sql.Db } {
+    if !config.features.admin || !config.admin.enabled {
+        return Result.Ok(())
+    }
+    let state_res: Result<Option<bloody_auth.AdminUserState>, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.admin_user_state(config, user_id)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match state_res {
+        .Ok(.Some(state)) => {
+            if bloody_auth.admin_ban_is_active(state, now_ms) {
+                return Result.Err(WsAuthError.new(
+                    403u16,
+                    WS_CLOSE_FORBIDDEN,
+                    "user_banned",
+                    "user is banned from WebSocket access",
+                ))
+            }
+            Result.Ok(())
+        },
+        .Ok(.None) => Result.Ok(()),
+        .Err(_) => Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_FORBIDDEN,
+            "ban_check_failed",
+            "failed to verify user ban status",
+        )),
+    }
+}
+
+priv fn enforce_principal_policy(
+    auth: bloody_auth.Auth,
+    principal: WsPrincipal,
+    policy: WsAuthPolicy,
+    now_ms: i64,
+) -> Result<WsPrincipal, WsAuthError> needs { sql.Db } {
+    check_admin_ban(auth.config.clone(), principal.user_id.clone(), now_ms)?
+    if policy.require_email_verified {
+        match principal.email_verified {
+            .Some(true) => (),
+            _ => return Result.Err(WsAuthError.new(
+                403u16,
+                WS_CLOSE_FORBIDDEN,
+                "email_not_verified",
+                "verified email is required for WebSocket access",
+            )),
+        }
+    }
+    if policy.require_fresh_session {
+        match principal.session_created_at_ms {
+            .Some(created_ms) => {
+                if !bloody_auth.session_is_fresh(
+                    created_ms,
+                    now_ms,
+                    auth.config.durations.session_fresh_age_seconds,
+                ) {
+                    return Result.Err(WsAuthError.new(
+                        403u16,
+                        WS_CLOSE_FORBIDDEN,
+                        "session_not_fresh",
+                        "fresh session is required for WebSocket access",
+                    ))
+                }
+            },
+            .None => return Result.Err(WsAuthError.new(
+                403u16,
+                WS_CLOSE_FORBIDDEN,
+                "session_not_fresh",
+                "fresh session is required for WebSocket access",
+            )),
+        }
+    }
+    Result.Ok(principal.clone())
+}
+
+/// Directly verifies a raw session token against PostgreSQL/SQLite (and
+/// `SecondaryStorage`) without requiring the `bearer` plugin to be enabled.
+/// Used for `OneTimeToken` and `WsSessionGuard` re-verification so revoked
+/// sessions and newly banned users fail closed immediately.
+pub fn verify_session_token_direct(
+    auth: bloody_auth.Auth,
+    session_token: str,
+    method: WsAuthMethod,
+    policy: WsAuthPolicy,
+) -> Result<WsPrincipal, WsAuthError> needs {
+    sql.Db,
+    bloody_auth.SecondaryStorage,
+    std.sys.Clock,
+} {
+    if session_token.trim().is_empty() || has_ctl_or_nul(session_token.clone()) {
+        return Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_SESSION_REVOKED,
+            "session_revoked",
+            "invalid session token",
+        ))
+    }
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let sess_res: Result<Option<bloody_auth.Session>, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.find_session_by_token_with_config(
+            auth.config.clone(),
+            session_token.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let sess: bloody_auth.Session = match sess_res {
+        .Ok(.Some(s)) => s,
+        _ => return Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_SESSION_REVOKED,
+            "session_revoked",
+            "WebSocket session is missing, expired, or revoked",
+        )),
+    }
+    let exp_ms: Option<i64> = bloody_auth.session_timestamp_ms(sess.expires_at.clone())
+    match exp_ms {
+        .Some(ms) => {
+            if ms <= now_ms {
+                return Result.Err(WsAuthError.new(
+                    401u16,
+                    WS_CLOSE_SESSION_REVOKED,
+                    "session_expired",
+                    "WebSocket session has expired",
+                ))
+            }
+        },
+        .None => return Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_SESSION_REVOKED,
+            "session_expired",
+            "WebSocket session has invalid expiry",
+        )),
+    }
+    let user_res: Result<Option<bloody_auth.User>, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.find_user_by_id_with_config(
+            auth.config.clone(),
+            sess.user_id.clone(),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let user: bloody_auth.User = match user_res {
+        .Ok(.Some(u)) => u,
+        _ => return Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_SESSION_REVOKED,
+            "session_revoked",
+            "WebSocket session user no longer exists",
+        )),
+    }
+    let created_ms: Option<i64> = bloody_auth.session_timestamp_ms(sess.created_at)
+    let principal: WsPrincipal = WsPrincipal {
+        method,
+        user_id: user.id,
+        email: .Some(user.email),
+        email_verified: .Some(user.email_verified),
+        session_id: .Some(sess.id),
+        session_created_at_ms: created_ms,
+        expires_at_ms: exp_ms,
+        authenticated_at_ms: now_ms,
+        session_token: .Some(session_token.clone()),
+    }
+    enforce_principal_policy(auth, principal, policy, now_ms)
+}
+
+/// Verifies a single-use One-Time Token via `bloody_auth.api_one_time_token_verify`.
+pub fn verify_ott_token(
+    auth: bloody_auth.Auth,
+    token: str,
+    policy: WsAuthPolicy,
+) -> Result<WsPrincipal, WsAuthError> needs {
+    http.Client,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_jose.JoseCrypto,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.SecondaryStorage,
+} {
+    if token.trim().is_empty() || has_ctl_or_nul(token.clone()) {
+        return Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_UNAUTHORIZED,
+            "invalid_token",
+            "invalid one-time token",
+        ))
+    }
+    let verified: Result<bloody_auth.OneTimeTokenVerifyOutput, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.api_one_time_token_verify(
+            auth.clone(),
+            bloody_auth.TrustedContext.library(),
+            bloody_auth.OneTimeTokenVerifyInput { token: token.clone() },
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match verified {
+        .Ok(out) => {
+            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+            let principal: WsPrincipal = WsPrincipal {
+                method: .OneTimeToken,
+                user_id: out.user.id,
+                email: .Some(out.user.email),
+                email_verified: .Some(out.user.email_verified),
+                session_id: .Some(out.session.id),
+                session_created_at_ms: bloody_auth.session_timestamp_ms(out.session.created_at),
+                expires_at_ms: bloody_auth.session_timestamp_ms(out.session.expires_at),
+                authenticated_at_ms: now_ms,
+                session_token: .Some(out.session.token),
+            }
+            enforce_principal_policy(auth, principal, policy, now_ms)
+        },
+        .Err(_) => Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_UNAUTHORIZED,
+            "invalid_token",
+            "one-time token is invalid, expired, or already used",
+        )),
+    }
+}
+
+/// Verifies a signed JWT via `bloody_auth.api_jwt_verify`.
+pub fn verify_jwt_token(
+    auth: bloody_auth.Auth,
+    token: str,
+    policy: WsAuthPolicy,
+) -> Result<WsPrincipal, WsAuthError> needs {
+    http.Client,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_jose.JoseCrypto,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.SecondaryStorage,
+} {
+    if token.trim().is_empty() || has_ctl_or_nul(token.clone()) {
+        return Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_UNAUTHORIZED,
+            "invalid_jwt",
+            "invalid JWT",
+        ))
+    }
+    let verified: Result<bloody_auth.JwtVerifyOutput, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.api_jwt_verify(
+            auth.clone(),
+            bloody_auth.TrustedContext.library(),
+            bloody_auth.JwtVerifyInput {
+                token: token.clone(),
+                issuer: policy.required_issuer.clone(),
+            },
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match verified {
+        .Ok(out) => match out.payload {
+            .Some(payload) => {
+                let sub: str = match json_field_str(payload.clone(), "sub".clone()) {
+                    .Some(s) => s,
+                    .None => match json_field_str(payload.clone(), "id".clone()) {
+                        .Some(id) => id,
+                        .None => return Result.Err(WsAuthError.new(
+                            401u16,
+                            WS_CLOSE_UNAUTHORIZED,
+                            "invalid_jwt_claims",
+                            "JWT payload missing sub claim",
+                        )),
+                    },
+                }
+                let email: Option<str> = json_field_str(payload.clone(), "email".clone())
+                let email_verified: Option<bool> = json_field_bool(payload.clone(), "emailVerified".clone())
+                let exp_ms: Option<i64> = match json_field_i64(payload.clone(), "exp".clone()) {
+                    .Some(secs) => .Some(secs * 1000i64),
+                    .None => .None,
+                }
+                let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+                let principal: WsPrincipal = WsPrincipal {
+                    method: .Jwt,
+                    user_id: sub,
+                    email,
+                    email_verified,
+                    session_id: .None,
+                    expires_at_ms: exp_ms,
+                    jwt_payload: .Some(payload),
+                    authenticated_at_ms: now_ms,
+                    jwt_token: .Some(token.clone()),
+                }
+                enforce_principal_policy(auth, principal, policy, now_ms)
+            },
+            .None => Result.Err(WsAuthError.new(
+                401u16,
+                WS_CLOSE_UNAUTHORIZED,
+                "invalid_jwt",
+                "JWT verification failed",
+            )),
+        },
+        .Err(_) => Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_UNAUTHORIZED,
+            "invalid_jwt",
+            "JWT verification failed",
+        )),
+    }
+}
+
+/// Verifies a Bearer session token via `bloody_auth.api_get_session` (requires
+/// `[auth.features] bearer = true` on `auth.config`).
+pub fn verify_bearer_token(
+    auth: bloody_auth.Auth,
+    token: str,
+    policy: WsAuthPolicy,
+) -> Result<WsPrincipal, WsAuthError> needs {
+    http.Client,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_jose.JoseCrypto,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.SecondaryStorage,
+} {
+    if token.trim().is_empty() || has_ctl_or_nul(token.clone()) {
+        return Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_UNAUTHORIZED,
+            "invalid_bearer",
+            "invalid Bearer token",
+        ))
+    }
+    let headers: Vec<bloody_auth.Header> = Vec.new<bloody_auth.Header>()
+    headers.push(bloody_auth.Header {
+        name: "authorization".clone(),
+        value: "Bearer ${token}",
+    })
+    let ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_headers(
+        bloody_auth.TrustedContext.library(),
+        headers,
+    )
+    let session_res: Result<Option<bloody_auth.GetSessionOutput>, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.api_get_session(auth.clone(), ctx, bloody_auth.GetSessionInput {})?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match session_res {
+        .Ok(.Some(out)) => {
+            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+            let principal: WsPrincipal = WsPrincipal {
+                method: .Bearer,
+                user_id: out.user.id,
+                email: .Some(out.user.email),
+                email_verified: .Some(out.user.email_verified),
+                session_id: .Some(out.session.id),
+                session_created_at_ms: bloody_auth.session_timestamp_ms(out.session.created_at),
+                expires_at_ms: bloody_auth.session_timestamp_ms(out.session.expires_at),
+                authenticated_at_ms: now_ms,
+                session_token: .Some(out.session.token),
+            }
+            enforce_principal_policy(auth, principal, policy, now_ms)
+        },
+        _ => Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_UNAUTHORIZED,
+            "unauthorized",
+            "Bearer session is missing, expired, or revoked",
+        )),
+    }
+}
+
+/// Verifies a signed `Cookie` header authoritatively via `bloody_auth.api_get_session`.
+pub fn verify_cookie_header(
+    auth: bloody_auth.Auth,
+    cookie_header: str,
+    policy: WsAuthPolicy,
+) -> Result<WsPrincipal, WsAuthError> needs {
+    http.Client,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_jose.JoseCrypto,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.SecondaryStorage,
+} {
+    if cookie_header.trim().is_empty() || has_ctl_or_nul(cookie_header.clone()) {
+        return Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_UNAUTHORIZED,
+            "unauthorized",
+            "missing session cookie",
+        ))
+    }
+    let ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+        bloody_auth.TrustedContext.library(),
+        cookie_header.clone(),
+    )
+    let session_res: Result<Option<bloody_auth.GetSessionOutput>, bloody_auth.AuthError> = try {
+        Result.Ok(bloody_auth.api_get_session(auth.clone(), ctx, bloody_auth.GetSessionInput {})?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match session_res {
+        .Ok(.Some(out)) => {
+            let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+            let principal: WsPrincipal = WsPrincipal {
+                method: .Cookie,
+                user_id: out.user.id,
+                email: .Some(out.user.email),
+                email_verified: .Some(out.user.email_verified),
+                session_id: .Some(out.session.id),
+                session_created_at_ms: bloody_auth.session_timestamp_ms(out.session.created_at),
+                expires_at_ms: bloody_auth.session_timestamp_ms(out.session.expires_at),
+                authenticated_at_ms: now_ms,
+                session_token: .Some(out.session.token),
+                cookie_header: .Some(cookie_header.clone()),
+            }
+            enforce_principal_policy(auth, principal, policy, now_ms)
+        },
+        _ => Result.Err(WsAuthError.new(
+            401u16,
+            WS_CLOSE_UNAUTHORIZED,
+            "unauthorized",
+            "session cookie is invalid, expired, or revoked",
+        )),
+    }
+}
+
+/// Validates RFC 6455 upgrade headers and CSWSH `Origin` inline (zero DB I/O)
+/// so callers can return `http.Outcome.Upgrade` on the reactor and authenticate
+/// the upgraded socket off-reactor via `WsSocket.authenticate_first_frame`.
+pub fn prepare_deferred_upgrade(
+    auth: bloody_auth.Auth,
+    req: http.Request,
+    policy: WsAuthPolicy,
+) -> Result<WsDeferredUpgrade, http.Response> {
+    match WsAuthPolicy.validate(policy.clone()) {
+        .Ok(()) => (),
+        .Err(err) => return Result.Err(WsAuthError.to_http_response(err)),
+    }
+    let accept_key: str = match validate_upgrade_request(req) {
+        .Ok(k) => k,
+        .Err(err) => return Result.Err(WsAuthError.to_http_response(err)),
+    }
+    let origin_opt: Option<str> = req.header("origin")
+    if policy.require_origin {
+        match origin_opt.clone() {
+            .Some(origin_val) => {
+                if !origin_is_trusted(auth.config.clone(), origin_val) {
+                    return Result.Err(WsAuthError.to_http_response(WsAuthError.new(
+                        403u16,
+                        WS_CLOSE_FORBIDDEN,
+                        "invalid_origin",
+                        "WebSocket Origin is not trusted",
+                    )))
+                }
+            },
+            .None => {
+                if !policy.allow_missing_origin_for_non_cookie {
+                    return Result.Err(WsAuthError.to_http_response(WsAuthError.new(
+                        403u16,
+                        WS_CLOSE_FORBIDDEN,
+                        "origin_required",
+                        "WebSocket Origin header is required",
+                    )))
+                }
+            },
+        }
+    }
+    let sub: ExtractedSubprotocols = parse_subprotocols(
+        req.header("sec-websocket-protocol"),
+        policy.ticket_subprotocol_prefix.clone(),
+        policy.jwt_subprotocol_prefix.clone(),
+    )
+    let head: http.ResponseHead = match build_101_head(accept_key.clone(), sub.safe_app_protocol.clone()) {
+        .Ok(h) => h,
+        .Err(err) => return Result.Err(WsAuthError.to_http_response(err)),
+    }
+    Result.Ok(WsDeferredUpgrade {
+        response_head: head,
+        negotiated_subprotocol: sub.safe_app_protocol,
+        accept_key,
+        origin: origin_opt,
+    })
+}
+
+/// Authenticates an incoming HTTP/1.1 WebSocket upgrade request before
+/// returning `101 Switching Protocols`.
+pub fn authenticate_upgrade(
+    auth: bloody_auth.Auth,
+    req: http.Request,
+    policy: WsAuthPolicy,
+) -> Result<WsUpgradeAccepted, http.Response> needs {
+    http.Client,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_jose.JoseCrypto,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.SecondaryStorage,
+} {
+    match WsAuthPolicy.validate(policy.clone()) {
+        .Ok(()) => (),
+        .Err(err) => return Result.Err(WsAuthError.to_http_response(err)),
+    }
+    let accept_key: str = match validate_upgrade_request(req) {
+        .Ok(k) => k,
+        .Err(err) => return Result.Err(WsAuthError.to_http_response(err)),
+    }
+
+    let origin_opt: Option<str> = req.header("origin")
+    let has_trusted_origin: bool = match origin_opt.clone() {
+        .Some(origin_val) => {
+            if policy.require_origin && !origin_is_trusted(auth.config.clone(), origin_val) {
+                return Result.Err(WsAuthError.to_http_response(WsAuthError.new(
+                    403u16,
+                    WS_CLOSE_FORBIDDEN,
+                    "invalid_origin",
+                    "WebSocket Origin is not trusted",
+                )))
+            }
+            true
+        },
+        .None => false,
+    }
+
+    let sub: ExtractedSubprotocols = parse_subprotocols(
+        req.header("sec-websocket-protocol"),
+        policy.ticket_subprotocol_prefix.clone(),
+        policy.jwt_subprotocol_prefix.clone(),
+    )
+    let query_ticket: Option<str> = if policy.allow_query_ticket {
+        extract_query_param(req.query(), policy.query_param_name.clone())
+    } else {
+        .None
+    }
+    let ott_candidate: Option<str> = match sub.ticket {
+        .Some(t) => .Some(t),
+        .None => query_ticket,
+    }
+    let bearer_hdr: Option<str> = extract_bearer_token(req)
+    let cookie_hdr: Option<str> = req.header("cookie")
+
+    let mut_principal: Option<WsPrincipal> = .None
+    let mut_last_err: Option<WsAuthError> = .None
+    for method in policy.allowed_methods.clone() {
+        if mut_principal is Option.Some { .. } {
+            break
+        }
+        match method {
+            .OneTimeToken => match ott_candidate.clone() {
+                .Some(ticket) => {
+                    if policy.require_origin && !has_trusted_origin && !policy.allow_missing_origin_for_non_cookie {
+                        return Result.Err(WsAuthError.to_http_response(WsAuthError.new(
+                            403u16,
+                            WS_CLOSE_FORBIDDEN,
+                            "origin_required",
+                            "WebSocket Origin header is required",
+                        )))
+                    }
+                    match verify_ott_token(auth.clone(), ticket, policy.clone()) {
+                        .Ok(p) => mut_principal = .Some(p),
+                        .Err(e) => mut_last_err = .Some(e),
+                    }
+                },
+                .None => (),
+            },
+            .Jwt => {
+                let jwt_candidate: Option<str> = match sub.jwt.clone() {
+                    .Some(t) => .Some(t),
+                    .None => match bearer_hdr.clone() {
+                        .Some(b) => if looks_like_jws(b.clone()) || !WsAuthPolicy.allows(policy.clone(), .Bearer) {
+                            .Some(b)
+                        } else {
+                            .None
+                        },
+                        .None => .None,
+                    },
+                }
+                match jwt_candidate {
+                    .Some(jwt_tok) => {
+                        if policy.require_origin && !has_trusted_origin && !policy.allow_missing_origin_for_non_cookie {
+                            return Result.Err(WsAuthError.to_http_response(WsAuthError.new(
+                                403u16,
+                                WS_CLOSE_FORBIDDEN,
+                                "origin_required",
+                                "WebSocket Origin header is required",
+                            )))
+                        }
+                        match verify_jwt_token(auth.clone(), jwt_tok, policy.clone()) {
+                            .Ok(p) => mut_principal = .Some(p),
+                            .Err(e) => mut_last_err = .Some(e),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .Bearer => match bearer_hdr.clone() {
+                .Some(tok) => {
+                    if policy.require_origin && !has_trusted_origin && !policy.allow_missing_origin_for_non_cookie {
+                        return Result.Err(WsAuthError.to_http_response(WsAuthError.new(
+                            403u16,
+                            WS_CLOSE_FORBIDDEN,
+                            "origin_required",
+                            "WebSocket Origin header is required",
+                        )))
+                    }
+                    match verify_bearer_token(auth.clone(), tok, policy.clone()) {
+                        .Ok(p) => mut_principal = .Some(p),
+                        .Err(e) => mut_last_err = .Some(e),
+                    }
+                },
+                .None => (),
+            },
+            .Cookie => match cookie_hdr.clone() {
+                .Some(cookie) => {
+                    if policy.require_origin && !has_trusted_origin {
+                        mut_last_err = .Some(WsAuthError.new(
+                            403u16,
+                            WS_CLOSE_FORBIDDEN,
+                            "origin_required",
+                            "trusted Origin header is required for cookie WebSocket authentication",
+                        ))
+                    } else {
+                        match verify_cookie_header(auth.clone(), cookie, policy.clone()) {
+                            .Ok(p) => mut_principal = .Some(p),
+                            .Err(e) => mut_last_err = .Some(e),
+                        }
+                    }
+                },
+                .None => (),
+            },
+        }
+    }
+
+    let principal: WsPrincipal = match mut_principal {
+        .Some(p) => p,
+        .None => match mut_last_err {
+            .Some(err) => return Result.Err(WsAuthError.to_http_response(err)),
+            .None => return Result.Err(WsAuthError.to_http_response(WsAuthError.new(
+                401u16,
+                WS_CLOSE_UNAUTHORIZED,
+                "unauthorized",
+                "missing WebSocket authentication credentials",
+            ))),
+        },
+    }
+
+    let head: http.ResponseHead = match build_101_head(accept_key.clone(), sub.safe_app_protocol.clone()) {
+        .Ok(h) => h,
+        .Err(err) => return Result.Err(WsAuthError.to_http_response(err)),
+    }
+    Result.Ok(WsUpgradeAccepted {
+        principal,
+        response_head: head,
+        negotiated_subprotocol: sub.safe_app_protocol,
+        accept_key,
+    })
+}

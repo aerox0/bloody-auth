@@ -1,0 +1,581 @@
+namespace bloody_auth_examples.websocket_server_sqlite
+
+// Example 6: Live Embedded Blood HTTP + WebSocket Server (`bloody_auth.ws`).
+//
+// Demonstrates a production-ready real-TCP server mounting Bloody Auth on
+// `/api/auth/*` alongside authenticated RFC 6455 WebSocket endpoints:
+// - `GET /ws`        : non-blocking deferred upgrade + first-frame OTT/JWT auth
+// - `GET /ws/cookie` : pre-upgrade same-origin Cookie auth with CSWSH Origin check
+// - Single-`Poller` `WsConn` multiplexer (1 OS FD per socket, 0 extra epoll FDs)
+//   with `WsSessionGuard` periodic revocation checks and graceful Ctrl-C shutdown.
+//
+// Run with:
+//   blood run bloody_auth_examples.websocket_server_sqlite.main
+//
+// Optional arguments:
+//   blood run bloody_auth_examples.websocket_server_sqlite.main -- [db_path] [port]
+//
+// Then connect with `examples/configs/better-auth-ws-client.ts` or curl/websocat:
+//   curl http://127.0.0.1:3000/health
+//   curl http://127.0.0.1:3000/api/auth/ok
+
+@derive(std.Json)
+priv struct WsHealthResponse {
+    pub status: str,
+}
+
+priv linear struct WsHandoff {
+    pub principal: Option<bloody_auth.ws.WsPrincipal>,
+    pub detached: http.DetachedConn,
+}
+
+priv linear struct WsMuxSlot {
+    pub conn: bloody_auth.ws.WsConn,
+    pub guard: Option<bloody_auth.ws.WsSessionGuard>,
+    pub connected_at_ms: i64,
+}
+
+priv fn make_server_config(origin: str) -> bloody_auth.Config {
+    let base: bloody_auth.Config = bloody_auth.Config.default()
+    let secret: str = "example-ws-server-secret-replace-in-production-012345"
+    let models: Vec<bloody_auth.ModelConfig> = bloody_auth.apply_jwt_model_entries(base.models)
+    bloody_auth.Config {
+        authority: bloody_auth.Authority.sqlite(),
+        origin: origin.clone(),
+        base_path: "/api/auth".clone(),
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret,
+            ..base.cookies
+        },
+        features: bloody_auth.Features {
+            one_time_token: true,
+            jwt: true,
+            ..base.features
+        },
+        one_time_token: bloody_auth.OneTimeTokenSettings {
+            enabled: true,
+            ..base.one_time_token
+        },
+        jwt: bloody_auth.JwtSettings {
+            enabled: true,
+            ..base.jwt
+        },
+        models,
+        ..base
+    }
+}
+
+priv fn server_ws_policy() -> bloody_auth.ws.WsAuthPolicy {
+    bloody_auth.ws.WsAuthPolicy.default()
+}
+
+priv layer WsAppExchange(
+    auth: bloody_auth.Auth,
+    pending_principals: std.sync.Shared<std.sync.Mutex<Vec<Option<bloody_auth.ws.WsPrincipal>>>>,
+    handoff_ch: std.sync.Channel<WsHandoff>,
+): http.Exchange needs {
+    bloody_auth.DispatchHooks,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.RateLimitMemory,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_jose.JoseCrypto,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    http.Client,
+    bloody_auth.SecondaryStorage,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let policy: http.RoutePolicy = http.RoutePolicy {
+            max_body: .Some(auth.config.limits.max_body_bytes),
+        }
+        b.add(http.Method.Get, "/health", 1u32, policy)?
+        b.add(http.Method.Get, "/ws", 2u32, policy)?
+        b.add(http.Method.Get, "/ws/cookie", 3u32, policy)?
+        b.add(http.Method.Get, "/api/auth/*rest", 4u32, policy)?
+        b.add(http.Method.Post, "/api/auth/*rest", 5u32, policy)?
+        b.add(http.Method.Put, "/api/auth/*rest", 6u32, policy)?
+        b.add(http.Method.Patch, "/api/auth/*rest", 7u32, policy)?
+        b.add(http.Method.Delete, "/api/auth/*rest", 8u32, policy)?
+        b.add(http.Method.Options, "/api/auth/*rest", 9u32, policy)?
+    }
+
+    fn handle(
+        meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        if meta.route_id == 1u32 {
+            return http.Outcome.Reply(
+                http.Response.json(200u16, WsHealthResponse { status: "healthy".clone() }),
+            )
+        }
+        if meta.route_id == 2u32 {
+            // Zero-DB-I/O deferred upgrade; first-frame OTT/JWT auth happens off-reactor.
+            match bloody_auth.ws.prepare_deferred_upgrade(auth.clone(), req, server_ws_policy()) {
+                .Ok(deferred) => return http.Outcome.Upgrade {
+                    head: deferred.response_head,
+                    flight: http.FlightId.new(0u64),
+                },
+                .Err(resp) => return http.Outcome.Reply(resp),
+            }
+        }
+        if meta.route_id == 3u32 {
+            // Pre-upgrade same-origin Cookie authentication with CSWSH Origin defense.
+            match bloody_auth.ws.authenticate_upgrade(
+                auth.clone(),
+                req,
+                bloody_auth.ws.WsAuthPolicy.cookie_only(),
+            ) {
+                .Ok(accepted) => {
+                    let principal: bloody_auth.ws.WsPrincipal = accepted.principal
+                    let slot_id: u64 = std.sync.Shared.with_mutex<Vec<Option<bloody_auth.ws.WsPrincipal>>, u64>(
+                        pending_principals,
+                        |mut list: Vec<Option<bloody_auth.ws.WsPrincipal>>| -> u64 {
+                            let id: u64 = list.len()
+                            list.push(.Some(principal.clone()))
+                            id + 1u64
+                        },
+                    )
+                    return http.Outcome.Upgrade {
+                        head: accepted.response_head,
+                        flight: http.FlightId.new(slot_id),
+                    }
+                },
+                .Err(resp) => return http.Outcome.Reply(resp),
+            }
+        }
+        http.Outcome.Reply(bloody_auth.handle(auth, req))
+    }
+
+    fn on_upgrade(
+        _meta: http.RequestMeta,
+        flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        let raw_id: u64 = http.FlightId.raw(flight)
+        let principal_opt: Option<bloody_auth.ws.WsPrincipal> = if raw_id == 0u64 {
+            .None
+        } else {
+            std.sync.Shared.with_mutex<Vec<Option<bloody_auth.ws.WsPrincipal>>, Option<bloody_auth.ws.WsPrincipal>>(
+                pending_principals,
+                |mut list: Vec<Option<bloody_auth.ws.WsPrincipal>>| -> Option<bloody_auth.ws.WsPrincipal> {
+                    if raw_id - 1u64 < list.len() {
+                        std.mem.replace<Option<bloody_auth.ws.WsPrincipal>>(mut list[raw_id - 1u64], .None)
+                    } else {
+                        .None
+                    }
+                },
+            )
+        }
+        // Non-blocking handoff to the single-Poller WsConn multiplexer; if full,
+        // returning `.Some(detached)` lets the reactor close the fd with zero leaks.
+        match std.sync.Channel.try_send<WsHandoff>(
+            handoff_ch,
+            WsHandoff { principal: principal_opt, detached },
+        ) {
+            .Ok(()) => .None,
+            .Err(.Full { item }) => {
+                let WsHandoff { principal: _, detached: d } = move item
+                .Some(move d)
+            },
+            .Err(.Closed { item }) => {
+                let WsHandoff { principal: _, detached: d } = move item
+                .Some(move d)
+            },
+        }
+    }
+}
+
+priv fn run_ws_multiplexer(
+    db_path: str,
+    origin: str,
+    handoff_ch: std.sync.Channel<WsHandoff>,
+    stop_ch: std.sync.Channel<bool>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    crypto.Crypto,
+    tls.Tls,
+} {
+    let cfg: bloody_auth.Config = make_server_config(origin)
+    let _ = try {
+        provide {
+            sql.sqlite.Open(db_path, .{ readers: 0u64, busy_ms: 5_000u64 }),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            bloody_auth.Defaults,
+        } {
+            let auth: bloody_auth.Auth = try { bloody_auth.configure(cfg)? } catch { _ => return }
+            let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => return }
+            defer std.sys.Poll.close(mut poller) ?? ()
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(128u64)
+            let slots: Vec<Option<WsMuxSlot>> = Vec.new<Option<WsMuxSlot>>()
+            defer {
+                for opt in move slots {
+                    match opt {
+                        .Some(slot) => {
+                            let WsMuxSlot { conn, guard: _, connected_at_ms: _ } = move slot
+                            bloody_auth.ws.WsConn.close(move conn, bloody_auth.ws.WS_CLOSE_NORMAL, "server_shutdown".clone())
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            let policy: bloody_auth.ws.WsAuthPolicy = server_ws_policy()
+
+            while true {
+                if std.sync.Channel.try_recv<bool>(stop_ch) is Result.Ok {
+                    break
+                }
+                let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+
+                // 1. Accept any newly upgraded DetachedConns onto the single shared Poller.
+                while true {
+                    match std.sync.Channel.try_recv<WsHandoff>(handoff_ch) {
+                        .Ok(handoff) => {
+                            let WsHandoff { principal, detached } = move handoff
+                            let conn: bloody_auth.ws.WsConn = bloody_auth.ws.WsConn.from_detached(
+                                move detached,
+                                policy.clone(),
+                            )
+                            let guard_opt: Option<bloody_auth.ws.WsSessionGuard> = match principal {
+                                .Some(p) => {
+                                    let _ = bloody_auth.ws.WsConn.queue_text(mut conn, "welcome:${p.user_id}")
+                                    .Some(bloody_auth.ws.WsSessionGuard.new(p, policy.clone()))
+                                },
+                                .None => .None,
+                            }
+                            let idx: u64 = slots.len()
+                            let _ = try {
+                                std.sys.Poll.register_fd(
+                                    mut poller,
+                                    bloody_auth.ws.WsConn.fd_borrow(conn),
+                                    std.sys.Token { raw: idx + 1u64 },
+                                    std.sys.Interest.of(.Readable),
+                                )?
+                            } catch {
+                                _ => (),
+                            }
+                            slots.push(.Some(WsMuxSlot {
+                                conn: move conn,
+                                guard: guard_opt,
+                                connected_at_ms: now_ms,
+                            }))
+                        },
+                        .Err(_) => break,
+                    }
+                }
+
+                // 2. Wait up to 25 ms for socket readiness across all active WebSockets.
+                let n: u64 = try {
+                    std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))?
+                } catch {
+                    _ => 0u64,
+                }
+                let ei: u64 = 0u64
+                while ei < n {
+                    let slot_idx: u64 = events[ei].token.raw - 1u64
+                    if slot_idx < slots.len() {
+                        let cur: Option<WsMuxSlot> = std.mem.replace<Option<WsMuxSlot>>(mut slots[slot_idx], .None)
+                        match cur {
+                            .Some(slot) => {
+                                let WsMuxSlot { conn, guard, connected_at_ms } = move slot
+                                let mut_guard: Option<bloody_auth.ws.WsSessionGuard> = guard
+                                let mut_keep: bool = true
+                                let mut_close_code: u16 = bloody_auth.ws.WS_CLOSE_NORMAL
+                                let mut_close_reason: str = "bye".clone()
+
+                                let _ = bloody_auth.ws.WsConn.flush_tx(mut conn)
+                                if mut_guard is Option.None {
+                                    match bloody_auth.ws.WsConn.try_authenticate_first_frame(
+                                        auth.clone(),
+                                        mut conn,
+                                        policy.clone(),
+                                    ) {
+                                        .Ok(.Some(p)) => {
+                                            let _ = bloody_auth.ws.WsConn.queue_text(mut conn, "welcome:${p.user_id}")
+                                            mut_guard = .Some(bloody_auth.ws.WsSessionGuard.new(p, policy.clone()))
+                                        },
+                                        .Ok(.None) => (),
+                                        .Err(err) => {
+                                            mut_keep = false
+                                            mut_close_code = err.close_code
+                                            mut_close_reason = err.code
+                                        },
+                                    }
+                                }
+                                if mut_keep {
+                                    match mut_guard.clone() {
+                                        .Some(g) => {
+                                            while true {
+                                                match bloody_auth.ws.WsConn.try_read_message(mut conn) {
+                                                    .Ok(.Message { message: .Text { text } }) => {
+                                                        let _ = bloody_auth.ws.WsConn.queue_text(
+                                                            mut conn,
+                                                            "echo:${g.principal.user_id}:${text}",
+                                                        )
+                                                    },
+                                                    .Ok(.Message { message: .Binary { data } }) => {
+                                                        let _ = bloody_auth.ws.WsConn.queue_binary(mut conn, data.view_of())
+                                                    },
+                                                    .Ok(.Message { message: .Close { .. } }) => {
+                                                        mut_keep = false
+                                                        break
+                                                    },
+                                                    .Ok(.Eof) => {
+                                                        mut_keep = false
+                                                        break
+                                                    },
+                                                    .Ok(.WouldBlock) => break,
+                                                    .Err(err) => {
+                                                        mut_keep = false
+                                                        mut_close_code = err.close_code
+                                                        mut_close_reason = err.code
+                                                        break
+                                                    },
+                                                }
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                                if mut_keep {
+                                    let old: Option<WsMuxSlot> = std.mem.replace<Option<WsMuxSlot>>(
+                                        mut slots[slot_idx],
+                                        .Some(WsMuxSlot {
+                                            conn: move conn,
+                                            guard: mut_guard,
+                                            connected_at_ms,
+                                        }),
+                                    )
+                                    match old {
+                                        .Some(prev) => {
+                                            let WsMuxSlot { conn: pc, guard: _, connected_at_ms: _ } = move prev
+                                            bloody_auth.ws.WsConn.close(move pc, bloody_auth.ws.WS_CLOSE_NORMAL, "".clone())
+                                        },
+                                        .None => (),
+                                    }
+                                } else {
+                                    let _ = try {
+                                        std.sys.Poll.deregister(mut poller, bloody_auth.ws.WsConn.raw_fd(conn))?
+                                    } catch {
+                                        _ => (),
+                                    }
+                                    bloody_auth.ws.WsConn.close(move conn, mut_close_code, mut_close_reason)
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    ei += 1u64
+                }
+
+                // 3. Enforce first-frame auth_timeout_ms and periodic WsSessionGuard reverify.
+                let check_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+                let si: u64 = 0u64
+                while si < slots.len() {
+                    let cur: Option<WsMuxSlot> = std.mem.replace<Option<WsMuxSlot>>(mut slots[si], .None)
+                    match cur {
+                        .Some(slot) => {
+                            let WsMuxSlot { conn, guard, connected_at_ms } = move slot
+                            let mut_keep: bool = true
+                            let mut_guard: Option<bloody_auth.ws.WsSessionGuard> = guard
+                            let mut_close_code: u16 = bloody_auth.ws.WS_CLOSE_NORMAL
+                            let mut_close_reason: str = "".clone()
+                            match mut_guard.clone() {
+                                .None => {
+                                    if check_ms - connected_at_ms >= policy.auth_timeout_ms.to_i64() {
+                                        mut_keep = false
+                                        mut_close_code = bloody_auth.ws.WS_CLOSE_AUTH_TIMEOUT
+                                        mut_close_reason = "auth_timeout".clone()
+                                    }
+                                },
+                                .Some(g_val) => {
+                                    let g: bloody_auth.ws.WsSessionGuard = g_val
+                                    if bloody_auth.ws.WsSessionGuard.needs_reverify(g.clone(), check_ms) {
+                                        match bloody_auth.ws.WsSessionGuard.reverify(auth.clone(), mut g) {
+                                            .Ok(()) => mut_guard = .Some(g),
+                                            .Err(err) => {
+                                                mut_keep = false
+                                                mut_close_code = err.close_code
+                                                mut_close_reason = err.code
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                            if mut_keep {
+                                let old: Option<WsMuxSlot> = std.mem.replace<Option<WsMuxSlot>>(
+                                    mut slots[si],
+                                    .Some(WsMuxSlot {
+                                        conn: move conn,
+                                        guard: mut_guard,
+                                        connected_at_ms,
+                                    }),
+                                )
+                                match old {
+                                    .Some(prev) => {
+                                        let WsMuxSlot { conn: pc, guard: _, connected_at_ms: _ } = move prev
+                                        bloody_auth.ws.WsConn.close(move pc, bloody_auth.ws.WS_CLOSE_NORMAL, "".clone())
+                                    },
+                                    .None => (),
+                                }
+                            } else {
+                                let _ = try {
+                                    std.sys.Poll.deregister(mut poller, bloody_auth.ws.WsConn.raw_fd(conn))?
+                                } catch {
+                                    _ => (),
+                                }
+                                bloody_auth.ws.WsConn.close(move conn, mut_close_code, mut_close_reason)
+                            }
+                        },
+                        .None => (),
+                    }
+                    si += 1u64
+                }
+            }
+        }
+    } catch {
+        _ => (),
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.Unaudited,
+        tls.Unaudited,
+    } {
+        let db_path: str = match std.sys.Env.arg(0u64) {
+            .Some(s) => s,
+            .None => "/tmp/bloody-auth-ws-example.sqlite".clone(),
+        }
+        let req_port: u16 = match std.sys.Env.arg(1u64) {
+            .Some(s) => (try { std.text.parse_u64(s)? } catch { _ => 3000u64 }).to_u16(),
+            .None => 3000u16,
+        }
+
+        let server_cfg: http.ServerConfig = http.ServerConfig {
+            addr: 2130706433u32, // 127.0.0.1
+            port: req_port,
+            reuseport: false,
+            max_conns: 1024u64,
+            drain_ms: 5000u64,
+            config: http.Config {
+                max_body: 1_048_576u64,
+                idle_ms: 30000u64,
+                write_ms: 10000u64,
+                linger_ms: 2000u64,
+                max_requests: 1000u64,
+            },
+        }
+
+        let run_ok: bool = try {
+            provide {
+                sql.sqlite.Open(db_path.clone(), .{ readers: 2u64, busy_ms: 5_000u64 }),
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig {
+                    allow_http: false,
+                    allow_private_ips: false,
+                }),
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+                bloody_auth.Defaults,
+            } {
+                let (server, server_handle): (http.BoundServer, http.ServerHandle) = try {
+                    http.BoundServer.bind(server_cfg)?
+                } catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("failed to bind 127.0.0.1:${std.text.show(req_port.to_u64())}")
+                        return 1u8
+                    },
+                }
+                defer server_handle.release()
+
+                let actual_port: u16 = server.port()
+                let origin: str = "http://127.0.0.1:${std.text.show(actual_port.to_u64())}"
+                let cfg: bloody_auth.Config = make_server_config(origin.clone())
+
+                let auth_opt: Option<bloody_auth.Auth> = try {
+                    let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+                    bloody_auth.apply(expected)?
+                    .Some(bloody_auth.configure(cfg)?)
+                } catch {
+                    _ => .None,
+                }
+                let auth: bloody_auth.Auth = match auth_opt {
+                    .Some(a) => a,
+                    .None => {
+                        server.close()
+                        std.sys.Stdio.eprintln("failed to initialize SQLite schema at ${db_path}")
+                        return 1u8
+                    },
+                }
+
+                let watcher: std.sys.SignalWatcher = try {
+                    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+                } catch {
+                    _ => {
+                        server.close()
+                        std.sys.Stdio.eprintln("failed to open signal watcher")
+                        return 1u8
+                    },
+                }
+
+                let pending_principals: std.sync.Shared<std.sync.Mutex<Vec<Option<bloody_auth.ws.WsPrincipal>>>> =
+                    std.sync.Shared.new(std.sync.Mutex.new(Vec.new<Option<bloody_auth.ws.WsPrincipal>>()))
+                defer std.sync.Shared.release_mutex(move pending_principals)
+
+                let handoff_ch: std.sync.Channel<WsHandoff> = std.sync.Channel.new<WsHandoff>(128u64)
+                defer std.sync.Channel.close_drain<WsHandoff>(
+                    move handoff_ch,
+                    |move h: WsHandoff| -> () {
+                        let WsHandoff { principal: _, detached: d } = move h
+                        http.DetachedConn.close(move d)
+                    },
+                )
+                let stop_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+                defer std.sync.Channel.release(move stop_ch)
+
+                let ok: bool = scope {
+                    let mux_task = fork {
+                        run_ws_multiplexer(db_path, origin, handoff_ch, stop_ch)
+                    }
+                    bloody_auth_examples.println("Listening on http://127.0.0.1:${std.text.show(actual_port.to_u64())} (HTTP /api/auth/*, WS /ws & /ws/cookie — Ctrl-C to stop)")
+                    let ran: bool = try {
+                        provide { WsAppExchange(auth, pending_principals, handoff_ch) } {
+                            server.run_on_signals(watcher)?
+                        }
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    let _ = std.sync.Channel.try_send<bool>(stop_ch, true)
+                    mux_task.join()
+                    ran
+                }
+                let _ = try { watcher.close()? } catch { _ => () }
+                ok
+            }
+        } catch {
+            _ => false,
+        }
+        if run_ok { 0u8 } else { 1u8 }
+    }
+}

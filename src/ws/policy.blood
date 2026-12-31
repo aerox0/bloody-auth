@@ -1,0 +1,313 @@
+namespace bloody_auth.ws
+
+// Production WebSocket authentication policy, RFC 6455 close codes, principal,
+// and error types (`bloody_auth.ws`).
+//
+// Security invariants:
+// - Zero routes added to `bloody_auth.Registry` and zero schema tables added:
+//   core Better Auth v1.7.31 HTTP/schema parity stays strictly untouched.
+// - Fail-closed CSWSH defense: `Origin` is validated against `Config.origin`
+//   and `Config.trusted_origins` by default; `Cookie` auth always requires a
+//   trusted `Origin` when `require_origin` is true.
+// - Query-string tickets are disabled by default (`allow_query_ticket = false`)
+//   to prevent secret leakage into proxy access logs and browser history.
+// - `WsPrincipal` intentionally does NOT derive `Show` so internal session
+//   tokens and cookies cannot be accidentally formatted into logs.
+
+pub const WS_CLOSE_NORMAL: u16 = 1000u16
+pub const WS_CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+pub const WS_CLOSE_INVALID_DATA: u16 = 1007u16
+pub const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
+pub const WS_CLOSE_BAD_REQUEST: u16 = 4400u16
+pub const WS_CLOSE_UNAUTHORIZED: u16 = 4401u16
+pub const WS_CLOSE_FORBIDDEN: u16 = 4403u16
+pub const WS_CLOSE_AUTH_TIMEOUT: u16 = 4408u16
+pub const WS_CLOSE_PAYLOAD_TOO_LARGE: u16 = 4413u16
+pub const WS_CLOSE_SESSION_REVOKED: u16 = 4440u16
+
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 65_536u64
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 262_144u64
+pub const DEFAULT_MAX_FRAGMENTS: u64 = 64u64
+pub const DEFAULT_MAX_AUTH_FRAME_BYTES: u64 = 4_096u64
+pub const DEFAULT_AUTH_TIMEOUT_MS: u64 = 5_000u64
+pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 5_000u64
+pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 250u64
+pub const DEFAULT_REVERIFY_INTERVAL_MS: u64 = 30_000u64
+pub const DEFAULT_MAX_TX_BUFFER_BYTES: u64 = 524_288u64
+
+/// Supported credential transports for authenticating WebSocket connections.
+@derive(Copy, Eq, std.Show)
+pub enum WsAuthMethod {
+    Cookie,
+    Bearer,
+    OneTimeToken,
+    Jwt,
+}
+
+/// Declarative, fail-closed policy governing WebSocket upgrade authentication,
+/// first-frame handshakes, RFC 6455 framing/timeout bounds, and mid-connection
+/// session revocation / ban re-verification.
+@derive(Eq)
+pub struct WsAuthPolicy {
+    pub allowed_methods: Vec<WsAuthMethod>,
+    pub require_origin: bool = true,
+    pub allow_missing_origin_for_non_cookie: bool = true,
+    pub allow_query_ticket: bool = false,
+    pub query_param_name: str = "ticket",
+    pub ticket_subprotocol_prefix: str = "bloody-auth.ticket.",
+    pub jwt_subprotocol_prefix: str = "bloody-auth.jwt.",
+    pub max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES,
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES,
+    pub max_fragments: u64 = DEFAULT_MAX_FRAGMENTS,
+    pub max_auth_frame_bytes: u64 = DEFAULT_MAX_AUTH_FRAME_BYTES,
+    pub auth_timeout_ms: u64 = DEFAULT_AUTH_TIMEOUT_MS,
+    pub write_timeout_ms: u64 = DEFAULT_WRITE_TIMEOUT_MS,
+    pub close_timeout_ms: u64 = DEFAULT_CLOSE_TIMEOUT_MS,
+    pub max_tx_buffer_bytes: u64 = DEFAULT_MAX_TX_BUFFER_BYTES,
+    pub reverify_interval_ms: u64 = DEFAULT_REVERIFY_INTERVAL_MS,
+    pub reverify_jwt_signature: bool = true,
+    pub require_email_verified: bool = false,
+    pub require_fresh_session: bool = false,
+    pub required_issuer: Option<str> = .None,
+}
+
+pub fn WsAuthPolicy.default() -> WsAuthPolicy {
+    let methods: Vec<WsAuthMethod> = Vec.new<WsAuthMethod>()
+    methods.push(.OneTimeToken)
+    methods.push(.Jwt)
+    methods.push(.Bearer)
+    methods.push(.Cookie)
+    WsAuthPolicy {
+        allowed_methods: methods,
+    }
+}
+
+pub fn WsAuthPolicy.cookie_only() -> WsAuthPolicy {
+    let methods: Vec<WsAuthMethod> = Vec.new<WsAuthMethod>()
+    methods.push(.Cookie)
+    WsAuthPolicy {
+        allowed_methods: methods,
+        allow_missing_origin_for_non_cookie: false,
+    }
+}
+
+pub fn WsAuthPolicy.jwt_only() -> WsAuthPolicy {
+    let methods: Vec<WsAuthMethod> = Vec.new<WsAuthMethod>()
+    methods.push(.Jwt)
+    WsAuthPolicy {
+        allowed_methods: methods,
+    }
+}
+
+pub fn WsAuthPolicy.ott_only() -> WsAuthPolicy {
+    let methods: Vec<WsAuthMethod> = Vec.new<WsAuthMethod>()
+    methods.push(.OneTimeToken)
+    WsAuthPolicy {
+        allowed_methods: methods,
+    }
+}
+
+pub fn WsAuthPolicy.allows(policy: WsAuthPolicy, method: WsAuthMethod) -> bool {
+    for allowed in policy.allowed_methods {
+        if allowed == method {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a `WsAuthPolicy` at the configuration boundary so zero/inverted
+/// limits or control characters fail closed immediately.
+pub fn WsAuthPolicy.validate(policy: WsAuthPolicy) -> Result<(), WsAuthError> {
+    if policy.allowed_methods.is_empty() {
+        return Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_FORBIDDEN,
+            "invalid_ws_policy",
+            "WsAuthPolicy.allowed_methods must not be empty",
+        ))
+    }
+    if policy.max_frame_bytes == 0u64
+        || policy.max_message_bytes == 0u64
+        || policy.max_fragments == 0u64
+        || policy.max_auth_frame_bytes == 0u64
+        || policy.auth_timeout_ms == 0u64
+        || policy.write_timeout_ms == 0u64
+        || policy.max_tx_buffer_bytes == 0u64
+    {
+        return Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_ws_policy",
+            "WsAuthPolicy size and timeout limits must be > 0",
+        ))
+    }
+    if policy.max_message_bytes < policy.max_frame_bytes {
+        return Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_ws_policy",
+            "WsAuthPolicy.max_message_bytes must be >= max_frame_bytes",
+        ))
+    }
+    if has_ctl_or_nul(policy.query_param_name.clone())
+        || has_ctl_or_nul(policy.ticket_subprotocol_prefix.clone())
+        || has_ctl_or_nul(policy.jwt_subprotocol_prefix.clone())
+    {
+        return Result.Err(WsAuthError.new(
+            500u16,
+            WS_CLOSE_BAD_REQUEST,
+            "invalid_ws_policy",
+            "WsAuthPolicy prefixes/names must not contain control bytes",
+        ))
+    }
+    Result.Ok(())
+}
+
+/// Sanitized WebSocket authentication/protocol error. Never carries raw tokens,
+/// cookies, headers, secrets, or database URLs.
+@derive(std.Json, Eq, std.Show)
+pub struct WsAuthError {
+    pub status: u16,
+    pub close_code: u16,
+    pub code: str,
+    pub message: str,
+}
+
+pub fn WsAuthError.new(
+    status: u16,
+    close_code: u16,
+    code: str,
+    message: str,
+) -> WsAuthError {
+    WsAuthError {
+        status,
+        close_code,
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct WsErrorBody {
+    pub code: str,
+    pub message: str,
+}
+
+/// Encodes a sanitized JSON HTTP error response for pre-upgrade rejections.
+/// Always emits `Cache-Control: no-store`, plus `Sec-WebSocket-Version: 13`
+/// on `426 Upgrade Required` per RFC 6455 §4.4.
+pub fn WsAuthError.to_http_response(err: WsAuthError) -> http.Response {
+    let base: http.Response = http.Response.json(
+        err.status,
+        WsErrorBody {
+            code: err.code.clone(),
+            message: err.message.clone(),
+        },
+    )
+    let extra_headers: str = if err.status == 426u16 {
+        "Cache-Control: no-store\r\nSec-WebSocket-Version: 13\r\n".clone()
+    } else {
+        "Cache-Control: no-store\r\n".clone()
+    }
+    http.Response {
+        headers: "${extra_headers}${base.headers}",
+        ..base
+    }
+}
+
+/// Authenticated WebSocket principal. Intentionally omits `std.Show` so
+/// internal credentials (`session_token`, `cookie_header`, `jwt_token`) used
+/// for periodic re-verification cannot leak into logs.
+@derive(Eq)
+pub struct WsPrincipal {
+    pub method: WsAuthMethod,
+    pub user_id: str,
+    pub email: Option<str> = .None,
+    pub email_verified: Option<bool> = .None,
+    pub session_id: Option<str> = .None,
+    pub session_created_at_ms: Option<i64> = .None,
+    pub expires_at_ms: Option<i64> = .None,
+    pub jwt_payload: Option<std.json.Value> = .None,
+    pub authenticated_at_ms: i64 = 0i64,
+    pub session_token: Option<str> = .None,
+    pub cookie_header: Option<str> = .None,
+    pub jwt_token: Option<str> = .None,
+}
+
+/// Safe, non-secret principal summary suitable for structured logs.
+pub fn WsPrincipal.summary(p: WsPrincipal) -> str {
+    let sid: str = match p.session_id {
+        .Some(id) => id,
+        .None => "stateless".clone(),
+    }
+    "user=${p.user_id} session=${sid}"
+}
+
+/// Result of a verified pre-upgrade WebSocket authentication handshake.
+/// Pass `response_head` directly to `http.Outcome.Upgrade { head, flight }`.
+pub struct WsUpgradeAccepted {
+    pub principal: WsPrincipal,
+    pub response_head: http.ResponseHead,
+    pub negotiated_subprotocol: Option<str>,
+    pub accept_key: str,
+}
+
+/// Result of a zero-DB-I/O deferred WebSocket upgrade (for first-frame auth).
+/// Validates RFC 6455 headers + CSWSH `Origin` inline on the HTTP reactor;
+/// authenticate the upgraded socket off-reactor in `Exchange.on_upgrade` via
+/// `WsSocket.authenticate_first_frame`.
+pub struct WsDeferredUpgrade {
+    pub response_head: http.ResponseHead,
+    pub negotiated_subprotocol: Option<str>,
+    pub accept_key: str,
+    pub origin: Option<str>,
+}
+
+/// Rejects CR, LF, and NUL bytes in any wire header, origin, or token string.
+pub fn has_ctl_or_nul(value: str) -> bool {
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates RFC 7230 HTTP token characters (`tchar`) required by RFC 6455 §4.1
+/// for `Sec-WebSocket-Protocol` values.
+pub fn is_valid_http_token(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 33u8
+            || b == 35u8
+            || b == 36u8
+            || b == 37u8
+            || b == 38u8
+            || b == 39u8
+            || b == 42u8
+            || b == 43u8
+            || b == 45u8
+            || b == 46u8
+            || b == 94u8
+            || b == 95u8
+            || b == 96u8
+            || b == 124u8
+            || b == 126u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

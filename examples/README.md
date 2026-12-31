@@ -12,6 +12,8 @@ All `.blood` examples live in the `bloody_auth_examples` workspace member and us
 | [`organizations_and_api_keys.blood`](organizations_and_api_keys.blood) | Multi-tenant Organizations + Teams + native SQL JOINs + Bearer auth + API key minting & server-only `api_api_key_verify` | `blood run bloody_auth_examples.organizations_and_api_keys.main` |
 | [`social_and_2fa.blood`](social_and_2fa.blood) | GitHub OAuth sign-in initiation, Two-Factor Authentication (TOTP URI + backup codes), and OpenAPI schema generation | `blood run bloody_auth_examples.social_and_2fa.main` |
 | [`http_server_sqlite.blood`](http_server_sqlite.blood) | Full Blood `http.BoundServer` mounting `bloody_auth.handle` at `/api/auth/*` alongside a custom `/health` endpoint | `blood run bloody_auth_examples.http_server_sqlite.main` |
+| [`websocket_auth.blood`](websocket_auth.blood) | Opt-in `bloody_auth.ws` WebSocket auth: CSWSH `Origin` defense, pre-upgrade Cookie/OTT/JWT auth, first-frame masked auth, RFC 6455 `WsSocket`, and live `WsSessionGuard` revocation | `blood run bloody_auth_examples.websocket_auth.main` |
+| [`websocket_server_sqlite.blood`](websocket_server_sqlite.blood) | Full live TCP `http.BoundServer` mounting `/api/auth/*`, deferred first-frame `/ws` (OTT/JWT), and same-origin Cookie `/ws/cookie` over a single-`Poller` `WsConn` multiplexer with `WsSessionGuard` & graceful shutdown | `blood run bloody_auth_examples.websocket_server_sqlite.main` |
 
 ## Standalone Server Configs & Better Auth Client
 
@@ -20,6 +22,7 @@ All `.blood` examples live in the `bloody_auth_examples` workspace member and us
 | [`configs/minimal-sqlite.toml`](configs/minimal-sqlite.toml) | Minimal standalone `bloody_auth_server` config using pure-Blood SQLite and OpenAPI |
 | [`configs/postgres-saas.toml`](configs/postgres-saas.toml) | Full SaaS config with PostgreSQL 16, Redis secondary storage, compact cookie cache, GitHub OAuth, 2FA, Organizations, API Keys, Bearer, and OpenAPI |
 | [`configs/better-auth-client.ts`](configs/better-auth-client.ts) | Official `better-auth@1.7.31` TypeScript client calling Bloody Auth directly |
+| [`configs/better-auth-ws-client.ts`](configs/better-auth-ws-client.ts) | Official `better-auth@1.7.31` TypeScript client connecting to `bloody_auth.ws` (Cookie, OTT, JWT, Bearer, and close-code handling) |
 
 ### Running a Standalone Server Config
 
