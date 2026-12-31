@@ -262,4 +262,4 @@ Key `WsAuthPolicy` defaults:
 
 Call `WsAuthPolicy.validate(policy)` at startup to fail fast on invalid limits or control characters (also enforced automatically on every upgrade/auth entrypoint). All HTTP error responses emit `Cache-Control: no-store`, and `426 Upgrade Required` includes `Sec-WebSocket-Version: 13` per RFC 6455 §4.4.
 
-See [`examples/websocket_auth.blood`](../examples/websocket_auth.blood) for a runnable end-to-end example (`blood run bloody_auth_examples.websocket_auth.main`).
+See [`examples/websocket_auth.blood`](../examples/websocket_auth.blood) (`blood run bloody_auth_examples.websocket_auth.main`) for an in-memory walkthrough, and [`examples/websocket_server_sqlite.blood`](../examples/websocket_server_sqlite.blood) (`blood run bloody_auth_examples.websocket_server_sqlite.main`) for a full live-TCP `http.BoundServer` + single-`Poller` `WsConn` server.

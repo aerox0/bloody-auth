@@ -13,6 +13,7 @@ All `.blood` examples live in the `bloody_auth_examples` workspace member and us
 | [`social_and_2fa.blood`](social_and_2fa.blood) | GitHub OAuth sign-in initiation, Two-Factor Authentication (TOTP URI + backup codes), and OpenAPI schema generation | `blood run bloody_auth_examples.social_and_2fa.main` |
 | [`http_server_sqlite.blood`](http_server_sqlite.blood) | Full Blood `http.BoundServer` mounting `bloody_auth.handle` at `/api/auth/*` alongside a custom `/health` endpoint | `blood run bloody_auth_examples.http_server_sqlite.main` |
 | [`websocket_auth.blood`](websocket_auth.blood) | Opt-in `bloody_auth.ws` WebSocket auth: CSWSH `Origin` defense, pre-upgrade Cookie/OTT/JWT auth, first-frame masked auth, RFC 6455 `WsSocket`, and live `WsSessionGuard` revocation | `blood run bloody_auth_examples.websocket_auth.main` |
+| [`websocket_server_sqlite.blood`](websocket_server_sqlite.blood) | Full live TCP `http.BoundServer` mounting `/api/auth/*`, deferred first-frame `/ws` (OTT/JWT), and same-origin Cookie `/ws/cookie` over a single-`Poller` `WsConn` multiplexer with `WsSessionGuard` & graceful shutdown | `blood run bloody_auth_examples.websocket_server_sqlite.main` |
 
 ## Standalone Server Configs & Better Auth Client
 

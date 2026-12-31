@@ -516,6 +516,7 @@ Explore runnable Blood programs and standalone configs in [`examples/`](examples
 - [`examples/social_and_2fa.blood`](examples/social_and_2fa.blood) — GitHub OAuth, Two-Factor Authentication (TOTP + backup codes), and OpenAPI
 - [`examples/http_server_sqlite.blood`](examples/http_server_sqlite.blood) — Embedded Blood `http.BoundServer` mounting `/api/auth/*` + custom routes
 - [`examples/websocket_auth.blood`](examples/websocket_auth.blood) — Opt-in [`bloody_auth.ws`](docs/websockets.md) WebSocket authentication (CSWSH `Origin` defense, Cookie/Bearer/OTT/JWT, deferred first-frame auth, RFC 6455 `WsSocket`, and live `WsSessionGuard` revocation)
+- [`examples/websocket_server_sqlite.blood`](examples/websocket_server_sqlite.blood) — Live TCP `http.BoundServer` mounting `/api/auth/*`, `/ws` (deferred OTT/JWT), and `/ws/cookie` over a single-`Poller` `WsConn` multiplexer with graceful shutdown
 - [`examples/configs/minimal-sqlite.toml`](examples/configs/minimal-sqlite.toml) — Zero-dependency standalone SQLite server config
 - [`examples/configs/postgres-saas.toml`](examples/configs/postgres-saas.toml) — Full PostgreSQL 16 + Redis + OAuth + 2FA + Orgs + API Keys config
 - [`examples/configs/better-auth-client.ts`](examples/configs/better-auth-client.ts) — Official Better Auth TypeScript client example
