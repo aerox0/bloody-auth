@@ -1,0 +1,160 @@
+namespace bloody_auth_examples.websocket_auth
+
+// Example 5: Authenticated WebSocket Upgrades & First-Frame Auth (`bloody_auth.ws`).
+//
+// Demonstrates:
+// 1. Minting a session cookie + single-use One-Time Token via `bloody_auth`
+// 2. Authenticating a same-origin WebSocket upgrade request with CSWSH `Origin` defense
+// 3. Authenticating a non-blocking deferred WebSocket upgrade + masked first-frame OTT
+// 4. Detecting mid-connection logout immediately with `WsSessionGuard.reverify`
+//
+// Run with:
+//   blood run bloody_auth_examples.websocket_auth.main
+
+priv fn parse_raw_http(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65_536u64) {
+        http.Parsed.Whole { req } => http.Request.from_wire(req, move rx),
+        _ => bloody_auth_examples.build_json_request(
+            "http://127.0.0.1:3000".clone(),
+            "127.0.0.1:3000".clone(),
+            "GET".clone(),
+            "/ws".clone(),
+            "".clone(),
+            .None,
+        ),
+    }
+}
+
+pub fn main() -> u8 {
+    let origin: str = "http://127.0.0.1:3000"
+    let host: str = "127.0.0.1:3000"
+    let secret: str = "example-ws-secret-replace-in-production-0123456789"
+
+    let cfg: bloody_auth.Config = bloody_auth.Config {
+        authority: bloody_auth.Authority.sqlite(),
+        origin: origin.clone(),
+        base_path: "/api/auth".clone(),
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret,
+            ..bloody_auth.CookieSettings.default()
+        },
+        features: bloody_auth.Features {
+            bearer: true,
+            one_time_token: true,
+            ..bloody_auth.Features.default()
+        },
+        bearer: bloody_auth.BearerSettings {
+            enabled: true,
+            require_signature: false,
+        },
+        one_time_token: bloody_auth.OneTimeTokenSettings {
+            enabled: true,
+            ..bloody_auth.OneTimeTokenSettings.default()
+        },
+        ..bloody_auth.Config.default()
+    }
+
+    try {
+        provide {
+            std.sys.Host,
+            crypto.Unaudited,
+            tls.Unaudited,
+            sql.sqlite.Memory,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            bloody_auth.Defaults,
+        } {
+            let result: Result<(), bloody_auth.AuthError> = try {
+                let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+                bloody_auth.apply(expected)?
+                let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+
+                // 1. Sign up a user and capture the signed session cookie.
+                let signup: http.Response = bloody_auth.handle(
+                    auth.clone(),
+                    bloody_auth_examples.build_json_request(
+                        origin.clone(),
+                        host.clone(),
+                        "POST".clone(),
+                        "/api/auth/sign-up/email".clone(),
+                        "{\"name\":\"Ada Lovelace\",\"email\":\"ada@ws.test\",\"password\":\"StrongPass123!\"}".clone(),
+                        .None,
+                    ),
+                )
+                let cookie: str = bloody_auth_examples.extract_cookie_pair(
+                    signup,
+                    "better-auth.session_token=".clone(),
+                )
+                let policy: bloody_auth.ws.WsAuthPolicy = bloody_auth.ws.WsAuthPolicy.default()
+
+                // 2. Pre-upgrade Cookie authentication with CSWSH Origin protection.
+                let ws_req: http.Request = parse_raw_http(
+                    "GET /ws HTTP/1.1\r\nHost: ${host}\r\nOrigin: ${origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${cookie}\r\n\r\n",
+                )
+                match bloody_auth.ws.authenticate_upgrade(auth.clone(), ws_req, policy.clone()) {
+                    .Ok(accepted) => {
+                        bloody_auth_examples.println("Upgrade 101 accepted: ${bloody_auth.ws.WsPrincipal.summary(accepted.principal)}")
+                    },
+                    .Err(resp) => {
+                        bloody_auth_examples.println("Upgrade rejected: ${std.text.show(resp.status)}")
+                    },
+                }
+
+                // 3. Deferred upgrade + masked first-frame single-use OTT handshake.
+                let ott_ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+                    bloody_auth.TrustedContext.library(),
+                    cookie.clone(),
+                )
+                let ott: bloody_auth.OneTimeTokenGenerateOutput = bloody_auth.api_one_time_token_generate(
+                    auth.clone(),
+                    ott_ctx,
+                    bloody_auth.OneTimeTokenGenerateInput {},
+                )?
+                let mask: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+                let auth_frame: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_TEXT,
+                    std.bytes.of_str("{\"type\":\"auth\",\"method\":\"ott\",\"token\":\"${ott.token}\"}").view_of(),
+                    .Some(mask),
+                )
+                match bloody_auth.ws.authenticate_first_frame(auth.clone(), auth_frame.view_of(), policy.clone()) {
+                    .Ok((principal, _)) => {
+                        bloody_auth_examples.println("First-frame auth ok: ${bloody_auth.ws.WsPrincipal.summary(principal)}")
+                        let guard: bloody_auth.ws.WsSessionGuard = bloody_auth.ws.WsSessionGuard.new(principal, policy)
+                        let _ = bloody_auth.handle(
+                            auth.clone(),
+                            bloody_auth_examples.build_json_request(
+                                origin,
+                                host,
+                                "POST".clone(),
+                                "/api/auth/sign-out".clone(),
+                                "{}".clone(),
+                                .Some(cookie),
+                            ),
+                        )
+                        match bloody_auth.ws.WsSessionGuard.reverify(auth, mut guard) {
+                            .Ok(()) => bloody_auth_examples.println("Session still active"),
+                            .Err(err) => bloody_auth_examples.println("Session revoked -> close ${std.text.show(err.close_code)} (${err.code})"),
+                        }
+                    },
+                    .Err(err) => bloody_auth_examples.println("First-frame auth failed: ${err.code}"),
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            match result {
+                .Ok(()) => 0u8,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: ${err.code}: ${err.message}")
+                    1u8
+                },
+            }
+        }
+    } catch {
+        _ => 1u8,
+    }
+}

@@ -1,0 +1,1220 @@
+namespace bloody_auth.ws
+
+// Comprehensive unit tests and real loopback TCP `http.BoundServer` +
+// `Outcome.Upgrade` + `Exchange.on_upgrade` + `WsSocket` integration tests
+// for `bloody_auth.ws`.
+
+@derive(Show, Eq)
+priv struct WsTestFail {
+    pub msg: str,
+}
+
+priv fn ws_fail(msg: str) fails { WsTestFail } {
+    fail WsTestFail { msg: msg.clone() }
+}
+
+priv fn ws_test_config(
+    enable_bearer: bool,
+    enable_ott: bool,
+    enable_jwt: bool,
+    enable_admin: bool,
+) -> bloody_auth.Config {
+    let base: bloody_auth.Config = bloody_auth.Config.default()
+    let secret: str = "ws-test-signing-secret-must-be-at-least-32-chars!"
+    let trusted: Vec<str> = Vec.new<str>()
+    trusted.push("https://*.app.example".clone())
+    trusted.push("https://partner.example:8443".clone())
+
+    let models_1: Vec<bloody_auth.ModelConfig> = if enable_jwt {
+        bloody_auth.apply_jwt_model_entries(base.models)
+    } else {
+        base.models
+    }
+    let models_2: Vec<bloody_auth.ModelConfig> = if enable_admin {
+        bloody_auth.apply_admin_model_entries(models_1)
+    } else {
+        models_1
+    }
+
+    bloody_auth.Config {
+        authority: bloody_auth.Authority.sqlite(),
+        origin: "https://auth.example".clone(),
+        base_path: "/api/auth".clone(),
+        trusted_origins: trusted,
+        keys: bloody_auth.KeyRing.single(secret.clone()),
+        cookies: bloody_auth.CookieSettings {
+            secret,
+            ..base.cookies
+        },
+        features: bloody_auth.Features {
+            bearer: enable_bearer,
+            one_time_token: enable_ott,
+            jwt: enable_jwt,
+            admin: enable_admin,
+            ..base.features
+        },
+        bearer: bloody_auth.BearerSettings {
+            enabled: enable_bearer,
+            require_signature: false,
+        },
+        one_time_token: bloody_auth.OneTimeTokenSettings {
+            enabled: enable_ott,
+            ..base.one_time_token
+        },
+        jwt: bloody_auth.JwtSettings {
+            enabled: enable_jwt,
+            ..base.jwt
+        },
+        admin: bloody_auth.AdminSettings {
+            enabled: enable_admin,
+            ..base.admin
+        },
+        models: models_2,
+        ..base
+    }
+}
+
+priv fn ws_test_parse_request(raw: str) -> http.Request fails { WsTestFail } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65_536u64) {
+        http.Parsed.Whole { req } => http.Request.from_wire(req, move rx),
+        _ => fail WsTestFail { msg: "test helper failed to parse raw HTTP request".clone() },
+    }
+}
+
+priv fn ws_test_json_post(
+    origin: str,
+    path: str,
+    body: str,
+    cookie: Option<str>,
+) -> http.Request fails { WsTestFail } {
+    let cookie_line: str = match cookie {
+        .Some(c) => "Cookie: ${c}\r\n",
+        .None => "".clone(),
+    }
+    let raw: str =
+        "POST ${path} HTTP/1.1\r\nHost: auth.example\r\nOrigin: ${origin}\r\nContent-Type: application/json\r\nContent-Length: ${std.text.show(body.len)}\r\n${cookie_line}\r\n${body}"
+    ws_test_parse_request(raw)?
+}
+
+priv fn ws_test_extract_cookie_pair(resp: http.Response, name_prefix: str) -> str {
+    let lines: Vec<str> = resp.headers.split("\r\n")
+    for line in lines {
+        let lower: str = line.lower()
+        if lower.starts_with("set-cookie:") {
+            let val: str = line[11u64..line.len].trim().clone()
+            let semi: u64 = find_opt(val.clone(), ";".clone()) ?? val.len
+            let pair: str = val[0u64..semi].trim().clone()
+            if pair.starts_with(name_prefix.clone()) {
+                return pair
+            }
+        }
+    }
+    "".clone()
+}
+
+priv fn ws_test_extract_header(resp: http.Response, header_name_lower: str) -> str {
+    let lines: Vec<str> = resp.headers.split("\r\n")
+    for line in lines {
+        let lower: str = line.lower()
+        let prefix: str = "${header_name_lower}:"
+        if lower.starts_with(prefix.clone()) {
+            return line[prefix.len..line.len].trim().clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn ws_test_head_header(head: http.ResponseHead, name: str) -> Option<str> {
+    head.headers.get(name)
+}
+
+priv fn ws_test_signup_user(
+    auth: bloody_auth.Auth,
+    name: str,
+    email: str,
+    password: str,
+) -> (str, str, str) needs {
+    http.Client,
+    bloody_auth.DispatchHooks,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.RateLimitMemory,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.SecondaryStorage,
+} fails { WsTestFail } {
+    let body: str = "{\"name\":\"${name}\",\"email\":\"${email}\",\"password\":\"${password}\"}"
+    let resp: http.Response = bloody_auth.handle(
+        auth.clone(),
+        ws_test_json_post(auth.config.origin.clone(), "/api/auth/sign-up/email".clone(), body, .None)?,
+    )
+    assert resp.status == 200u16
+    let cookie: str = ws_test_extract_cookie_pair(resp, "better-auth.session_token=".clone())
+    let bearer: str = ws_test_extract_header(resp, "set-auth-token".clone())
+    let body_text: str = bytes_to_str_opt(resp.body.as_bytes()) ?? "{}".clone()
+    let parsed: std.json.Value = try {
+        std.json.decode<std.json.Value>(body_text)?
+    } catch {
+        _ => std.json.Value.Null,
+    }
+    let user_id: str = match parsed {
+        .Object { keys, values } => {
+            let mut_id: str = "".clone()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "user" {
+                    match values[i].clone() {
+                        .Object { keys: ukeys, values: uvals } => {
+                            let j: u64 = 0u64
+                            while j < ukeys.len() && j < uvals.len() {
+                                if ukeys[j] == "id" {
+                                    match uvals[j].clone() {
+                                        .Str { value } => mut_id = value,
+                                        _ => (),
+                                    }
+                                }
+                                j += 1u64
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                i += 1u64
+            }
+            mut_id
+        },
+        _ => "".clone(),
+    }
+    assert !cookie.is_empty()
+    assert !user_id.is_empty()
+    (cookie, bearer, user_id)
+}
+
+test "ws_validate_upgrade_request_rfc6455" {
+    // RFC 6455 §1.3 canonical test vector
+    let good: http.Request = ws_test_parse_request(
+        "GET /ws HTTP/1.1\r\nHost: auth.example\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )?
+    match validate_upgrade_request(good) {
+        .Ok(accept) => assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        .Err(_) => ws_fail("expected valid RFC 6455 upgrade")?,
+    }
+
+    // POST must fail with 405
+    let post_req: http.Request = ws_test_parse_request(
+        "POST /ws HTTP/1.1\r\nHost: auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )?
+    match validate_upgrade_request(post_req) {
+        .Err(err) => assert err.status == 405u16,
+        .Ok(_) => ws_fail("POST must be rejected")?,
+    }
+
+    // Connection: Upgrade, close must be rejected (400)
+    let close_conn: http.Request = ws_test_parse_request(
+        "GET /ws HTTP/1.1\r\nHost: auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade, close\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )?
+    match validate_upgrade_request(close_conn) {
+        .Err(err) => assert err.status == 400u16 && err.code == "invalid_connection",
+        .Ok(_) => ws_fail("Connection: close must be rejected")?,
+    }
+
+    // Wrong version -> 426 Upgrade Required
+    let old_ver: http.Request = ws_test_parse_request(
+        "GET /ws HTTP/1.1\r\nHost: auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )?
+    match validate_upgrade_request(old_ver) {
+        .Err(err) => assert err.status == 426u16,
+        .Ok(_) => ws_fail("version 8 must be rejected with 426")?,
+    }
+
+    // Invalid key -> 400
+    let bad_key: http.Request = ws_test_parse_request(
+        "GET /ws HTTP/1.1\r\nHost: auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: not-base64\r\n\r\n",
+    )?
+    match validate_upgrade_request(bad_key) {
+        .Err(err) => assert err.status == 400u16 && err.code == "invalid_ws_key",
+        .Ok(_) => ws_fail("invalid Sec-WebSocket-Key must be rejected")?,
+    }
+}
+
+test "ws_origin_cswsh_defense" {
+    let cfg: bloody_auth.Config = ws_test_config(false, true, false, false)
+    assert origin_is_trusted(cfg.clone(), "https://auth.example".clone())
+    assert origin_is_trusted(cfg.clone(), "HTTPS://AUTH.EXAMPLE/".clone())
+    assert origin_is_trusted(cfg.clone(), "wss://auth.example".clone())
+    assert origin_is_trusted(cfg.clone(), "https://chat.app.example".clone())
+    assert origin_is_trusted(cfg.clone(), "https://partner.example:8443".clone())
+
+    assert !origin_is_trusted(cfg.clone(), "https://evil.example".clone())
+    assert !origin_is_trusted(cfg.clone(), "https://evil-app.example".clone())
+    assert !origin_is_trusted(cfg.clone(), "https://auth.example@evil.com".clone())
+    assert !origin_is_trusted(cfg.clone(), "https://auth.example/path".clone())
+    assert !origin_is_trusted(cfg.clone(), "https://auth.example\r\nX-Injected: 1".clone())
+    assert !origin_is_trusted(cfg.clone(), "javascript://auth.example".clone())
+    assert !origin_is_trusted(cfg, "".clone())
+}
+
+test "ws_cookie_pre_upgrade_ban_and_freshness_gates" {
+    let cfg: bloody_auth.Config = ws_test_config(false, false, false, true)
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        bloody_auth.Defaults,
+    } {
+        let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+        bloody_auth.apply(expected)?
+        let auth: bloody_auth.Auth = bloody_auth.configure(cfg.clone())?
+
+        let (cookie, _, user_id): (str, str, str) = ws_test_signup_user(
+            auth.clone(),
+            "Ada".clone(),
+            "ada@ws.example".clone(),
+            "StrongPass123!".clone(),
+        )?
+        let policy: WsAuthPolicy = WsAuthPolicy.default()
+
+        // 1. Trusted same-origin Cookie upgrade succeeds.
+        let req_ok: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${cookie}\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth.clone(), req_ok, policy.clone()) {
+            .Ok(acc) => {
+                assert acc.principal.method == .Cookie
+                assert acc.principal.user_id == user_id
+                assert acc.accept_key == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+            },
+            .Err(_) => ws_fail("expected Cookie upgrade to succeed")?,
+        }
+
+        // 2. Missing Origin for Cookie fails closed (403) even when allow_missing_origin_for_non_cookie is true.
+        let req_no_origin: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${cookie}\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth.clone(), req_no_origin, policy.clone()) {
+            .Err(resp) => assert resp.status == 403u16,
+            .Ok(_) => ws_fail("Cookie without Origin must be rejected")?,
+        }
+
+        // 3. Evil Origin fails closed (403).
+        let req_evil: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://evil.attacker\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${cookie}\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth.clone(), req_evil, policy.clone()) {
+            .Err(resp) => assert resp.status == 403u16,
+            .Ok(_) => ws_fail("Untrusted Origin must be rejected")?,
+        }
+
+        // 4. require_email_verified rejects unverified user with 403.
+        let verified_policy: WsAuthPolicy = WsAuthPolicy {
+            require_email_verified: true,
+            ..policy.clone()
+        }
+        let req_unverified: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${cookie}\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth.clone(), req_unverified, verified_policy) {
+            .Err(resp) => assert resp.status == 403u16,
+            .Ok(_) => ws_fail("Unverified user must fail require_email_verified")?,
+        }
+
+        // 5. require_fresh_session succeeds for brand-new session.
+        let fresh_policy: WsAuthPolicy = WsAuthPolicy {
+            require_fresh_session: true,
+            ..policy.clone()
+        }
+        let req_fresh: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${cookie}\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth.clone(), req_fresh, fresh_policy) {
+            .Ok(acc) => assert acc.principal.user_id == user_id,
+            .Err(_) => ws_fail("Fresh session must pass require_fresh_session")?,
+        }
+
+        // 6. Admin ban immediately blocks live WsSessionGuard.reverify AND active-session WS upgrades with 403 user_banned!
+        let (admin_cookie, _, _): (str, str, str) = ws_test_signup_user(
+            auth.clone(),
+            "Admin".clone(),
+            "admin@ws.example".clone(),
+            "StrongPass123!".clone(),
+        )?
+        let no_params: Vec<sql.Val> = Vec.new<sql.Val>()
+        let _ = bloody_auth.sql_cached_exec(
+            "UPDATE \"user\" SET role = 'admin' WHERE email = 'admin@ws.example'".clone(),
+            no_params.view_of(),
+        )?
+        let req_before_ban: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${cookie}\r\n\r\n",
+        )?
+        let pre_ban: WsUpgradeAccepted = match authenticate_upgrade(auth.clone(), req_before_ban, policy.clone()) {
+            .Ok(a) => a,
+            .Err(_) => fail WsTestFail { msg: "pre-ban upgrade failed".clone() },
+        }
+        let guard: WsSessionGuard = WsSessionGuard.new(pre_ban.principal, policy.clone())
+
+        let admin_ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+            bloody_auth.TrustedContext.library(),
+            admin_cookie,
+        )
+        let _ = bloody_auth.api_admin_ban_user(
+            auth.clone(),
+            admin_ctx,
+            bloody_auth.AdminBanUserInput {
+                user_id: user_id.clone(),
+                ban_reason: .Some("abuse".clone()),
+            },
+        )?
+
+        match WsSessionGuard.reverify(auth.clone(), mut guard) {
+            .Err(err) => assert err.close_code == WS_CLOSE_SESSION_REVOKED || err.close_code == WS_CLOSE_FORBIDDEN,
+            .Ok(()) => ws_fail("banned user guard must fail reverify")?,
+        }
+
+        // Flip banned=1 on a user whose session row is still intact:
+        // 1. Existing live WsSessionGuard.reverify MUST fail closed with 4403 ("user_banned").
+        // 2. New Cookie upgrade MUST also fail closed (authoritative api_get_session rejects banned user with 401).
+        let (bob_cookie, _, _): (str, str, str) = ws_test_signup_user(
+            auth.clone(),
+            "Bob".clone(),
+            "bob@ws.example".clone(),
+            "StrongPass123!".clone(),
+        )?
+        let req_bob_ok: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${bob_cookie}\r\n\r\n",
+        )?
+        let bob_accepted: WsUpgradeAccepted = match authenticate_upgrade(auth.clone(), req_bob_ok, policy.clone()) {
+            .Ok(a) => a,
+            .Err(_) => fail WsTestFail { msg: "bob pre-ban upgrade failed".clone() },
+        }
+        let bob_guard: WsSessionGuard = WsSessionGuard.new(bob_accepted.principal, policy.clone())
+        let _ = bloody_auth.sql_cached_exec(
+            "UPDATE \"user\" SET banned = 1 WHERE email = 'bob@ws.example'".clone(),
+            no_params.view_of(),
+        )?
+        match WsSessionGuard.reverify(auth.clone(), mut bob_guard) {
+            .Err(err) => {
+                assert err.status == 403u16
+                assert err.close_code == WS_CLOSE_FORBIDDEN
+                assert err.code == "user_banned"
+            },
+            .Ok(()) => ws_fail("banned user with intact session must fail guard with 4403 user_banned")?,
+        }
+        let req_bob_banned: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${bob_cookie}\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth, req_bob_banned, policy) {
+            .Err(resp) => assert resp.status == 401u16 || resp.status == 403u16,
+            .Ok(_) => ws_fail("banned user upgrade must be rejected")?,
+        }
+    }
+}
+
+test "ws_ott_single_use_and_guard_work_without_bearer_plugin" {
+    // CRITICAL: features.bearer = false! Proves OTT + WsSessionGuard.reverify
+    // work directly against the session store without requiring bearer plugin.
+    let cfg: bloody_auth.Config = ws_test_config(false, true, false, false)
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        bloody_auth.Defaults,
+    } {
+        let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+        bloody_auth.apply(expected)?
+        let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+
+        let (cookie, _, user_id): (str, str, str) = ws_test_signup_user(
+            auth.clone(),
+            "Grace".clone(),
+            "grace@ws.example".clone(),
+            "StrongPass123!".clone(),
+        )?
+        let ott_ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+            bloody_auth.TrustedContext.library(),
+            cookie.clone(),
+        )
+        let ott: bloody_auth.OneTimeTokenGenerateOutput = bloody_auth.api_one_time_token_generate(
+            auth.clone(),
+            ott_ctx,
+            bloody_auth.OneTimeTokenGenerateInput {},
+        )?
+        let policy: WsAuthPolicy = WsAuthPolicy.default()
+
+        // 1. Subprotocol carries OTT + safe app subprotocol; 101 echoes ONLY safe app protocol, NEVER the secret!
+        let req_ott: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://chat.app.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: bloody-auth.ticket.${ott.token}, graphql-ws\r\n\r\n",
+        )?
+        let accepted: WsUpgradeAccepted = match authenticate_upgrade(auth.clone(), req_ott, policy.clone()) {
+            .Ok(a) => a,
+            .Err(_) => fail WsTestFail { msg: "OTT subprotocol upgrade failed".clone() },
+        }
+        assert accepted.principal.method == .OneTimeToken
+        assert accepted.principal.user_id == user_id
+        assert accepted.negotiated_subprotocol == .Some("graphql-ws".clone())
+        assert ws_test_head_header(accepted.response_head, "sec-websocket-protocol".clone()) == .Some("graphql-ws".clone())
+        let summary: str = WsPrincipal.summary(accepted.principal.clone())
+        assert find_opt(summary, ott.token.clone()) is Option.None
+
+        // 2. Replaying the same OTT fails 401 (single-use enforced).
+        let req_replay: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://chat.app.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: bloody-auth.ticket.${ott.token}\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth.clone(), req_replay, policy.clone()) {
+            .Err(resp) => assert resp.status == 401u16,
+            .Ok(_) => ws_fail("replayed OTT must fail 401")?,
+        }
+
+        // 3. WsSessionGuard.reverify succeeds while session is live (even with bearer = false!),
+        //    then immediately fails with 4440 session_revoked after sign-out!
+        let guard: WsSessionGuard = WsSessionGuard.new(accepted.principal, policy.clone())
+        match WsSessionGuard.reverify(auth.clone(), mut guard) {
+            .Ok(()) => (),
+            .Err(_) => ws_fail("active session guard reverify must succeed without bearer plugin")?,
+        }
+        let signout: http.Response = bloody_auth.handle(
+            auth.clone(),
+            ws_test_json_post(auth.config.origin.clone(), "/api/auth/sign-out".clone(), "{}".clone(), .Some(cookie))?,
+        )
+        assert signout.status == 200u16
+        match WsSessionGuard.reverify(auth, mut guard) {
+            .Err(err) => {
+                assert err.close_code == WS_CLOSE_SESSION_REVOKED
+                assert err.code == "session_revoked"
+            },
+            .Ok(()) => ws_fail("revoked session guard must fail 4440")?,
+        }
+    }
+}
+
+test "ws_ott_query_param_opt_in" {
+    let cfg: bloody_auth.Config = ws_test_config(false, true, false, false)
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        bloody_auth.Defaults,
+    } {
+        let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+        bloody_auth.apply(expected)?
+        let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+
+        let (cookie, _, user_id): (str, str, str) = ws_test_signup_user(
+            auth.clone(),
+            "Linus".clone(),
+            "linus@ws.example".clone(),
+            "StrongPass123!".clone(),
+        )?
+        let ott_ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+            bloody_auth.TrustedContext.library(),
+            cookie,
+        )
+        let ott: bloody_auth.OneTimeTokenGenerateOutput = bloody_auth.api_one_time_token_generate(
+            auth.clone(),
+            ott_ctx,
+            bloody_auth.OneTimeTokenGenerateInput {},
+        )?
+
+        // Rejected by default (allow_query_ticket = false)
+        let req_default: http.Request = ws_test_parse_request(
+            "GET /ws?ticket=${ott.token} HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth.clone(), req_default, WsAuthPolicy.default()) {
+            .Err(resp) => assert resp.status == 401u16,
+            .Ok(_) => ws_fail("query ticket must be rejected by default")?,
+        }
+
+        // Accepted when explicitly opted in
+        let opt_in: WsAuthPolicy = WsAuthPolicy {
+            allow_query_ticket: true,
+            ..WsAuthPolicy.default()
+        }
+        let req_opt_in: http.Request = ws_test_parse_request(
+            "GET /ws?ticket=${ott.token} HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )?
+        match authenticate_upgrade(auth, req_opt_in, opt_in) {
+            .Ok(acc) => assert acc.principal.user_id == user_id && acc.principal.method == .OneTimeToken,
+            .Err(_) => ws_fail("opt-in query ticket should succeed")?,
+        }
+    }
+}
+
+test "ws_bearer_and_jwt_upgrade_and_guard" {
+    let cfg: bloody_auth.Config = ws_test_config(true, false, true, false)
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        bloody_auth.Defaults,
+    } {
+        let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+        bloody_auth.apply(expected)?
+        let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+
+        let (cookie, bearer, user_id): (str, str, str) = ws_test_signup_user(
+            auth.clone(),
+            "Alan".clone(),
+            "alan@ws.example".clone(),
+            "StrongPass123!".clone(),
+        )?
+        assert !bearer.is_empty()
+
+        // 1. Bearer header upgrade (no Origin allowed for non-cookie native clients)
+        let req_bearer: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nAuthorization: Bearer ${bearer}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )?
+        let policy: WsAuthPolicy = WsAuthPolicy.default()
+        match authenticate_upgrade(auth.clone(), req_bearer, policy.clone()) {
+            .Ok(acc) => assert acc.principal.method == .Bearer && acc.principal.user_id == user_id,
+            .Err(_) => ws_fail("Bearer upgrade failed")?,
+        }
+
+        // 2. Mint JWT via api_jwt_token and authenticate via subprotocol + guard signature re-verification
+        let jwt_ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+            bloody_auth.TrustedContext.library(),
+            cookie,
+        )
+        let jwt_out: bloody_auth.JwtTokenOutput = bloody_auth.api_jwt_get_token(
+            auth.clone(),
+            jwt_ctx,
+        )?
+        let req_jwt: http.Request = ws_test_parse_request(
+            "GET /ws HTTP/1.1\r\nHost: auth.example\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: bloody-auth.jwt.${jwt_out.token}, chat.v1\r\n\r\n",
+        )?
+        let jwt_acc: WsUpgradeAccepted = match authenticate_upgrade(auth.clone(), req_jwt, policy.clone()) {
+            .Ok(a) => a,
+            .Err(_) => fail WsTestFail { msg: "JWT subprotocol upgrade failed".clone() },
+        }
+        assert jwt_acc.principal.method == .Jwt
+        assert jwt_acc.principal.user_id == user_id
+        assert jwt_acc.negotiated_subprotocol == .Some("chat.v1".clone())
+        assert ws_test_head_header(jwt_acc.response_head, "sec-websocket-protocol".clone()) == .Some("chat.v1".clone())
+
+        let jwt_guard: WsSessionGuard = WsSessionGuard.new(jwt_acc.principal.clone(), policy.clone())
+        match WsSessionGuard.reverify(auth.clone(), mut jwt_guard) {
+            .Ok(()) => (),
+            .Err(_) => ws_fail("live JWT guard reverify failed")?,
+        }
+
+        // Expired JWT detected immediately by guard -> 4401 jwt_expired
+        let expired_principal: WsPrincipal = WsPrincipal {
+            expires_at_ms: .Some(1i64),
+            ..jwt_acc.principal
+        }
+        let exp_guard: WsSessionGuard = WsSessionGuard.new(expired_principal, policy)
+        match WsSessionGuard.reverify(auth, mut exp_guard) {
+            .Err(err) => assert err.close_code == WS_CLOSE_UNAUTHORIZED && err.code == "jwt_expired",
+            .Ok(()) => ws_fail("expired JWT must fail guard")?,
+        }
+    }
+}
+
+test "ws_first_frame_security_and_validation" {
+    let cfg: bloody_auth.Config = ws_test_config(false, true, false, false)
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        tls.Unaudited,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        bloody_auth.Defaults,
+    } {
+        let expected: bloody_auth.Schema = bloody_auth.schema(cfg.clone())?
+        bloody_auth.apply(expected)?
+        let auth: bloody_auth.Auth = bloody_auth.configure(cfg)?
+
+        let (cookie, _, user_id): (str, str, str) = ws_test_signup_user(
+            auth.clone(),
+            "Margaret".clone(),
+            "margaret@ws.example".clone(),
+            "StrongPass123!".clone(),
+        )?
+        let ott_ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+            bloody_auth.TrustedContext.library(),
+            cookie,
+        )
+        let ott: bloody_auth.OneTimeTokenGenerateOutput = bloody_auth.api_one_time_token_generate(
+            auth.clone(),
+            ott_ctx,
+            bloody_auth.OneTimeTokenGenerateInput {},
+        )?
+        let policy: WsAuthPolicy = WsAuthPolicy.default()
+        let mask: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+
+        // 1. Unmasked client frame -> 1002 protocol error
+        let unmasked: std.bytes.Bytes = http.ws_encode_frame(
+            true,
+            http.WS_OPCODE_TEXT,
+            std.bytes.of_str("{\"type\":\"auth\",\"token\":\"${ott.token}\"}").view_of(),
+            .None,
+        )
+        match authenticate_first_frame(auth.clone(), unmasked.view_of(), policy.clone()) {
+            .Err(err) => assert err.close_code == WS_CLOSE_PROTOCOL_ERROR && err.code == "unmasked_client_frame",
+            .Ok(_) => ws_fail("unmasked first frame must fail 1002")?,
+        }
+
+        // 2. Oversized frame -> 4413
+        let tiny_policy: WsAuthPolicy = WsAuthPolicy {
+            max_auth_frame_bytes: 16u64,
+            ..policy.clone()
+        }
+        let masked_big: std.bytes.Bytes = http.ws_encode_frame(
+            true,
+            http.WS_OPCODE_TEXT,
+            std.bytes.of_str("{\"type\":\"auth\",\"token\":\"${ott.token}\"}").view_of(),
+            .Some(mask),
+        )
+        match authenticate_first_frame(auth.clone(), masked_big.view_of(), tiny_policy) {
+            .Err(err) => assert err.close_code == WS_CLOSE_PAYLOAD_TOO_LARGE,
+            .Ok(_) => ws_fail("oversized auth frame must fail 4413")?,
+        }
+
+        // 3. Disallowed method -> 4403
+        let cookie_only: WsAuthPolicy = WsAuthPolicy.cookie_only()
+        let masked_ott: std.bytes.Bytes = http.ws_encode_frame(
+            true,
+            http.WS_OPCODE_TEXT,
+            std.bytes.of_str("{\"type\":\"auth\",\"method\":\"ott\",\"token\":\"${ott.token}\"}").view_of(),
+            .Some(mask),
+        )
+        match authenticate_first_frame(auth.clone(), masked_ott.view_of(), cookie_only) {
+            .Err(err) => assert err.close_code == WS_CLOSE_FORBIDDEN && err.code == "method_not_allowed",
+            .Ok(_) => ws_fail("disallowed OTT method must fail 4403")?,
+        }
+
+        // 4. Valid masked OTT first frame succeeds!
+        match authenticate_first_frame(auth, masked_ott.view_of(), policy) {
+            .Ok((principal, consumed)) => {
+                assert principal.user_id == user_id
+                assert principal.method == .OneTimeToken
+                assert consumed == masked_ott.len()
+            },
+            .Err(_) => ws_fail("valid masked OTT first frame must succeed")?,
+        }
+    }
+}
+
+// ============================================================================
+// Live Loopback TCP `http.BoundServer` + `Outcome.Upgrade` + `WsSocket` Test
+// ============================================================================
+
+priv struct LiveTcpSeed {
+    pub cookie: str,
+    pub ott: str,
+    pub user_id: str,
+}
+
+priv layer LiveWsTestExchange(
+    auth: bloody_auth.Auth,
+    cookie_for_signout: str,
+): http.Exchange needs {
+    http.Client,
+    bloody_auth.DispatchHooks,
+    bloody_auth.CustomOperations,
+    sql.Db,
+    bloody_auth.IdentityHooks,
+    bloody_auth.VerificationHooks,
+    bloody_auth.VerificationCleanup,
+    std.sys.Clock,
+    std.sys.Random,
+    bloody_auth.RateLimitMemory,
+    bloody_auth.PasswordKdfBudget,
+    bloody_auth.CacheSigner,
+    bloody_auth.EmailServices,
+    bloody_auth.OAuthProviderService,
+    bloody_auth.SsoDnsService,
+    bloody_auth.OAuthContext,
+    bloody_auth.OrganizationServices,
+    bloody_auth.SecondaryStorage,
+    std.sys.Net,
+    std.sys.Poll,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let pol: http.RoutePolicy = http.RoutePolicy {
+            max_body: .Some(65_536u64),
+            body_plan: http.BodyPlan.Buffer { max_bytes: .Some(65_536u64) },
+        }
+        b.add(http.Method.Get, "/ws/pre", 1u32, pol)?
+        b.add(http.Method.Get, "/ws/deferred", 2u32, pol)?
+    }
+
+    fn handle(
+        meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        let policy: WsAuthPolicy = WsAuthPolicy.default()
+        if meta.route_id == 1u32 {
+            match authenticate_upgrade(auth.clone(), req, policy) {
+                .Ok(accepted) => http.Outcome.Upgrade {
+                    head: accepted.response_head,
+                    flight: http.FlightId.new(1u64),
+                },
+                .Err(resp) => http.Outcome.Reply(resp),
+            }
+        } else {
+            match prepare_deferred_upgrade(auth.clone(), req, policy) {
+                .Ok(deferred) => http.Outcome.Upgrade {
+                    head: deferred.response_head,
+                    flight: http.FlightId.new(2u64),
+                },
+                .Err(resp) => http.Outcome.Reply(resp),
+            }
+        }
+    }
+
+    fn on_upgrade(
+        _meta: http.RequestMeta,
+        flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        let policy: WsAuthPolicy = WsAuthPolicy {
+            auth_timeout_ms: 150u64,
+            ..WsAuthPolicy.default()
+        }
+        let sock: WsSocket = match WsSocket.from_detached(move detached, policy.clone()) {
+            .Ok(s) => s,
+            .Err(_) => return .None,
+        }
+        if http.FlightId.raw(flight) == 1u64 {
+            let principal: WsPrincipal = match verify_cookie_header(auth.clone(), cookie_for_signout.clone(), policy.clone()) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    WsSocket.close(move sock, e.close_code, e.code)
+                    return .None
+                },
+            }
+            let guard: WsSessionGuard = WsSessionGuard.new(principal, policy.clone())
+            match WsSocket.read_message_timeout(mut sock, .Some(2000u64)) {
+                .Ok(.Message { message: .Text { text } }) => {
+                    let _ = WsSocket.send_text(mut sock, "echo:${text}")
+                },
+                _ => {
+                    WsSocket.close(move sock, WS_CLOSE_PROTOCOL_ERROR, "unexpected_msg".clone())
+                    return .None
+                },
+            }
+            match WsSocket.read_message_timeout(mut sock, .Some(2000u64)) {
+                .Ok(.Message { message: .Text { text } }) => {
+                    if text == "trigger-signout" {
+                        let signout_req: Result<http.Request, WsTestFail> = try {
+                            Result.Ok(ws_test_json_post(
+                                auth.config.origin.clone(),
+                                "/api/auth/sign-out".clone(),
+                                "{}".clone(),
+                                .Some(cookie_for_signout.clone()),
+                            )?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match signout_req {
+                            .Ok(r) => {
+                                let _ = bloody_auth.handle(auth.clone(), r)
+                            },
+                            .Err(_) => (),
+                        }
+                        match WsSessionGuard.reverify(auth.clone(), mut guard) {
+                            .Ok(()) => WsSocket.close(move sock, WS_CLOSE_NORMAL, "still_active".clone()),
+                            .Err(err) => WsSocket.close(move sock, err.close_code, err.code),
+                        }
+                        return .None
+                    }
+                },
+                _ => (),
+            }
+            WsSocket.close(move sock, WS_CLOSE_NORMAL, "done".clone())
+            .None
+        } else {
+            match WsSocket.authenticate_first_frame(auth.clone(), mut sock, policy.clone()) {
+                .Err(err) => {
+                    WsSocket.close(move sock, err.close_code, err.code)
+                    .None
+                },
+                .Ok(principal) => {
+                    let _ = WsSocket.send_text(mut sock, "authed:${principal.user_id}")
+                    match WsSocket.read_message_timeout(mut sock, .Some(2000u64)) {
+                        .Ok(.Message { message: .Binary { data } }) => {
+                            let _ = WsSocket.send_binary(mut sock, data.view_of())
+                        },
+                        _ => (),
+                    }
+                    WsSocket.close(move sock, WS_CLOSE_NORMAL, "bye".clone())
+                    .None
+                },
+            }
+        }
+    }
+}
+
+priv fn tcp_send_all(fd: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net } fails { WsTestFail } {
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        let n: u64 = try {
+            std.sys.Net.send_from(fd, data, sent)?
+        } catch {
+            _ => fail WsTestFail { msg: "tcp_send_all failed".clone() },
+        }
+        assert n > 0u64
+        sent += n
+    }
+}
+
+priv fn tcp_read_http_head(fd: std.os.Fd, mut rx: Vec<u8>) -> str needs { std.sys.Net } fails { WsTestFail } {
+    let mut_tries: u64 = 0u64
+    while mut_tries < 64u64 {
+        let s: str = bytes_to_str_opt(rx.view_of()) ?? "".clone()
+        match find_opt(s.clone(), "\r\n\r\n".clone()) {
+            .Some(pos) => {
+                let head: str = s[0u64..pos + 4u64].clone()
+                let rem_start: u64 = pos + 4u64
+                let rem: Vec<u8> = Vec.new<u8>()
+                if rem_start < rx.len() {
+                    rem.push_bytes(rx.view_of()[rem_start..rx.len()])
+                }
+                rx.clear()
+                rx.push_bytes(rem.view_of())
+                return head
+            },
+            .None => (),
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 1024u64)?
+        } catch {
+            _ => fail WsTestFail { msg: "tcp_read_http_head recv failed".clone() },
+        }
+        if n == 0u64 {
+            return bytes_to_str_opt(rx.view_of()) ?? "".clone()
+        }
+        rx.push_bytes(chunk.view_of())
+        mut_tries += 1u64
+    }
+    fail WsTestFail { msg: "timed out reading HTTP head".clone() }
+}
+
+priv fn tcp_read_ws_frame(fd: std.os.Fd, mut rx: Vec<u8>) -> http.WsFrame needs { std.sys.Net } fails { WsTestFail } {
+    let mut_tries: u64 = 0u64
+    while mut_tries < 64u64 {
+        if rx.len() >= 2u64 {
+            match http.ws_decode_frame(rx.view_of(), 65_536u64) {
+                .Frame { frame, consumed } => {
+                    let rem: Vec<u8> = Vec.new<u8>()
+                    if consumed < rx.len() {
+                        rem.push_bytes(rx.view_of()[consumed..rx.len()])
+                    }
+                    rx.clear()
+                    rx.push_bytes(rem.view_of())
+                    return frame
+                },
+                .Incomplete => (),
+                _ => fail WsTestFail { msg: "client received malformed WS frame from server".clone() },
+            }
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 1024u64)?
+        } catch {
+            _ => fail WsTestFail { msg: "tcp_read_ws_frame recv failed".clone() },
+        }
+        assert n > 0u64
+        rx.push_bytes(chunk.view_of())
+        mut_tries += 1u64
+    }
+    fail WsTestFail { msg: "failed to read WS frame".clone() }
+}
+
+priv fn tcp_connect_loopback(port: u16) -> std.os.Fd needs { std.sys.Net } fails { WsTestFail } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port,
+    }
+    try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+    } catch {
+        _ => fail WsTestFail { msg: "failed to connect to loopback test server".clone() },
+    }
+}
+
+test "ws_live_tcp_upgrade_fragmentation_timeout_and_revocation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(
+            http.ServerConfig {
+                port: 0u16,
+                drain_ms: 500u64,
+                ..http.ServerConfig {}
+            },
+        )?
+        defer http.ServerHandle.release(move handle)
+        let port: u16 = http.BoundServer.port(server)
+        let srv_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+        defer std.sync.Channel.close_drain<http.BoundServer>(
+            move srv_ch,
+            |move s: http.BoundServer| -> () {
+                http.BoundServer.close(move s)
+            },
+        )
+        match std.sync.Channel.send<http.BoundServer>(srv_ch, move server) {
+            .Ok(()) => (),
+            .Err(err) => match err {
+                .Closed { item } => http.BoundServer.close(move item),
+                .Full { item } => http.BoundServer.close(move item),
+            },
+        }
+        let ready_ch: std.sync.Channel<LiveTcpSeed> = std.sync.Channel.new<LiveTcpSeed>(1u64)
+        defer std.sync.Channel.release(move ready_ch)
+
+        scope {
+            let server_task = fork {
+                provide {
+                    std.sys.Host,
+                    crypto.Unaudited,
+                    tls.Unaudited,
+                    sql.sqlite.Memory,
+                    http.Client.Stub(http.ClientStubConfig.empty()),
+                    bloody_auth.Defaults,
+                } {
+                    let seed_res: Result<(), WsTestFail> = try {
+                        let cfg: bloody_auth.Config = ws_test_config(false, true, false, false)
+                        let expected: bloody_auth.Schema = try {
+                            bloody_auth.schema(cfg.clone())?
+                        } catch {
+                            _ => fail WsTestFail { msg: "schema".clone() },
+                        }
+                        let _ = try {
+                            bloody_auth.apply(expected)?
+                        } catch {
+                            _ => fail WsTestFail { msg: "apply".clone() },
+                        }
+                        let auth: bloody_auth.Auth = try {
+                            bloody_auth.configure(cfg)?
+                        } catch {
+                            _ => fail WsTestFail { msg: "configure".clone() },
+                        }
+                        let (cookie, _, user_id): (str, str, str) = ws_test_signup_user(
+                            auth.clone(),
+                            "Live".clone(),
+                            "live@ws.example".clone(),
+                            "StrongPass123!".clone(),
+                        )?
+                        let ott_ctx: bloody_auth.TrustedContext = bloody_auth.TrustedContext.with_cookie(
+                            bloody_auth.TrustedContext.library(),
+                            cookie.clone(),
+                        )
+                        let ott: bloody_auth.OneTimeTokenGenerateOutput = try {
+                            bloody_auth.api_one_time_token_generate(
+                                auth.clone(),
+                                ott_ctx,
+                                bloody_auth.OneTimeTokenGenerateInput {},
+                            )?
+                        } catch {
+                            _ => fail WsTestFail { msg: "ott".clone() },
+                        }
+                        let _ = std.sync.Channel.send(
+                            ready_ch,
+                            LiveTcpSeed {
+                                cookie: cookie.clone(),
+                                ott: ott.token,
+                                user_id,
+                            },
+                        )
+                        let srv: http.BoundServer = try {
+                            std.sync.Channel.recv<http.BoundServer>(srv_ch)?
+                        } catch {
+                            _ => fail WsTestFail { msg: "srv_ch closed".clone() },
+                        }
+                        provide {
+                            LiveWsTestExchange(auth, cookie),
+                            http.Ticker.None,
+                            http.SseHub.None,
+                            http.WorkerLane.None,
+                            http.PipeLane.None,
+                        } {
+                            let _ = try { http.BoundServer.run(move srv)? } catch { _ => () }
+                        }
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    let _ = seed_res
+                }
+            }
+            defer server_task.join()
+            defer http.ServerHandle.shutdown(handle)
+
+            let seed: LiveTcpSeed = std.sync.Channel.recv(ready_ch)?
+            let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+            // ----------------------------------------------------------------
+            // Scenario 1: CSWSH evil Origin rejected with HTTP 403 over TCP
+            // ----------------------------------------------------------------
+            {
+                let fd: std.os.Fd = tcp_connect_loopback(port)?
+                defer std.sys.Net.close_quiet(move fd)
+                let req_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                req_bytes.push_str(
+                    "GET /ws/pre HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.attacker\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${seed.cookie}\r\n\r\n",
+                )
+                tcp_send_all(fd, req_bytes)?
+                let rx: Vec<u8> = Vec.new<u8>()
+                let head: str = tcp_read_http_head(fd, mut rx)?
+                assert head.starts_with("HTTP/1.1 403")
+            }
+
+            // ----------------------------------------------------------------
+            // Scenario 2: Deferred slowloris silent client hits real Poll 4408
+            // ----------------------------------------------------------------
+            {
+                let fd: std.os.Fd = tcp_connect_loopback(port)?
+                defer std.sys.Net.close_quiet(move fd)
+                let req_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                req_bytes.push_str(
+                    "GET /ws/deferred HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                )
+                tcp_send_all(fd, req_bytes)?
+                let rx: Vec<u8> = Vec.new<u8>()
+                let head: str = tcp_read_http_head(fd, mut rx)?
+                assert head.starts_with("HTTP/1.1 101")
+                // Send nothing — server's 150ms Poll auth_timeout_ms must fire CLOSE 4408!
+                let close_frame: http.WsFrame = tcp_read_ws_frame(fd, mut rx)?
+                assert close_frame.opcode == http.WS_OPCODE_CLOSE
+                assert close_frame.payload.len() >= 2u64
+                let close_code: u16 =
+                    (close_frame.payload[0u64].to_u16() << 8u16) | close_frame.payload[1u64].to_u16()
+                assert close_code == WS_CLOSE_AUTH_TIMEOUT
+            }
+
+            // ----------------------------------------------------------------
+            // Scenario 3: Deferred first-frame OTT + BINARY echo over TCP
+            // ----------------------------------------------------------------
+            {
+                let fd: std.os.Fd = tcp_connect_loopback(port)?
+                defer std.sys.Net.close_quiet(move fd)
+                let req_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                req_bytes.push_str(
+                    "GET /ws/deferred HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                )
+                tcp_send_all(fd, req_bytes)?
+                let rx: Vec<u8> = Vec.new<u8>()
+                let head: str = tcp_read_http_head(fd, mut rx)?
+                assert head.starts_with("HTTP/1.1 101")
+
+                let auth_frame: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_TEXT,
+                    std.bytes.of_str("{\"type\":\"auth\",\"method\":\"ott\",\"token\":\"${seed.ott}\"}").view_of(),
+                    .Some(mask),
+                )
+                tcp_send_all(fd, auth_frame)?
+                let authed_frame: http.WsFrame = tcp_read_ws_frame(fd, mut rx)?
+                assert authed_frame.opcode == http.WS_OPCODE_TEXT
+                let authed_str: str = bytes_to_str_opt(authed_frame.payload.view_of()) ?? "".clone()
+                assert authed_str == "authed:${seed.user_id}"
+
+                let bin_payload: Vec<u8> = Vec.new<u8>()
+                bin_payload.push(0xDEu8)
+                bin_payload.push(0xADu8)
+                bin_payload.push(0xBEu8)
+                bin_payload.push(0xEFu8)
+                let bin_frame: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_BINARY,
+                    bin_payload.view_of(),
+                    .Some(mask),
+                )
+                tcp_send_all(fd, bin_frame)?
+                let echoed_bin: http.WsFrame = tcp_read_ws_frame(fd, mut rx)?
+                assert echoed_bin.opcode == http.WS_OPCODE_BINARY
+                assert echoed_bin.payload == bin_payload
+            }
+
+            // ----------------------------------------------------------------
+            // Scenario 4: Pre-upgrade Cookie + 2-fragment TEXT + interleaved
+            //             PING->PONG + live mid-connection sign-out -> CLOSE 4440
+            // ----------------------------------------------------------------
+            {
+                let fd: std.os.Fd = tcp_connect_loopback(port)?
+                defer std.sys.Net.close_quiet(move fd)
+                let req_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                req_bytes.push_str(
+                    "GET /ws/pre HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://auth.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: ${seed.cookie}\r\n\r\n",
+                )
+                tcp_send_all(fd, req_bytes)?
+                let rx: Vec<u8> = Vec.new<u8>()
+                let head: str = tcp_read_http_head(fd, mut rx)?
+                assert head.starts_with("HTTP/1.1 101")
+                assert find_opt(head, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".clone()) is Option.Some { .. }
+
+                // Fragment 1: TEXT fin=false ("hello ")
+                let f1: std.bytes.Bytes = http.ws_encode_frame(
+                    false,
+                    http.WS_OPCODE_TEXT,
+                    std.bytes.of_str("hello ").view_of(),
+                    .Some(mask),
+                )
+                tcp_send_all(fd, f1)?
+
+                // Interleaved PING ("hb") mid-fragment -> server MUST reply PONG ("hb")!
+                let ping: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_PING,
+                    std.bytes.of_str("hb").view_of(),
+                    .Some(mask),
+                )
+                tcp_send_all(fd, ping)?
+                let pong: http.WsFrame = tcp_read_ws_frame(fd, mut rx)?
+                assert pong.opcode == http.WS_OPCODE_PONG
+                assert (bytes_to_str_opt(pong.payload.view_of()) ?? "".clone()) == "hb"
+
+                // Fragment 2: CONTINUATION fin=true ("world")
+                let f2: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_CONTINUATION,
+                    std.bytes.of_str("world").view_of(),
+                    .Some(mask),
+                )
+                tcp_send_all(fd, f2)?
+                let echoed: http.WsFrame = tcp_read_ws_frame(fd, mut rx)?
+                assert echoed.opcode == http.WS_OPCODE_TEXT
+                assert (bytes_to_str_opt(echoed.payload.view_of()) ?? "".clone()) == "echo:hello world"
+
+                // Trigger live mid-connection sign-out -> expect CLOSE 4440 ("session_revoked")!
+                let signout_cmd: std.bytes.Bytes = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_TEXT,
+                    std.bytes.of_str("trigger-signout").view_of(),
+                    .Some(mask),
+                )
+                tcp_send_all(fd, signout_cmd)?
+                let revoked_close: http.WsFrame = tcp_read_ws_frame(fd, mut rx)?
+                assert revoked_close.opcode == http.WS_OPCODE_CLOSE
+                assert revoked_close.payload.len() >= 2u64
+                let close_code: u16 =
+                    (revoked_close.payload[0u64].to_u16() << 8u16) | revoked_close.payload[1u64].to_u16()
+                assert close_code == WS_CLOSE_SESSION_REVOKED
+                let close_reason: str = bytes_to_str_opt(revoked_close.payload.view_of()[2u64..revoked_close.payload.len()]) ?? "".clone()
+                assert close_reason == "session_revoked"
+            }
+
+        }
+    }
+}

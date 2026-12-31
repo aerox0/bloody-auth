@@ -76,6 +76,7 @@ Package-level capability scopes:
 - **Passkey WebAuthn / CBOR bounds:** `PASSKEY_CBOR_MAX_BYTES = 65_536`, `PASSKEY_CBOR_MAX_DEPTH = 16`, `PASSKEY_CBOR_MAX_ITEMS = 1_024`, `PASSKEY_CBOR_MAX_CONTAINER = 1_024`, `PASSKEY_MAX_WEBAUTHN_FIELD_BYTES = 65_536`.
 - **CIMD / OAuth outbound metadata fetch bounds:** `CIMD_MAX_RESPONSE_BYTES = 5_120`, bounded per-origin/global concurrency, LRU cache caps (`max_cache_entries`), private-IP/loopback SSRF rejection, and cross-origin JWKS URI denial.
 - **CRLF & header injection:** All redirect locations, cookie values, and response headers reject `\r`, `\n`, and NUL bytes fail-closed.
+- **WebSocket (`bloody_auth.ws`) bounds & CSWSH defense:** Opt-in `src/ws/` enforces strict RFC 6455 §4.2.1 upgrade checks, CSWSH `Origin` validation (`require_origin = true` by default; mandatory for cookies), client frame masking (`1002`), bounded auth/data frames & fragmented message reassembly (`max_auth_frame_bytes = 4096`, `max_frame_bytes = 65536`, `max_message_bytes = 256 KiB`, `max_fragments = 64`), wall-clock `std.sys.Poll` deadlines (`auth_timeout_ms = 5s` -> `4408`, `write_timeout_ms = 5s`), non-reflected credential subprotocols, direct authoritative session/ban/freshness checks, and live `WsSessionGuard` revocation (`4440`/`4403`/`4401`). See `docs/websockets.md`.
 
 ### 3.2 Authorization, Session Authority & Server-Only Isolation
 

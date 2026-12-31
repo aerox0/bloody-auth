@@ -506,6 +506,7 @@ Explore runnable Blood programs and standalone configs in [`examples/`](examples
 - [`examples/organizations_and_api_keys.blood`](examples/organizations_and_api_keys.blood) — Multi-tenant Organizations, Teams, SQL JOINs, Bearer auth & API Keys
 - [`examples/social_and_2fa.blood`](examples/social_and_2fa.blood) — GitHub OAuth, Two-Factor Authentication (TOTP + backup codes), and OpenAPI
 - [`examples/http_server_sqlite.blood`](examples/http_server_sqlite.blood) — Embedded Blood `http.BoundServer` mounting `/api/auth/*` + custom routes
+- [`examples/websocket_auth.blood`](examples/websocket_auth.blood) — Opt-in [`bloody_auth.ws`](docs/websockets.md) WebSocket authentication (CSWSH `Origin` defense, Cookie/Bearer/OTT/JWT, deferred first-frame auth, RFC 6455 `WsSocket`, and live `WsSessionGuard` revocation)
 - [`examples/configs/minimal-sqlite.toml`](examples/configs/minimal-sqlite.toml) — Zero-dependency standalone SQLite server config
 - [`examples/configs/postgres-saas.toml`](examples/configs/postgres-saas.toml) — Full PostgreSQL 16 + Redis + OAuth + 2FA + Orgs + API Keys config
 - [`examples/configs/better-auth-client.ts`](examples/configs/better-auth-client.ts) — Official Better Auth TypeScript client example
@@ -514,6 +515,7 @@ Explore runnable Blood programs and standalone configs in [`examples/`](examples
 
 ## Documentation & Community
 
+- [WebSocket Authentication (`bloody_auth.ws`)](docs/websockets.md) — Opt-in pure-Blood RFC 6455 WebSocket authentication, fragmented `WsSocket`, `Poll` deadlines, and live `WsSessionGuard` revocation
 - [Compatibility Guide](docs/compatibility.md) — Exact contract inventory, coverage counts, and how to run the cross-host compatibility suite
 - [Security Model & Dependency Audit](docs/security.md) — Threat model, capability audit, pre-alpha crypto/TLS status, and AWS-LC DI swap
 - [Operations Runbook](docs/operations.md) — Zero-downtime mixed-traffic rollout, key rotation, graceful drain, and rollback rehearsal
