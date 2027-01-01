@@ -811,13 +811,16 @@ priv fn ready_conn(
 
 /// Minimal loopback readiness listener driven beside the public reactor.
 priv fn ready_loop(
-    listener_raw: i32,
+    fd_ch: std.sync.Channel<std.os.Fd>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move handle: http.ServerHandle,
 ) needs { std.sys.Net, std.sys.Poll } {
-    let listener: std.os.Fd = std.os.from_raw(listener_raw)
-    defer std.sys.Net.close_quiet(move listener)
     defer http.ServerHandle.release(move handle)
+    let listener: std.os.Fd = match try std.sync.Channel.recv<std.os.Fd>(fd_ch) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    defer std.sys.Net.close_quiet(move listener)
     let poll: std.sys.Poller = try {
         std.sys.Poll.open()?
     } catch {
@@ -1370,13 +1373,11 @@ priv fn ipc_loop(
         _ => return false,
     }
     defer std.sys.Poll.close(mut poll) ?? ()
-    let stdin_handle: std.os.Fd = std.os.from_raw(0)
-    defer { let _ = std.os.into_raw(move stdin_handle) }
     let token: std.sys.Token = std.sys.Token { raw: 3u64 }
     try {
-        std.sys.Poll.register_fd(
+        std.sys.Poll.register(
             mut poll,
-            stdin_handle.borrow(),
+            0,
             token,
             std.sys.Interest.of(.Readable),
         )?
@@ -1978,7 +1979,6 @@ priv fn serve_bound(
         },
     }
     let public_port: u16 = public_server.port()
-    let ready_raw: i32 = std.os.into_raw(move ready_fd)
     let printed: Result<(), bloody_auth_settings.HostError> = try {
         print_ready(public_port, ready_port, true)?
         Result.Ok(())
@@ -1989,8 +1989,7 @@ priv fn serve_bound(
         .Ok(()) => (),
         .Err(err) => {
             let _ = try { watcher.close()? } catch { _ => () }
-            let fd: std.os.Fd = std.os.from_raw(ready_raw)
-            std.sys.Net.close_quiet(move fd)
+            std.sys.Net.close_quiet(move ready_fd)
             public_server.close()
             fail err
         },
@@ -1998,10 +1997,16 @@ priv fn serve_bound(
 
     let ipc_shared: std.sync.Shared<std.sync.Mutex<IpcContext>> =
         std.sync.Shared.new_mutex<IpcContext>(ipc_context.clone())
+    let ready_fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    let send_res: Result<(), std.sync.SendError<std.os.Fd>> = std.sync.Channel.send<std.os.Fd>(ready_fd_ch, move ready_fd)
+    match move send_res {
+        .Ok(()) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
     let outcome: Result<(), bloody_auth_settings.HostError> = scope {
         let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
         let ready_task = fork {
-            ready_loop(ready_raw, stop, public_handle.share())
+            ready_loop(ready_fd_ch, stop, public_handle.share())
         }
         let ipc_handle: http.ServerHandle = public_handle.share()
         defer ipc_handle.release()
@@ -2164,6 +2169,9 @@ priv fn serve_bound(
         })
         public_handle.shutdown()
         let _ = std.tasks.Task.join_ok<()>(move ready_task)
+        std.sync.Channel.close_drain<std.os.Fd>(move ready_fd_ch, |move fd: std.os.Fd| {
+            std.sys.Net.close_quiet(move fd)
+        })
         let ipc_ok: bool = std.tasks.Task.join_ok<bool>(move ipc_task)
         std.sync.Shared.release_mutex<IpcContext>(move ipc_shared)
         std.sync.Shared.release_atomic<bool>(move stop)

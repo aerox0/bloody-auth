@@ -2,11 +2,11 @@
 
 A pure-[Blood](https://github.com/anomalyco/blood) 1:1 port of [**Better Auth**](https://github.com/better-auth/better-auth) (`v1.7.31`).
 
-Bloody Auth implements Better Auth's HTTP wire protocol, cookies, signing/encryption envelopes, database schemas, and plugin ecosystem natively in Blood `0.0.28` with **zero JavaScript runtime and zero FFI** in the core workspace. You can embed it directly as a Blood library (`bloody_auth`), run it as a standalone auth server (`bloody_auth_server`), or share a database side-by-side with upstream Better Auth while continuing to use official `better-auth/client` SDKs in your frontend.
+Bloody Auth implements Better Auth's HTTP wire protocol, cookies, signing/encryption envelopes, database schemas, and plugin ecosystem natively in Blood `0.0.29` with **zero JavaScript runtime and zero FFI** in the core workspace. You can embed it directly as a Blood library (`bloody_auth`), run it as a standalone auth server (`bloody_auth_server`), or share a database side-by-side with upstream Better Auth while continuing to use official `better-auth/client` SDKs in your frontend.
 
 > **Credit & Attribution:** Bloody Auth is a Blood-language port inspired by and wire-compatible with [**Better Auth**](https://github.com/better-auth/better-auth) by Bereket Engida and the Better Auth contributors (MIT License). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full upstream attributions and pinned baselines.
 
-> **Recommended for Production (AWS-LC):** Blood `0.0.28`'s default `crypto.Unaudited` / `tls.Unaudited` providers and `bloody_jose.PureCrypto` are **unaudited** pure-Blood fallbacks intended for local development, tests, and zero-FFI environments. For production deployments, **always wire statically linked AWS-LC (`crypto.awslc`, `tls.awslc`, and [`bloody_jose_awslc`](https://github.com/aerox0/bloody-jose-awslc))** at your application's `main()` entrypoint via Blood dependency injection (no edits to `bloody_auth` required; see [5. Production Wiring (Recommended: AWS-LC)](#5-production-wiring-recommended-aws-lc) and [docs/security.md](docs/security.md)). Note that Bloody Auth's own auth codecs have not yet undergone independent specialist security review.
+> **Recommended for Production (AWS-LC):** Blood `0.0.29`'s default `crypto.Unaudited` / `tls.Unaudited` providers and `bloody_jose.PureCrypto` are **unaudited** pure-Blood fallbacks intended for local development, tests, and zero-FFI environments. For production deployments, **always wire statically linked AWS-LC (`crypto.awslc`, `tls.awslc`, and optionally [`bloody_jose_awslc`](https://github.com/aerox0/bloody-jose-awslc))** at your application's `main()` entrypoint via Blood dependency injection (no edits to `bloody_auth` required; see [5. Production Wiring (Recommended: AWS-LC)](#5-production-wiring-recommended-aws-lc) and [docs/security.md](docs/security.md)). Note that Bloody Auth's own auth codecs have not yet undergone independent specialist security review.
 
 ## Contents
 
@@ -91,17 +91,17 @@ Measured sequentially against **Better Auth `v1.7.31`** on the same PostgreSQL 1
 
 ## Installation
 
-Blood uses Git-based package management (no central registry) and targets **Blood `0.0.28`**.
+Blood uses Git-based package management (no central registry) and targets **Blood `0.0.29`**.
 
 ### Option 1: Install `bloody_auth` as a Library in Another Blood Project
 
-1. Add transitive grants for `bloody_auth`'s external dependencies (first-party Blood packages plus pure-Blood [`bloody-jose`](https://github.com/aerox0/bloody-jose) `v0.4.3`) to your `package.blood` (or `workspace.blood`):
+1. Add transitive grants for `bloody_auth`'s external dependencies (first-party Blood packages plus pure-Blood [`bloody-jose`](https://github.com/aerox0/bloody-jose) `v0.5.0`) to your `package.blood` (or `workspace.blood`):
 
 ```blood
 Package {
     name: "my_app"
     entry: "my_app.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
     grants: [
         Grant { via: ["bloody_auth", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["bloody_auth", "http", "schedule"], source: .Blood, caps: [.Clock] }
@@ -113,12 +113,12 @@ Package {
 }
 ```
 
-> Note: If your package already declares `http`, `sql`, `tls`, or `bloody_jose` directly in `deps`, omit the duplicate `Grant` for that direct dependency (Blood allows one `Grant` per transitive target package). `bloody_jose` (`v0.4.3`) is 100% pure Blood with zero FFI and requires only `[.Clock, .Random]`.
+> Note: If your package already declares `http`, `sql`, `tls`, or `bloody_jose` directly in `deps`, omit the duplicate `Grant` for that direct dependency (Blood allows one `Grant` per transitive target package). `bloody_jose` (`v0.5.0`) is 100% pure Blood with zero FFI and requires only `[.Clock, .Random]`.
 
 2. Install `bloody_auth` with the Blood CLI:
 
 ```sh
-blood pkg add github:aerox0/bloody-auth@v0.2.1 \
+blood pkg add github:aerox0/bloody-auth@v0.3.0 \
   --name bloody_auth \
   --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio
 ```
@@ -326,9 +326,9 @@ const { data: session } = await authClient.getSession();
 **AWS-LC is the recommended cryptographic backend for all production deployments.** Because `bloody_auth` threads `needs { crypto.Crypto, tls.Tls }` without hardcoding `crypto.Unaudited`/`tls.Unaudited`, downstream apps should wire Blood's statically linked AWS-LC providers (`crypto.awslc` + `tls.awslc`) together with [`bloody-jose-awslc`](https://github.com/aerox0/bloody-jose-awslc) at `main()` so that TLS 1.3, PostgreSQL SCRAM-SHA-256, passwords/HMAC/GCM, and **100% of JOSE algorithms** (RSA, NIST EC, X25519, AES-CBC/KW/GCM, HMAC, Ed25519) run on AWS-LC's constant-time native assembly:
 
 ```sh
-blood pkg add crypto.awslc --allow-ffi
+blood pkg add crypto.awslc --allow-ffi --caps Random
 blood pkg add tls.awslc --allow-ffi --caps Fs,Random
-blood pkg add github:aerox0/bloody-jose-awslc@v0.4.3 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
+blood pkg add github:aerox0/bloody-jose-awslc@v0.5.0 --name bloody_jose_awslc --allow-ffi --caps Clock,Random
 ```
 
 ```blood
@@ -361,7 +361,7 @@ provide {
 }
 ```
 
-> **Note:** `bloody_auth.Defaults` wires `bloody_jose.PureCrypto` automatically over your caller-provided `crypto.Crypto` so local/dev apps need zero extra packages. If you wire only `crypto.awslc.Live` (without `bloody_jose_awslc`), `HS*`, `EdDSA`/`Ed25519`, `A128GCM`/`A256GCM`, and `PBES2-HS256+A128KW` use AWS-LC while RSA, NIST EC (`ES256`/`384`/`512`, `ECDH-ES`), `X25519`, `AES-CBC`, and `AES-KW` stay in `PureCrypto`. For production JWT/OIDC/JWE workloads (especially RSA/EC), adding `bloody_jose_awslc.Live` as shown above is strongly recommended (up to `24x–91x` faster and side-channel hardened). In standalone `bloody_auth_server_runtime` hosts, provide `bloody_jose_awslc.Sys` and `bloody_jose_awslc.Live` alongside `bloody_auth.CacheSigner.Default`.
+> **Note:** `bloody_auth.Defaults` wires `bloody_jose.PureCrypto` automatically over your caller-provided `crypto.Crypto` so local/dev apps need zero extra packages. On Blood `0.0.29`, wiring `crypto.awslc.Live` alone (without `bloody_jose_awslc`) already accelerates `HS*`, `EdDSA`/`Ed25519`, `A128GCM`/`A256GCM`, `PBES2-HS256`, **`ES256`/`ES384` (P-256/P-384)**, and **`RS*`/`PS*` (RSA PKCS#1/PSS)** natively across JWT, OIDC, WebAuthn Passkeys, and SAML XMLDSig. Adding `bloody_jose_awslc.Live` further accelerates `A*CBC-HS*` (JWE session cookie cache), `AES-KW`, `RSA-OAEP`, `P-521`, `ECDH-ES`/`X25519`, key generation, and `ML-DSA` with thread-local `EVP_PKEY` LRU caching. In standalone `bloody_auth_server_runtime` hosts, provide `bloody_jose_awslc.Sys` and `bloody_jose_awslc.Live` alongside `bloody_auth.CacheSigner.Default`.
 
 ---
 
@@ -497,7 +497,7 @@ enabled = true
 
 ### Wire & Runtime Parity at a Glance
 
-| Aspect | Better Auth (`v1.7.31`) | Bloody Auth (`v0.2.1`) |
+| Aspect | Better Auth (`v1.7.31`) | Bloody Auth (`v0.3.0`) |
 | --- | --- | --- |
 | Configuration | TypeScript `betterAuth({ ... })` | Typed Blood code (`bloody_auth.Config`) **or** declarative `config.toml` (standalone & CLIs) |
 | HTTP endpoints | `/api/auth/sign-up/email`, `/api/auth/get-session`, `/api/auth/organization/*`, etc. | Identical paths, methods, status codes, JSON shapes & error codes |

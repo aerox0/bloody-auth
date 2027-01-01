@@ -45,7 +45,7 @@ const TEST_PROVENANCE: LiveProvenance = {
   },
   repositoryCommit: "2ee4661996335f4cfc66ff6749408f9c42e1c440",
   blood: {
-    version: "0.0.28",
+    version: "0.0.29",
     commit: "",
   },
   serverVersion: "16.16 (Debian 16.16-1.pgdg13+1)",
@@ -421,7 +421,7 @@ describe("live public report emission", () => {
       expect(parsed.decision.provenance.betterAuthCommit).toBe(
         "4428f08025f4183537a6c29fc924d994a9f974a1",
       );
-      expect(parsed.decision.provenance.bloodVersion).toBe("0.0.28");
+      expect(parsed.decision.provenance.bloodVersion).toBe("0.0.29");
       expect(parsed.decision.provenance.postgresVersion).toMatch(/^16/);
       expect(parsed.decision.securityParity).toBe(false);
       expect(parsed.decision.productionReady).toBe(false);
