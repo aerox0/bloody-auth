@@ -10,7 +10,7 @@ Every compatibility verdict is bound to explicit software revisions and database
 | --- | --- |
 | Upstream Reference | Better Auth `v1.7.31` at commit `4428f08025f4183537a6c29fc924d994a9f974a1` (independent checkout outside this repository with verified `pnpm-lock.yaml` SHA-256) |
 | Consumer SDK | Published `better-auth@1.7.31` installed independently in `compat/node_modules` |
-| Runtime | Pure Blood `0.0.28` (library `src/` + standalone server `server/`, with pluggable `crypto.Crypto` / `tls.Tls` DI) |
+| Runtime | Pure Blood `0.0.29` (library `src/` + standalone server `server/`, with pluggable `crypto.Crypto` / `tls.Tls` DI) |
 | Database Authority | PostgreSQL 16 via `sql.pg` (`SHOW server_version` recorded in every report) and pure-Blood SQLite via `pkg/bsqlite` + `pkg/sql/sqlite` (zero FFI) |
 | Suite Contract | `compat/contracts/1.7.31.json`, `compat/contracts/coverage-matrix.json`, `compat/contracts/interactions.json` (`suiteVersion: 1.7.31-compat.1`) |
 
@@ -90,7 +90,7 @@ Bloody Auth is a pure Blood implementation and provides **no JavaScript runtime 
 
 ### Unaudited Pre-Alpha Blood Cryptography and TLS Warning
 
-> **WARNING:** Blood `0.0.28` ships pluggable `crypto.Crypto` and `tls.Tls` dependency-injection capabilities, and upstream Blood standard-library cryptography/TLS audit is owned by the Blood maintainers. By default, Bloody Auth's built-in entrypoints provide `crypto.Unaudited` and `tls.Unaudited` (**unaudited pre-alpha** software) to keep the repository 100% pure Blood with zero FFI. Downstream developers may swap in `crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live` at their `main()` entrypoint without modifying `bloody_auth` (verified by `compat/cases/awslc_di.test.ts`; see `docs/security.md`). Pure-Blood auth codecs (including AES-CBC/GCM, A256CBC-HS512, XChaCha20-Poly1305, RSA/JOSE, WebAuthn, EIP-191/secp256k1, SAML XMLDSig/XMLEnc, and NFKC normalization) have **not** undergone independent specialist security review. Do **not** infer production readiness or security parity from passing compatibility tests.
+> **WARNING:** Blood `0.0.29` ships pluggable `crypto.Crypto` and `tls.Tls` dependency-injection capabilities, and upstream Blood standard-library cryptography/TLS audit is owned by the Blood maintainers. By default, Bloody Auth's built-in entrypoints provide `crypto.Unaudited` and `tls.Unaudited` (**unaudited pre-alpha** software) to keep the repository 100% pure Blood with zero FFI. Downstream developers may swap in `crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live` at their `main()` entrypoint without modifying `bloody_auth` (verified by `compat/cases/awslc_di.test.ts`; see `docs/security.md`). Pure-Blood auth codecs (including AES-CBC/GCM, A256CBC-HS512, XChaCha20-Poly1305, RSA/JOSE, WebAuthn, EIP-191/secp256k1, SAML XMLDSig/XMLEnc, and NFKC normalization) have **not** undergone independent specialist security review. Do **not** infer production readiness or security parity from passing compatibility tests.
 
 ### Session Authority Divergence
 
@@ -100,7 +100,7 @@ Built-in Blood routes resolve sessions authoritatively against PostgreSQL (`disa
 
 ### Prerequisites
 
-- Blood `0.0.28` on `PATH` (`blood --version`)
+- Blood `0.0.29` on `PATH` (`blood --version`)
 - Bun (compat runner, test harness, and reference peer) and Node 26 / pnpm 12.23.0 (building the external Better Auth reference checkout on cold cache)
 - Docker (disposable PostgreSQL 16 container) and Playwright Chromium
 - Sibling pinned Better Auth checkout at `../better-auth` on commit `4428f08025f4183537a6c29fc924d994a9f974a1`

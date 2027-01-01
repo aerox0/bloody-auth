@@ -672,7 +672,7 @@ export function assess(verdict: Verdict, evidence: ReviewEvidence): Decision {
   if (!cryptoTlsSatisfied) {
     blockingReasons.push(`crypto_tls_review_${cryptoTlsReview}`);
     residualRisks.push(
-      "Blood 0.0.28 standard-library cryptography and TLS remain unaudited pre-alpha by default (upstream Blood stdlib audit is owned by the Blood maintainers); downstream consumers may swap crypto.Unaudited/tls.Unaudited for crypto.awslc/tls.awslc at main() via Blood DI, while pure-Blood auth codecs require independent specialist review.",
+      "Blood 0.0.29 standard-library cryptography and TLS remain unaudited pre-alpha by default (upstream Blood stdlib audit is owned by the Blood maintainers); downstream consumers may swap crypto.Unaudited/tls.Unaudited for crypto.awslc/tls.awslc at main() via Blood DI, while pure-Blood auth codecs require independent specialist review.",
     );
   }
 
@@ -991,7 +991,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
         "<redacted>",
       ),
       bloodToolchain: sanitizeBaselineValue(
-        "0.0.28",
+        "0.0.29",
         SAFE_VERSION,
         "<redacted>",
       ),

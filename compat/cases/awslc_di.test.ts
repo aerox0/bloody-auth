@@ -67,7 +67,7 @@ async function waitForReady(
   });
 }
 
-describe("Blood 0.0.28 pluggable crypto.Crypto / tls.Tls DI (AWS-LC swap)", () => {
+describe("Blood 0.0.29 pluggable crypto.Crypto / tls.Tls DI (AWS-LC swap)", () => {
   it("keeps the main bloody-auth workspace pure Blood with zero FFI or AWS-LC grants", async () => {
     const [workspace, lockfile, srcPkg, runtimePkg, serverPkg] =
       await Promise.all([
@@ -88,7 +88,7 @@ describe("Blood 0.0.28 pluggable crypto.Crypto / tls.Tls DI (AWS-LC swap)", () =
       expect(content).not.toContain("allow_ffi");
       expect(content).not.toContain("awslc");
     }
-    expect(workspace).toContain('toolchain: "0.0.28"');
+    expect(workspace).toContain('toolchain: "0.0.29"');
   });
 
   it("allows downstream consumers to swap crypto.Unaudited/tls.Unaudited for crypto.awslc/tls.awslc at main() without modifying bloody-auth", async () => {

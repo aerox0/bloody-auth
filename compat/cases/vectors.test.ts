@@ -417,7 +417,7 @@ it("runs the native probe and records every missing capability", async () => {
   );
   expect(bloodVersionMatch?.[3]).toBe(contract.provenance.blood.storeVintage);
   expect(contract.provenance.blood.releaseCommit).toBe(
-    "c3b7430d145ebedb7248e0b92a86780d14c8c211",
+    "e81cbcb1b714fe58b5f7105029795fb684385674",
   );
   expect(contract.blood.version).toBe(contract.provenance.blood.version);
   expect(contract.blood.compilerRevision).toBe(

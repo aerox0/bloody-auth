@@ -9,7 +9,7 @@ Every human contributor and AI coding agent working in this repository MUST adhe
 ## 1. Blood Toolchain & Workspace Orientation
 
 - Run `blood guide` for Blood language syntax and laws, `blood guide std` for typed stdlib signatures, `blood guide packages` for package/workspace/capability rules, and `blood guide list` for all topics.
-- Pinned toolchain: Blood `0.0.28` (`workspace.blood`). Do not change `toolchain` or `package.lock` without following [docs/upgrades.md](docs/upgrades.md).
+- Pinned toolchain: Blood `0.0.29` (`workspace.blood`). Do not change `toolchain` or `package.lock` without following [docs/upgrades.md](docs/upgrades.md).
 - Workspace layout:
   - `package.blood` + `src/` — The publishable `bloody_auth` library package (`src: "src"`). Keep it directly installable via `blood pkg add` from the repository root with zero `main` entrypoints inside `src/`.
   - `settings/` — `bloody_auth_settings`: TOML configuration parser and fail-closed startup validator.

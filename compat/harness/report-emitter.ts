@@ -780,12 +780,12 @@ async function detectBloodRuntime(): Promise<BloodRuntime> {
     const versionMatch = text.match(
       /\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b/,
     );
-    const version = versionMatch?.[1] ?? process.env.BLOOD_VERSION ?? "0.0.28";
+    const version = versionMatch?.[1] ?? process.env.BLOOD_VERSION ?? "0.0.29";
     const commitMatch = text.match(/\b([0-9a-f]{40})\b/i);
     const commit = commitMatch?.[1] ?? "";
     return { version, commit };
   } catch {
-    return { version: process.env.BLOOD_VERSION ?? "0.0.28", commit: "" };
+    return { version: process.env.BLOOD_VERSION ?? "0.0.29", commit: "" };
   }
 }
 
