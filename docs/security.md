@@ -31,11 +31,11 @@ Every member of `workspace.blood` has a distinct deployment role and capability 
 
 ### Locked Runtime Dependencies (`package.lock`)
 
-All 15 locked runtime dependencies (plus `verify` as `test_only`) in `package.lock` resolve to the pinned Blood `v0.0.29` monorepo tag at commit `e81cbcb1b714fe58b5f7105029795fb684385674` or `aerox0/bloody-jose` tag `v0.5.0` (`2fa796541d70ca6b08faa94fea9208ef708e12b7`) with verified BLAKE3 content hashes:
+All 15 locked runtime dependencies (plus `verify` as `test_only`) in `package.lock` resolve to the pinned Blood `v0.0.29` monorepo tag at commit `e81cbcb1b714fe58b5f7105029795fb684385674` or `aerox0/bloody-jose` tag `v0.5.1` (`7b49fa61a8a36db87f0bebeba239beaaf0510e38`) with verified BLAKE3 content hashes:
 
 | Locked Package | Source / Path | Pinned Ref / Commit | BLAKE3 Hash | Transitive Deps | Declared Capabilities |
 | --- | --- | --- | --- | --- | --- |
-| `bloody_jose` | `aerox0/bloody-jose` | `refs/tags/v0.5.0` (`2fa79654...`) | `blake3:02796002...4acf16d4` | `crypto` | `.Clock`, `.Random` |
+| `bloody_jose` | `aerox0/bloody-jose` | `refs/tags/v0.5.1` (`7b49fa61...`) | `blake3:8f38bdbc...475cf636` | `crypto` | `.Clock`, `.Random` |
 | `bsqlite` | `pkg/bsqlite` | `e81cbcb1b714fe58b5f7105029795fb684385674` | `blake3:e77b922a...6b32795e` | none | `.Clock`, `.Fs`, `.Random`, `.Stdio` |
 | `crypto` | `pkg/crypto` | `refs/tags/v0.0.29` (`e81cbcb1...`) | `blake3:bb934588...80ef4abb` | none | none |
 | `html` | `pkg/html` | `e81cbcb1b714fe58b5f7105029795fb684385674` | `blake3:c923c8d8...3fafcbf` | none | none |
@@ -160,7 +160,7 @@ External library consumers that do not declare `bloody_jose` directly also add:
 | --- | --- | --- | --- | --- | --- |
 | Blood `0.0.29` Native `std.crypto`/`tls` Audit | **Upstream (Blood Maintainers)** | _Owned by Blood maintainers; consumers may swap `crypto.awslc`/`tls.awslc` via DI_ | _Pending_ | _Target: Blood `0.0.29` (or AWS-LC DI swap `provider_swapped_awslc`)_ | _Upstream pre-alpha risk open by default; swappable at `main()`_ |
 | Pure-Blood Auth Codecs, Protocol, Session, OAuth/OIDC, SAML, SCIM, WebAuthn & HTTP Surface Review | **Pending** | _Unassigned — requires independent specialist_ | _Pending_ | _Pending (target: Better Auth `v1.7.31` / Blood `0.0.29`)_ | _Pending_ |
-| Runtime Dependency & Capability Audit (`workspace.blood` + `package.lock`) | **Completed (Internal Baseline)** | Repository maintainers (automated + manual inspection) | `2026-12-31` | Blood `0.0.29` (`e81cbcb1b714fe58b5f7105029795fb684385674`), `bloody_jose` `v0.5.0` (`2fa796541d70ca6b08faa94fea9208ef708e12b7`), `package.lock` | 1 pure-Blood external runtime dep (`bloody_jose@v0.5.0`, `caps: [.Clock, .Random]`); 0 `allow_ffi` grants; Blood `0.0.29` DI swappability verified via `cases/awslc_di.test.ts` |
+| Runtime Dependency & Capability Audit (`workspace.blood` + `package.lock`) | **Completed (Internal Baseline)** | Repository maintainers (automated + manual inspection) | `2027-01-01` | Blood `0.0.29` (`e81cbcb1b714fe58b5f7105029795fb684385674`), `bloody_jose` `v0.5.1` (`7b49fa61a8a36db87f0bebeba239beaaf0510e38`), `package.lock` | 1 pure-Blood external runtime dep (`bloody_jose@v0.5.1`, `caps: [.Clock, .Random]`); 0 `allow_ffi` grants; Blood `0.0.29` DI swappability verified via `cases/awslc_di.test.ts` |
 
 ### Finding Disposition Legend
 
